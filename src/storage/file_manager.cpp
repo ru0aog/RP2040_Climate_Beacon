@@ -60,7 +60,14 @@ static uint8_t region_mask_for_lba(uint32_t lba) {
     uint32_t first = cluster_to_sector(s_files[f].first_cluster);  
     uint32_t last  = first + s_files[f].clusters - 1;  
     if (lba >= first && lba <= last)  
-      return s_files[f].read_only ? FM_REGION_READONLY : (0x02 << (f > FM_TX ? f - 1 : f - 0));  
+      if (s_files[f].read_only) return FM_REGION_READONLY;  
+       switch (f) {  
+         case FM_SET:     return FM_REGION_SET;  
+         case FM_TX:      return FM_REGION_TX;  
+         case FM_DEVICES: return FM_REGION_DEVICES;  
+         case FM_LOG:     return FM_REGION_LOG;  
+         default:         return FM_REGION_READONLY;  
+       }
   }  
   return FM_REGION_FAT;  
 }  

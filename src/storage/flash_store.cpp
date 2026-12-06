@@ -195,8 +195,8 @@ bool flash_store_commit() {
     s_requests &= ~(1u << FREQ_DEVICES);  
   }  
   if (s_requests & (1u << FREQ_PASSPORT)) {  
-    if (!flash_store_write(FOBJ_PASSPORT ? FOBJ_HWPASSPORT : FOBJ_HWPASSPORT,  
-                           (const uint8_t*)&s_passport, sizeof(s_passport)))  
+    if (!flash_store_write(FOBJ_HWPASSPORT,  
+                          (const uint8_t*)&s_passport, sizeof(s_passport)))
       ok = false;  
     s_requests &= ~(1u << FREQ_PASSPORT);  
   }  
