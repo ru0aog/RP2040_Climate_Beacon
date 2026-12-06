@@ -156,9 +156,16 @@ static bool si_best_frac(uint64_t vco, uint64_t f, uint64_t tol,
 // MS-делитель для заданного VCO; все частоты в мГц; tol_mHz — допуск на тон      
 static bool si_calc_ms(uint64_t vco_mHz, uint64_t freq_mHz,      
                        uint64_t tol_mHz, uint8_t* out8, uint64_t* out_q) {      
-  if (freq_mHz < 4000000ULL) return false;      
-  uint64_t a, p, q;      
-  if (!si_best_frac(vco_mHz, freq_mHz, tol_mHz, &a, &p, &q)) return false;      
+  if (freq_mHz < 4000000ULL) return false;        
+  uint64_t a, p, q;        
+  if (!si_best_frac(vco_mHz, freq_mHz, tol_mHz, &a, &p, &q)) {    
+    Serial.printf("[MS] FAIL: f=%llu mHz vco=%llu mHz tol=%llu — "    
+                  "нет дроби в допуске\n",    
+                  (unsigned long long)freq_mHz,    
+                  (unsigned long long)vco_mHz,    
+                  (unsigned long long)tol_mHz);    
+    return false;    
+  }        
   si_pack_div(a, p, q, out8);      
   if (out_q) *out_q = q;      
   // err в мГц без деления: (vco*q - f*(a*q+p)) / (a*q+p)  
@@ -250,8 +257,11 @@ bool si5351_ping() {
 // скоринг — точный якорь приоритетно, затем max min(f_i/q_i).      
 // ----------------------------------------------------------------------------      
 static bool si5351_tune_pll(const uint64_t* freqs_mHz, uint8_t n) {      
-  uint8_t anchor = n / 2;      
-  uint64_t f0 = freqs_mHz[anchor];              // мГц      
+  // Якорь — ВЕРХНИЙ тон сетки: vco = f_max*D гарантирует a>=D>=6    
+  // для всех тонов ниже. Центральный якорь (n/2) на УКВ ломался:    
+  // при D=6 тоны выше якоря требовали a<6 → все кандидаты отбрасывались.    
+  uint8_t anchor = n - 1;    
+  uint64_t f0 = freqs_mHz[anchor];              // мГц    
   if (!f0) return false;      
   const uint64_t TOL = 500;                     // 0.5 Гц на тон      
   const uint64_t XT = SI_XTAL_HZ * 1000ULL;     // кварц в мГц      
@@ -300,9 +310,14 @@ static bool si5351_tune_pll(const uint64_t* freqs_mHz, uint8_t n) {
       best_vco = vco; best_d = d;  
     }  
   }      
-  if (!best_vco) return false;      
-      
-  // PLLA на best_vco (мГц → коэффициенты, округление к ближайшему)  
+  if (!best_vco) {    
+    Serial.printf("[PLL] FAIL: f0=%llu mHz (%llu Hz) — нет кандидатов VCO\n",    
+                  (unsigned long long)f0,    
+                  (unsigned long long)(f0 / 1000ULL));    
+    return false;    
+  }        
+        
+  // PLLA на best_vco (мГц → коэффициенты, округление к ближайшему)    
   uint64_t pa = best_vco / XT;  
   uint64_t pb = ((best_vco % XT) * SI_DENOM + XT / 2) / XT;  
   if (pb >= SI_DENOM) { ++pa; pb = 0; }  
@@ -321,13 +336,25 @@ static bool si5351_tune_pll(const uint64_t* freqs_mHz, uint8_t n) {
   return true;  
 }      
 
-bool si5351_prepare_grid(const uint64_t* freqs_mHz, uint8_t n) {      
-  if (n > SI_GRID_MAX || n == 0 || !s_present) return false;      
-  // JTTY: делители дробные, a>=6 → f <= VCO_max/6 = 146.6 МГц        
-  for (uint8_t i = 0; i < n; i++)        
-    if (freqs_mHz[i] / 1000ULL > SI_PLL_MAX_HZ / 6) return false;        
-  si_bus_claim();      
-  if (!si5351_tune_pll(freqs_mHz, n)) return false;   // VCO под сетку  
+bool si5351_prepare_grid(const uint64_t* freqs_mHz, uint8_t n) {        
+  if (n > SI_GRID_MAX || n == 0 || !s_present) return false;        
+  // Sanity: freqs_mHz должны быть в мГц. <4 кГц — вероятно, пришли Гц.    
+  for (uint8_t i = 0; i < n; i++)    
+    if (freqs_mHz[i] < 4000000ULL) {    
+      Serial.printf("[GRID] FAIL: tone%u=%llu — похоже на Гц, нужны мГц\n",    
+                    i, (unsigned long long)freqs_mHz[i]);    
+      return false;    
+    }    
+  // JTTY: делители дробные, a>=6 → f <= VCO_max/6 = 146.6 МГц          
+  for (uint8_t i = 0; i < n; i++)          
+    if (freqs_mHz[i] / 1000ULL > SI_PLL_MAX_HZ / 6) {    
+      Serial.printf("[GRID] FAIL: tone%u f=%llu Hz > %llu Hz (a>=6)\n",    
+                    i, (unsigned long long)(freqs_mHz[i] / 1000ULL),    
+                    (unsigned long long)(SI_PLL_MAX_HZ / 6));    
+      return false;    
+    }    
+  si_bus_claim();        
+  if (!si5351_tune_pll(freqs_mHz, n)) return false;   // VCO под сетку    
   // Во временный массив: при ошибке на i-м тоне кэш не остаётся  
   // частично заполненным под новый VCO  
   uint8_t tmp_regs[SI_GRID_MAX][8];  

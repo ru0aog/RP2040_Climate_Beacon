@@ -144,11 +144,15 @@ static void st_tx_prepare() {
   }      
   s_mode = mode_jtty();    
     
-  // Сетка тонов: база = freq_hz + смещение мода    
-  const ModeDesc* md = s_mode->desc();    
-  uint64_t base_mHz = (uint64_t)freq_hz * 1000ULL + md->base_offset_mHz;    
-  
-  if (!vfo_prepare_grid(base_mHz, md->step_mHz, md->ntones)) {  
+  // Сетка тонов: база = freq_hz + смещение мода      
+  const ModeDesc* md = s_mode->desc();      
+  uint64_t base_mHz = (uint64_t)freq_hz * 1000ULL + md->base_offset_mHz;      
+    
+  Serial.printf("[TX] grid: freq=%lu Hz base=%llu mHz step=%llu mHz tones=%u\n",  
+                (unsigned long)freq_hz, (unsigned long long)base_mHz,  
+                (unsigned long long)md->step_mHz, (unsigned)md->ntones);  
+    
+  if (!vfo_prepare_grid(base_mHz, md->step_mHz, md->ntones)) {    
     diag_event(EV_TX_ABORT, TX_STOP_VFO_ERROR);  
     s_tx_task = -1;  
     beacon_set_state(ST_IDLE);  
