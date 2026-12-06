@@ -125,10 +125,11 @@ static void fm_build_default_disk() {
 }  
   
 // Заполнение файлов содержимым по умолчанию (генераторы в config_parser)  
-extern void fm_default_set_txt(uint8_t* buf, uint32_t* len);  
-extern void fm_default_tx_txt(uint8_t* buf, uint32_t* len);  
-extern void fm_default_readme_txt(uint8_t* buf, uint32_t* len);  
-extern void fm_default_devices_tbl(uint8_t* buf, uint32_t* len);  
+extern void fm_default_set_txt(uint8_t* buf, uint32_t* len);    
+extern void fm_default_tx_txt(uint8_t* buf, uint32_t* len);    
+extern void fm_default_readme_txt(uint8_t* buf, uint32_t* len);    
+extern void fm_default_devices(uint8_t* buf, uint32_t* len);    
+extern void fm_default_log(uint8_t* buf, uint32_t* len);    
   
 static void fm_write_defaults() {  
   uint8_t* d; uint32_t len = 0;  
@@ -145,9 +146,12 @@ static void fm_write_defaults() {
   d = &ram_disk[cluster_to_sector(s_files[FM_SHEM].first_cluster) * FM_SECTOR_SIZE];  
   memcpy(d, shem_gif, shem_gif_len); fm_dir_set_size(FM_SHEM, shem_gif_len);  
   
-  d = &ram_disk[cluster_to_sector(s_files[FM_DEVICES].first_cluster) * FM_SECTOR_SIZE];  
-  fm_default_devices_tbl(d, &len); fm_dir_set_size(FM_DEVICES, len);  
-}  
+  d = &ram_disk[cluster_to_sector(s_files[FM_DEVICES].first_cluster) * FM_SECTOR_SIZE];    
+  fm_default_devices(d, &len); fm_dir_set_size(FM_DEVICES, len);    
+    
+  d = &ram_disk[cluster_to_sector(s_files[FM_LOG].first_cluster) * FM_SECTOR_SIZE];    
+  fm_default_log(d, &len); fm_dir_set_size(FM_LOG, len);    
+}    
   
 // Обновить размер файла в записи каталога  
 static void fm_dir_set_size(FmFileId id, uint32_t size) {  

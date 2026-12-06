@@ -33,8 +33,13 @@ static bool find_tag(const char* text, uint32_t len, const char* tag,
     // Обрезка хвостовых пробелов  
     while (e > v && (text[e-1] == ' ' || text[e-1] == '\t')) e--;  
   
-    *out = String(text + v).substring(0, e - v);  
-    return true;  
+    char tmp[64];  
+    uint32_t n = e - v;  
+    if (n >= sizeof(tmp)) n = sizeof(tmp) - 1;  
+    memcpy(tmp, text + v, n);  
+    tmp[n] = 0;  
+    *out = String(tmp);  
+    return true;    
   }  
   return false;  
 }  
@@ -141,11 +146,13 @@ bool cfg_parse_set(const uint8_t* data, uint32_t len, HwConfig* hw) {
 //   ИНТЕРВАЛ  — минуты, 0 = разовая  
 //   ЧАСТОТА   — Гц  
 // ----------------------------------------------------------------------------  
-bool cfg_parse_tx(const uint8_t* data, uint32_t len, TxConfig* tx) {  
-  const char* t = (const char*)data;  
-  String s;  
-  
-  if (find_tag(t, len, "CALL", &s)) tx->callsign = s;  
+bool cfg_parse_tx(const uint8_t* data, uint32_t len, TxConfig* tx) {    
+  const char* t = (const char*)data;    
+  String s;    
+    
+  memset(tx->tasks, 0, sizeof(tx->tasks));   // удалённые из файла задачи не должны жить  
+    
+  if (find_tag(t, len, "CALL", &s)) tx->callsign = s;    
   if (find_tag(t, len, "QTH",  &s)) tx->qth      = s;  
   
   for (int i = 0; i < MAX_SCHEDULE_TASKS; i++) {  
@@ -233,9 +240,4 @@ void fm_default_devices(uint8_t* buf, uint32_t* out_len) {
   
 void fm_default_log(uint8_t* buf, uint32_t* out_len) {  
   *out_len = put_str(buf, "; Climate log RP2040_Climate_Beacon\r\n");  
-}  
-
-void fm_default_devices_tbl(uint8_t* buf, uint32_t* out_len) {  
-  memset(buf, 0, 64);   // пустая таблица → board_init запустит I2C-скан  
-  *out_len = 64;  
 }  
