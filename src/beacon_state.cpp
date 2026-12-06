@@ -4,7 +4,8 @@
   
 #include "beacon_state.h"  
 #include "diagnostics.h"  
-  
+#include "watchdog.h"
+
 // Единственный экземпляр runtime-состояния  
 BeaconRuntime rt;  
   
@@ -36,15 +37,25 @@ void beacon_state_init() {
   s_error_req   = 0;  
 }  
   
-void beacon_set_state(BeaconState s) {  
-  if (s >= ST_COUNT || s == rt.state) return;  
-  
-  diag_event(EV_STATE_CHANGE, ((uint8_t)rt.state << 4) | (uint8_t)s);  
-  // arg: старший ниббл — откуда, младший — куда (до 16 состояний)  
-  
-  rt.state = s;  
-  rt.state_entered_ms = millis();  
-}  
+void beacon_set_state(BeaconState s) {      
+  if (s >= ST_COUNT || s == rt.state) return;      
+    
+  diag_event(EV_STATE_CHANGE, ((uint8_t)rt.state << 4) | (uint8_t)s);      
+    
+  rt.state = s;      
+  rt.state_entered_ms = millis();      
+    
+  // WD_CH_STATE ловит ЗАСТРЕВАНИЕ в состоянии, а не долгую жизнь в нём.  
+  // IDLE и SLEEP — легальные долгоживущие состояния (часы): канал suspend'им,  
+  // иначе watchdog ресетит плату каждые ~128 с без реальной неисправности.  
+  // Во всех остальных состояниях канал активен: застревание >120 с = ресет.  
+  if (s == ST_IDLE || s == ST_SLEEP) {  
+    wd_suspend(WD_CH_STATE);  
+  } else {  
+    wd_resume(WD_CH_STATE);  
+    wd_report(WD_CH_STATE);   // переход = прогресс автомата  
+  }  
+}      
   
 uint32_t beacon_state_elapsed_ms() {  
   return millis() - rt.state_entered_ms;   // wrap-safe: беззнаковая разность  

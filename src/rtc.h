@@ -50,9 +50,12 @@ bool rtc_get_datetime(uint16_t* year, uint8_t* mon, uint8_t* day,
                       uint8_t* hour, uint8_t* min, uint8_t* sec,  
                       uint8_t* wday);   // 1..7, Пн=1  
   
-// Установка времени (команды Serial / синхронизация).  
-bool rtc_set_datetime(uint16_t year, uint8_t mon, uint8_t day,  
-                      uint8_t hour, uint8_t min, uint8_t sec, uint8_t wday);  
+// Установка времени (команды Serial / синхронизация).    
+bool rtc_set_datetime(uint16_t year, uint8_t mon, uint8_t day,    
+                      uint8_t hour, uint8_t min, uint8_t sec, uint8_t wday);    
+  
+// Сброс OSF у DS3231 после установки времени.    
+bool rtc_clear_osf(void);    
   
 // Минуты от полуночи — для планировщика.  
 uint16_t rtc_minute_of_day();  

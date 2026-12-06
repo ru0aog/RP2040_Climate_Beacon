@@ -14,7 +14,8 @@
 //   EXTREME       — запуск EXTREME-калибровки (только вручную!)  
 //   TXTEST        — одна тестовая JTTY-передача вне расписания  
 //   REBOOT        — перезагрузка  
-//   WIPEDEV       — стереть DEVICES.TBL (следующий старт = первый)  
+//   WIPEDEV       — стереть DEVICES.TBL (следующий старт = первый)    
+//   SETTIME       — установка RTC: SETTIME YYYY-MM-DD HH:MM:SS DOW    
 // ============================================================================  
   
 #include "serial_cmd.h"  
@@ -49,7 +50,8 @@ static uint8_t s_len = 0;
 static void cmd_help() {  
   Serial.println(F("--- Команды ---"));  
   Serial.println(F("HELP STATUS SCAN DEVICES DEVTABLE FMTEST FMTABLE LOGDUMP"));      
-  Serial.println(F("CLIMATE SCHED CAL EXTREME TXTEST REBOOT WIPEDEV"));    
+  Serial.println(F("CLIMATE SCHED CAL EXTREME TXTEST REBOOT WIPEDEV"));      
+  Serial.println(F("SETTIME YYYY-MM-DD HH:MM:SS DOW — установка RTC (1=Пн..7=Вс)"));    
 }  
   
 static void cmd_status() {  
@@ -145,6 +147,32 @@ static void cmd_sched() {
   Serial.printf("next_start_min=%ld\r\n", (long)scheduler_next_start_minute());  
 }  
 
+// SETTIME YYYY-MM-DD HH:MM:SS DOW — установка времени RTC  
+// DOW: 1=Пн ... 7=Вс. Пример: SETTIME 2026-12-06 12:00:00 7  
+static void cmd_settime(const char* args) {  
+  uint16_t y; uint8_t mo, d, h, mi, s, dow;  
+  int n = sscanf(args, "%hu-%hhu-%hhu %hhu:%hhu:%hhu %hhu",  
+                 &y, &mo, &d, &h, &mi, &s, &dow);  
+  if (n != 7 || y < 2000 || y > 2099 || mo < 1 || mo > 12 ||  
+      d < 1 || d > 31 || h > 23 || mi > 59 || s > 59 || dow < 1 || dow > 7) {  
+    Serial.println(F("Формат: SETTIME YYYY-MM-DD HH:MM:SS DOW (1=Пн..7=Вс)"));  
+    return;  
+  }  
+  // rtc_set_datetime сама сбрасывает OSF у DS3231 и ставит rt.rtc_time_valid    
+  if (!rtc_set_datetime(y, mo, d, h, mi, s, dow)) {      
+    Serial.println(F("SETTIME: ошибка записи в RTC"));      
+    return;      
+  }      
+  // Readback — подтверждение реального содержимого регистров    
+  uint16_t ry; uint8_t rmo, rd, rh, rmi, rs, rw;    
+  if (rtc_get_datetime(&ry, &rmo, &rd, &rh, &rmi, &rs, &rw))    
+    Serial.printf("OK: RTC %04u-%02u-%02u %02u:%02u:%02u dow=%u\n",    
+                  ry, rmo, rd, rh, rmi, rs, rw);    
+  else    
+    Serial.println(F("SETTIME: записано, но readback не удался"));    
+}    
+
+
 // ----------------------------------------------------------------------------  
 // Диспетчер  
 // ----------------------------------------------------------------------------  
@@ -166,8 +194,13 @@ static void serial_cmd_exec(char* cmd) {
   else if (!strcmp(cmd, "SCHED"))   cmd_sched();    
   else if (!strcmp(cmd, "CAL"))     board_init(BI_DDS_CAL);  
   else if (!strcmp(cmd, "EXTREME")) board_init(BI_EXTREME);  
-  else if (!strcmp(cmd, "TXTEST"))  { Serial.println("TX: -> ST_TX_PREPARE");  
-                                      beacon_set_state(ST_TX_PREPARE); }  
+  else if (!strcmp(cmd, "TXTEST"))  { Serial.println("TX: -> ST_TX_PREPARE");    
+                                      beacon_set_state(ST_TX_PREPARE); }    
+  else if (!strncmp(cmd, "SETTIME", 7)) {    
+            // пропускаем "SETTIME" и пробелы перед аргументами    
+            const char* a = cmd + 7;    
+            while (*a == ' ') a++;    
+            cmd_settime(a); }    
   else if (!strcmp(cmd, "REBOOT"))  { Serial.println("reboot..."); delay(100);  
                                       rp2040.reboot(); }  
   else if (!strcmp(cmd, "WIPEDEV")) { static const uint8_t z = 0;  

@@ -272,6 +272,14 @@ bool rtc_set_datetime(uint16_t year, uint8_t mon, uint8_t day,
   rt.rtc_oscillator_status_ok = true;  
   rt.rtc_time_valid = true;  
   return true;  
+} 
+
+// Сброс флага OSF (бит 7 регистра 0x0F) у DS3231 — после установки времени.  
+// У DS1307 регистра статуса нет — вызов безвреден/игнорируется.  
+bool rtc_clear_osf(void) {  
+  if (s_st.type != RTC_DS3231 || !s_wire) return false;  
+  rtc_bus_restart();  
+  return rtc_write_reg(0x0F, 0x00);  
 }  
   
 // ----------------------------------------------------------------------------  
