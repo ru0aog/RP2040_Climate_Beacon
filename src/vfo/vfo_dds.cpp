@@ -53,10 +53,15 @@ static bool dds_init(void) {
   
   // Потолок разгона — из аппаратного паспорта (OCTEST, −3%).  
   // 0 = автотюн PLL сам подберёт clk_sys (матричный поиск).  
-  uint32_t clk_limit = 0;  
-  const HwPassport* pp = flash_store_passport();  
-  if (pp && pp->clk_sys_max_hz > 0) clk_limit = pp->clk_sys_max_hz;  
-  s_clk_target_hz = clk_limit;  
+  uint32_t clk_limit = 0;    
+  const HwPassport* pp = flash_store_passport();    
+  if (pp && pp->clk_sys_max_hz > 0) clk_limit = pp->clk_sys_max_hz;    
+  
+  // Лимиты разгона — в tonegen до любого boost-вызова    
+  if (clk_limit > 0)    
+    tonegen_set_clock_limits(clk_limit, pp->pll_vco_max_hz);    
+  if (pp && pp->xosc_corr_ppb != 0)    
+    tonegen_set_xosc_corr_ppb(pp->xosc_corr_ppb);    
   
   // Инициализация без сетки — реальные base/step придут в prepare_grid.  
   // Здесь только резерв PIO/SM и статических ресурсов.  
@@ -122,10 +127,13 @@ static bool dds_start(void) {
   
   // Подъём clk_sys под DDS — ТОЛЬКО отсюда (владелец жизненного цикла).  
   // Внутри: парковка Core 1 через core_sync → смена PLL → отпускание.  
-  if (!s_boosted) {  
-    tonegen_clk_boost_enter(s_clk_target_hz);   // void — ошибок не возвращает  
-    s_boosted = true;  
-  }  
+  if (!s_boosted) {    
+    // Аргумент — целевая ВЧ-частота (тон 0), НЕ лимит clk_sys:    
+    // автотюн внутри подбирает оптимальный PLL под неё,    
+    // ограниченный tg_effective_clk_max() (паспорт/дефолт).    
+    tonegen_clk_boost_enter((unsigned int)(s_base_mHz / 1000ULL));    
+    s_boosted = true;    
+  }    
   
   tonegen_set_tone(0);      // несущая = тон 0  
   tonegen_key(true);        // пин ВЧ → выход  
