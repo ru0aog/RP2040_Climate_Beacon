@@ -1,0 +1,172 @@
+// ============================================================================  
+// si5351_driver.cpp — регистровый уровень Si5351A  
+// Логика перенесена из si5351_driver.cpp проекта RP2040_beacon:  
+// дробный multisynth (a + b/c, c = 0xFFFFF), быстрый пакет регистров  
+// 26..33 на CLK0, R-div = 1 для КВ-диапазона.  
+// ============================================================================  
+  
+#include "si5351_driver.h"  
+#include "../diagnostics.h"  
+#include "../beacon_state.h"  
+#include "../storage/config_parser.h"   // hw_cfg (pin_pwr_si, si5351_clk_out)  
+  
+extern HwConfig hw_cfg;  
+  
+// Регистры Si5351A  
+#define SI_REG_OUTPUT_EN      3  
+#define SI_REG_CLK0_CTRL      16  
+#define SI_REG_MSNA_P1        26   // MSNA (PLL A) — не трогаем при смене тона  
+#define SI_REG_MS0_P1         42   // Multisynth 0: параметры P1/P2/P3  
+#define SI_REG_PLL_RESET      177  
+  
+// Параметры синтеза  
+#define SI_XTAL_HZ        25000000ULL   // кварц модуля 25 МГц  
+#define SI_PLL_MID_HZ     600000000ULL  // рабочая точка VCO  
+#define SI_DENOM          0xFFFFFULL    // фиксированный знаменатель дроби  
+  
+static TwoWire* s_wire = nullptr;  
+static bool     s_present = false;  
+  
+// Кэш предвычисленных multisynth-параметров для сетки тонов  
+#define SI_GRID_MAX 8  
+static uint64_t s_grid_mHz[SI_GRID_MAX];  
+static uint8_t  s_grid_regs[SI_GRID_MAX][8];  
+static uint8_t  s_grid_n = 0;  
+  
+// ----------------------------------------------------------------------------  
+// Низкий уровень I2C  
+// ----------------------------------------------------------------------------  
+static bool si_write(uint8_t reg, uint8_t val) {  
+  s_wire->beginTransmission(SI5351_I2C_ADDR);  
+  s_wire->write(reg);  
+  s_wire->write(val);  
+  return s_wire->endTransmission() == 0;  
+}  
+  
+static bool si_write_burst(uint8_t reg, const uint8_t* data, uint8_t len) {  
+  s_wire->beginTransmission(SI5351_I2C_ADDR);  
+  s_wire->write(reg);  
+  s_wire->write(data, len);  
+  return s_wire->endTransmission() == 0;  
+}  
+  
+// ----------------------------------------------------------------------------  
+// Расчёт multisynth: freq = VCO / (a + b/c)  
+// VCO фиксируем ~600 МГц → a+b/c = 600e6 / f.  
+// Результат — 8 байт для регистров MS0 (42..49): P1,P2,P3 упаковка по AN619.  
+// ----------------------------------------------------------------------------  
+bool si5351_calc_multisynth(uint64_t freq_mHz, uint8_t* out8) {  
+  uint64_t freq_hz = freq_mHz / 1000ULL;  
+  if (freq_hz < 4000 || freq_hz > 200000000ULL) return false;  
+  
+  // Делитель multisynth = VCO / f, дробный: a + b/c  
+  uint64_t div_num = SI_PLL_MID_HZ * SI_DENOM;   // VCO * c  
+  uint64_t a = SI_PLL_MID_HZ / freq_hz;  
+  uint64_t rem = SI_PLL_MID_HZ % freq_hz;  
+  uint64_t b = (rem * SI_DENOM) / freq_hz;  
+  uint64_t c = SI_DENOM;  
+  if (a < 4 || a > 900) return false;  
+  
+  // Упаковка P1/P2/P3 по AN619 (R-div = 1, divby4 = 0)  
+  uint32_t P1 = (uint32_t)(128 * a + (128 * b) / c - 512);  
+  uint32_t P2 = (uint32_t)(128 * b - c * ((128 * b) / c));  
+  uint32_t P3 = (uint32_t)c;  
+  
+  out8[0] = (P3 >> 8) & 0xFF;  
+  out8[1] = P3 & 0xFF;  
+  out8[2] = (P1 >> 16) & 0x03;          // R-div=0, divby4=0 в старших битах  
+  out8[3] = (P1 >> 8) & 0xFF;  
+  out8[4] = P1 & 0xFF;  
+  out8[5] = ((P3 >> 16) & 0x0F) << 4 | ((P2 >> 16) & 0x0F);  
+  out8[6] = (P2 >> 8) & 0xFF;  
+  out8[7] = P2 & 0xFF;  
+  return true;  
+}  
+  
+// ----------------------------------------------------------------------------  
+// Инициализация  
+// ----------------------------------------------------------------------------  
+bool si5351_init(TwoWire* pWire) {  
+  s_wire = pWire;  
+  if (!s_wire) return false;  
+  
+  // Питание модуля, если есть отсечка  
+  if (hw_cfg.pin_pwr_si >= 0) {  
+    pinMode(hw_cfg.pin_pwr_si, OUTPUT);  
+    digitalWrite(hw_cfg.pin_pwr_si, HIGH);  
+    delay(10);  
+  }  
+  
+  s_wire->beginTransmission(SI5351_I2C_ADDR);  
+  if (s_wire->endTransmission() != 0) {  
+    s_present = false;  
+    return false;  
+  }  
+  s_present = true;  
+  
+  si_write(SI_REG_OUTPUT_EN, 0xFF);          // все выходы off  
+  si_write(SI_REG_CLK0_CTRL, 0x4F);          // CLK0: PLL A, 8 mA, powered up  
+  si_write(SI_REG_PLL_RESET, 0xA0);          // сброс PLL A+B  
+  return true;  
+}  
+  
+bool si5351_ping() {  
+  if (!s_wire) return false;  
+  s_wire->beginTransmission(SI5351_I2C_ADDR);  
+  return s_wire->endTransmission() == 0;  
+}  
+  
+// ----------------------------------------------------------------------------  
+// Предвычисление сетки (вызывает vfo_si5351::prepare_grid)  
+// ----------------------------------------------------------------------------  
+bool si5351_prepare_grid(const uint64_t* freqs_mHz, uint8_t n) {  
+  if (n > SI_GRID_MAX) return false;  
+  for (uint8_t i = 0; i < n; i++) {  
+    if (!si5351_calc_multisynth(freqs_mHz[i], s_grid_regs[i])) return false;  
+    s_grid_mHz[i] = freqs_mHz[i];  
+  }  
+  s_grid_n = n;  
+  return true;  
+}  
+  
+// ----------------------------------------------------------------------------  
+// Установка частоты: кэш сетки → быстрый пакет; иначе расчёт на месте  
+// ----------------------------------------------------------------------------  
+bool si5351_set_freq_mHz(uint64_t freq_mHz) {  
+  if (!s_present) return false;  
+  
+  const uint8_t* regs = nullptr;  
+  uint8_t tmp[8];  
+  for (uint8_t i = 0; i < s_grid_n; i++) {  
+    if (s_grid_mHz[i] == freq_mHz) { regs = s_grid_regs[i]; break; }  
+  }  
+  if (!regs) {  
+    if (!si5351_calc_multisynth(freq_mHz, tmp)) return false;  
+    regs = tmp;  
+  }  
+  // 8-байтный пакет на MS0 — одна I2C-транзакция на смену тона  
+  return si_write_burst(SI_REG_MS0_P1, regs, 8);  
+}  
+  
+// ----------------------------------------------------------------------------  
+// Выход и питание  
+// ----------------------------------------------------------------------------  
+void si5351_output_enable(bool on) {  
+  if (!s_present) return;  
+  uint8_t clk = hw_cfg.si5351_clk_out & 0x03;  
+  si_write(SI_REG_OUTPUT_EN, on ? (uint8_t)~(1 << clk) : 0xFF);  
+}  
+  
+void si5351_power_off() {  
+  si5351_output_enable(false);  
+  if (hw_cfg.pin_pwr_si >= 0) digitalWrite(hw_cfg.pin_pwr_si, LOW);  
+}  
+  
+void si5351_power_on() {  
+  if (hw_cfg.pin_pwr_si >= 0) {  
+    digitalWrite(hw_cfg.pin_pwr_si, HIGH);  
+    delay(10);  
+  }  
+}  
+  
+TwoWire* si5351_wire() { return s_wire; }  
