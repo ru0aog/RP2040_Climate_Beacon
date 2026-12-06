@@ -31,9 +31,9 @@
 // ----------------------------------------------------------------------------  
 // Глобальные объекты  
 // ----------------------------------------------------------------------------  
-BeaconRuntime rt;  
-HwConfig      hw_cfg;  
-TxConfig      tx_cfg;  
+extern BeaconRuntime rt;      // определён в beacon_state.cpp  
+extern HwConfig      hw_cfg;  // определён в config_parser.cpp  
+extern TxConfig      tx_cfg;  // определён в config_parser.cpp  
 bool          debug_flag = true;   // до загрузки SET.TXT — отладка включена  
   
 // ----------------------------------------------------------------------------  
@@ -152,7 +152,7 @@ static void st_tx_prepare() {
 }  
   
 static void st_tx_active() {  
-  if (!s_mode->service(time_us_64())) {  
+  if (!s_mode->service()) {  
     // service вернул false — ошибка VFO → аварийный стоп  
     beacon_request_tx_stop(TX_STOP_VFO_ERROR);  
     return;  

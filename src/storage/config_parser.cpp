@@ -234,3 +234,8 @@ void fm_default_devices(uint8_t* buf, uint32_t* out_len) {
 void fm_default_log(uint8_t* buf, uint32_t* out_len) {  
   *out_len = put_str(buf, "; Climate log RP2040_Climate_Beacon\r\n");  
 }  
+
+void fm_default_devices_tbl(uint8_t* buf, uint32_t* out_len) {  
+  memset(buf, 0, 64);   // пустая таблица → board_init запустит I2C-скан  
+  *out_len = 64;  
+}  

@@ -122,7 +122,7 @@ static bool rtc_plausible(uint16_t y, uint8_t mo, uint8_t d) {
 // ----------------------------------------------------------------------------  
 // Инициализация  
 // ----------------------------------------------------------------------------  
-void rtc_init(TwoWire* pWire) {  
+void rtc_dev_init(TwoWire* pWire) {
   s_wire = pWire;  
   memset(&s_st, 0, sizeof(s_st));  
   

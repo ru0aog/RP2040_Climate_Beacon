@@ -54,7 +54,7 @@ static void climate_poll_sensors() {
 // ----------------------------------------------------------------------------  
 // Полный замер: среднее из подзамеров → строка буфера + статистика  
 // ----------------------------------------------------------------------------  
-static void climate_take_sample() {  
+void climate_take_sample() {  
   if (s_sub_valid == 0) { s_sub_cnt = 0; return; }  
   
   ClimateSample s;  
@@ -181,3 +181,11 @@ void climate_flush() {
 // ----------------------------------------------------------------------------  
 const ClimateStats* climate_stats()  { return &s_stats; }  
 uint8_t climate_sample_count()       { return s_count; }  
+
+// Пора ли делать полный замер (для автомата состояний)  
+bool climate_sample_due() {  
+  if (rt.is_transmitting) return false;  
+  uint8_t interval_min = hw_cfg.clim_sample_min;  
+  if (interval_min == 0) interval_min = 10;  
+  return (uint32_t)(millis() - s_last_samp_ms) >= (uint32_t)interval_min * 60000UL;  
+}  

@@ -69,4 +69,4 @@ void climate_flush();
 
 bool climate_sample_due(void);      // пора делать замер (интервал + не TX)  
 void climate_take_sample(void);     // замер датчиков → буфер  
-
+void climate_update(void);          // подзамеры (вызывать из loop)  

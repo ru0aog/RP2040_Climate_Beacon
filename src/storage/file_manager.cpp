@@ -249,3 +249,7 @@ void fm_file_write(FmFileId id, const uint8_t* data, uint32_t len) {
 }  
 
 uint32_t fm_file_max_size(FmFileId id) { return s_files[id].max_size; }  
+
+void fm_set_ready(void) {    
+  usb_msc.setUnitReady(true);   // диск "вставлен" для USB-хоста    
+}  
