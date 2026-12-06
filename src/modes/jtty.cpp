@@ -16,7 +16,7 @@ extern void vfo_si5351_set_deadline(uint64_t t_boundary_us);
 // ----------------------------------------------------------------------------  
 // Состояние сеанса  
 // ----------------------------------------------------------------------------  
-static uint8_t  s_tones[JTTY_NSYMS * 4];  // все кадры подряд (до 4×59)  
+static uint8_t  s_tones[JTTY_NSYMS * JTTY_MAX_FRAMES];  // до 16×59 = 944 байта    
 static uint16_t s_total;                  // всего символов  
 static uint16_t s_pos;                    // текущий символ  
 static uint64_t s_t0;                     // время старта, мкс  

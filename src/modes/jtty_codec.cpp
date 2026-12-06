@@ -30,9 +30,10 @@
 /* Sync-преамбула: 13 фиксированных индексов тонов в начале каждого кадра. */    
 const uint8_t JTTY_IS13[JTTY_NSYNC] = {0,2,2,3,0,0,3,2,1,3,1,2,0};    
   
-/* Алфавит источника (jtty_source_codec.f90), 64 символа.    
- * Индекс символа = 6 бит; TEXT5 упаковывает 5 символов = 30 бит.    
- * Пробел — индекс 36, '=' в алфавите НЕТ (важно для телеметрии!). */    
+/* Алфавит источника (jtty_source_codec.f90), 64 символа.      
+ * Индекс символа = 6 бит; TEXT5 упаковывает 5 символов = 30 бит.      
+ * Пробел — индекс 36; '=' входит в алфавит (позиция после '_').      
+ * Апостроф зарезервирован как маркер русского регистра ('XXXX). */      
 const char JTTY_ALPHABET[65] =    
     "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ +-./?!\"#$%,&*()_'=[]{}<>|:;";    
   
@@ -40,7 +41,40 @@ static int source_index(char c) {
     const char* p = strchr(JTTY_ALPHABET, c);    
     return p ? (int)(p - JTTY_ALPHABET) : -1;    
 }    
+
+/* --- Русский регистр (порт gen_jtty_12K_wav_ru.py) ----------------------  
+ * Маркер: апостроф в первой позиции TEXT5-атома, далее 4 символа  
+ * транслита. Кириллица приходит в UTF-8 (2 байта: D0 xx / D1 xx).  
+ * Необратимые пары: Е/Ё→E, И/Й→I, Ш/Щ→X, Ъ/Ь→", Ч→4, Э→&. */  
+#define JTTY_RUS_MARK '\''  
   
+/* Транслит кодпоинта U+0410..U+044F (+Ёё) -> символ TEXT5, 0 если не RU */  
+static char ru_translit(uint16_t cp) {  
+    static const char T[] = {  
+        /*А*/'A',/*Б*/'B',/*В*/'W',/*Г*/'G',/*Д*/'D',/*Е*/'E',/*Ж*/'V',  
+        /*З*/'Z',/*И*/'I',/*Й*/'I',/*К*/'K',/*Л*/'L',/*М*/'M',/*Н*/'N',  
+        /*О*/'O',/*П*/'P',/*Р*/'R',/*С*/'S',/*Т*/'T',/*У*/'U',/*Ф*/'F',  
+        /*Х*/'H',/*Ц*/'C',/*Ч*/'4',/*Ш*/'X',/*Щ*/'X',/*Ъ*/'"',/*Ы*/'Y',  
+        /*Ь*/'"',/*Э*/'&',/*Ю*/'J',/*Я*/'Q'  
+    };  
+    if (cp == 0x0401 || cp == 0x0451) return 'E';          /* Ё ё */  
+    if (cp >= 0x0410 && cp <= 0x042F) return T[cp - 0x0410];  
+    if (cp >= 0x0430 && cp <= 0x044F) return T[cp - 0x0430];  
+    return 0;  
+}  
+  
+/* Читает один символ UTF-8: возвращает кодпоинт, *adv = длина в байтах.  
+ * Невалидные последовательности -> cp = байт, adv = 1. */  
+static uint16_t utf8_next(const char* p, int* adv) {  
+    uint8_t b = (uint8_t)p[0];  
+    if (b < 0x80) { *adv = 1; return b; }  
+    if ((b & 0xE0) == 0xC0 && (p[1] & 0xC0) == 0x80) {  
+        *adv = 2;  
+        return (uint16_t)(((b & 0x1F) << 6) | (p[1] & 0x3F));  
+    }  
+    *adv = 1; return b;  
+}  
+
 /* ============================================================================    
  * 2. Атом TEXT5 -> 32-битное тело (jtty_source_codec.f90)    
  *    i2=3: n32 = top30(30 бит)<<2 | 3    
@@ -90,23 +124,34 @@ bool jtty_pack_atoms(const JttyAtom* atoms, int natoms,
  *    строка "CQ RU0AOG CQ TESTING BEACON" уходит как чистый текст;    
  *    приёмник WSJT-X декодирует TEXT5-атомы штатно.    
  * ============================================================================ */    
-static void normalize_jtty(char* s) {    
-    /* верхний регистр; '~'->' '; недопустимые символы -> '#';    
-     * схлопывание пробелов и trim */    
-    for (char* p = s; *p; p++) {    
-        *p = (char)toupper((unsigned char)*p);    
-        if (*p == '~') *p = ' ';    
-        if (source_index(*p) < 0) *p = '#';    
-    }    
-    char* r = s; char* w = s; bool sp = true;    
-    while (*r) {    
-        if (*r == ' ') { if (!sp) *w++ = ' '; sp = true; }    
-        else { *w++ = *r; sp = false; }    
-        r++;    
-    }    
-    if (w > s && w[-1] == ' ') w--;    
-    *w = 0;    
-}    
+static void normalize_jtty(char* s) {      
+    /* верхний регистр; '~'->' '; недопустимые символы -> '#';      
+     * схлопывание пробелов и trim. Кириллица (UTF-8, 2 байта)      
+     * пропускается целиком — для русского сегмента. */      
+    char* r = s; char* w = s; bool sp = true;      
+    while (*r) {      
+        int adv;      
+        uint16_t cp = utf8_next(r, &adv);      
+        if (adv == 2 && ru_translit(cp)) {          /* кириллица — как есть */      
+            *w++ = *r++; *w++ = *r++;      
+            sp = false;      
+            continue;      
+        }      
+        char c = (char)toupper((unsigned char)*r);      
+        if (c == '~') c = ' ';      
+        if (c == ' ') {      
+            if (!sp) *w++ = ' ';      
+            sp = true;      
+        } else {      
+            if (source_index(c) < 0) c = '#';      
+            *w++ = c;      
+            sp = false;      
+        }      
+        r++;      
+    }      
+    if (w > s && w[-1] == ' ') w--;      
+    *w = 0;      
+}      
   
 bool jtty_pack_message(const char* umsg_in, JttyFrameList* fl,    
                        int exchange_profile, int is_final)    
@@ -117,24 +162,112 @@ bool jtty_pack_message(const char* umsg_in, JttyFrameList* fl,
     normalize_jtty(msg);    
     if (!msg[0]) return false;    
   
-    /* Весь текст — TEXT5-атомами по 5 символов */    
-    JttyAtom atoms[JTTY_MAX_FRAMES];    
-    int na = 0;    
-    int len = (int)strlen(msg);    
-    for (int pos = 0; pos < len && na < JTTY_MAX_FRAMES; pos += 5) {    
-        JttyAtom* a = &atoms[na];    
-        memset(a, 0, sizeof(*a));    
-        a->kind = JTTY_ATOM_TEXT5;    
-        int k = 0;    
-        for (int i = pos; i < pos + 5 && i < len; i++) a->text[k++] = msg[i];    
-        while (k < 5) a->text[k++] = ' ';    
-        a->text[5] = 0;    
-        na++;    
-    }    
-    if (na == 0) return false;    
-    if (len > na * 5) return false;   /* текст не влез в лимит кадров */    
+    /* Сегментация по алфавиту (split_text_segments из референса):  
+     *  - кириллица образует RU-сегменты -> атомы 'XXXX (маркер+4 транслита);  
+     *  - латиница/цифры -> обычные 5-символьные атомы;  
+     *  - пробел внутри RU-сегмента остаётся; пробел завершает латинский  
+     *    сегмент и прилипает к началу следующего;  
+     *  - пунктуация TEXT5 (не пробел, не апостроф) — нейтральная:  
+     *    внутри RU-сегмента остаётся, сама сегмент не начинает. */  
+    JttyAtom atoms[JTTY_MAX_FRAMES];      
+    int na = 0;      
+    int len = (int)strlen(msg);      
+    int pos = 0;      
+    bool pending_space = false;      
   
-    return jtty_pack_atoms(atoms, na, fl->frames, &fl->nframes, is_final);    
+    while (pos < len && na < JTTY_MAX_FRAMES) {      
+        int adv;      
+        bool is_ru = (utf8_next(msg + pos, &adv) , adv == 2) &&      
+                     ru_translit(utf8_next(msg + pos, &adv)) != 0;      
+        /* собрать сегмент */      
+        char seg[81]; int sl = 0;      
+        if (pending_space) { seg[sl++] = ' '; pending_space = false; }      
+        while (pos < len) {      
+            uint16_t cp = utf8_next(msg + pos, &adv);      
+            bool ru_c = (adv == 2) && ru_translit(cp);      
+            char c = msg[pos];      
+            bool neutral = (adv == 1) && source_index(c) >= 0 &&      
+                           !isalnum((unsigned char)c) &&      
+                           c != ' ' && c != JTTY_RUS_MARK;      
+            if (is_ru) {      
+                if (ru_c || neutral || c == ' ') {      
+                    if (ru_c) { seg[sl++] = ru_translit(cp); }      
+                    else      { seg[sl++] = c; }      
+                    pos += adv;      
+                } else break;                       /* латиница — конец сегмента */      
+            } else {      
+                if (ru_c) break;                    /* кириллица — конец сегмента */      
+                if (c == ' ') { pending_space = true; pos++; break; }      
+                seg[sl++] = c; pos++;      
+            }      
+        }      
+        /* хвостовые пробелы RU-сегмента -> в начало следующего */      
+        if (is_ru) {      
+            while (sl > 0 && seg[sl-1] == ' ') { sl--; pending_space = true; }      
+        }      
+        seg[sl] = 0;      
+        if (sl == 0) continue;      
+  
+        if (is_ru) {      
+            /* атомы 'XXXX: маркер + до 4 символов транслита */      
+            for (int i = 0; i < sl && na < JTTY_MAX_FRAMES; i += 4) {      
+                JttyAtom* a = &atoms[na];      
+                memset(a, 0, sizeof(*a));      
+                a->kind = JTTY_ATOM_TEXT5;      
+                a->text[0] = JTTY_RUS_MARK;      
+                int k = 1;      
+                for (int j = i; j < i + 4 && j < sl; j++) a->text[k++] = seg[j];      
+                while (k < 5) a->text[k++] = ' ';      
+                a->text[5] = 0;      
+                na++;      
+            }      
+        } else {      
+            for (int i = 0; i < sl && na < JTTY_MAX_FRAMES; i += 5) {      
+                JttyAtom* a = &atoms[na];      
+                memset(a, 0, sizeof(*a));      
+                a->kind = JTTY_ATOM_TEXT5;      
+                int k = 0;      
+                for (int j = i; j < i + 5 && j < sl; j++) a->text[k++] = seg[j];      
+                while (k < 5) a->text[k++] = ' ';      
+                a->text[5] = 0;      
+                na++;      
+            }      
+        }      
+    }      
+    if (na == 0) return false;        
+    if (pos < len) return false;      /* текст не влез в лимит кадров */        
+    
+    /* EOM на границах слов, не реже EOM_PERIOD кадров (message_frames    
+     * из референса): граница слова — атом кончается пробелом, или    
+     * следующий начинается с пробела, или это последний атом.    
+     * Если в окне границы нет — EOM на конце окна (гарантия периода). */    
+    #define JTTY_EOM_PERIOD 8    
+    bool final_ok = (is_final < 0) || (is_final != 0);    
+    bool eom[JTTY_MAX_FRAMES] = {false};    
+    int last_eom = -1, i = 0;    
+    while (i < na) {    
+        int wend = last_eom + JTTY_EOM_PERIOD;    
+        if (wend > na - 1) wend = na - 1;    
+        int cut = -1;    
+        for (int j = i; j <= wend; j++) {    
+            bool boundary = (j == na - 1)    
+                || (atoms[j].text[4] == ' ')        /* кончается пробелом */    
+                || (atoms[j + 1].text[0] == ' ');   /* следующий с пробела */    
+            if (boundary) cut = j;    
+        }    
+        if (cut < 0) cut = wend;                    /* слово длиннее окна */    
+        eom[cut] = true;    
+        last_eom = cut;    
+        i = cut + 1;    
+    }    
+    if (!final_ok) eom[na - 1] = false;             /* не финал — хвост без EOM */    
+    
+    fl->nframes = 0;    
+    for (int k = 0; k < na; k++) {    
+        if (!jtty_pack_atom(&atoms[k], eom[k], &fl->frames[k])) return false;    
+    }    
+    fl->nframes = na;    
+    return true;    
 }    
   
 /* ============================================================================    

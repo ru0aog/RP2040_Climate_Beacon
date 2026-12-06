@@ -48,3 +48,4 @@ TwoWire* si5351_wire();
 // Вызывается из vfo_si5351::prepare_grid.  
 bool si5351_prepare_grid(const uint64_t* freqs_mHz, uint8_t n);   
 
+uint64_t si5351_vco_hz();    

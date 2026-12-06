@@ -148,11 +148,12 @@ bool si5351_init(TwoWire* pWire) {
   return true;      
 }    
   
-bool si5351_ping() {  
-  if (!s_wire) return false;  
-  s_wire->beginTransmission(SI5351_I2C_ADDR);  
-  return s_wire->endTransmission() == 0;  
-}  
+bool si5351_ping() {    
+  if (!s_wire) return false;    
+  si_bus_claim();          // шина могла быть перепривязана RTC    
+  s_wire->beginTransmission(SI5351_I2C_ADDR);    
+  return s_wire->endTransmission() == 0;    
+}    
   
 // ----------------------------------------------------------------------------  
 // Предвычисление сетки (вызывает vfo_si5351::prepare_grid)  
@@ -253,12 +254,25 @@ void si5351_power_off() {
   if (hw_cfg.pin_pwr_si >= 0) digitalWrite(hw_cfg.pin_pwr_si, LOW);  
 }  
   
-void si5351_power_on() {  
-  if (hw_cfg.pin_pwr_si >= 0) {  
-    digitalWrite(hw_cfg.pin_pwr_si, HIGH);  
-    delay(10);  
-  }  
-}  
+void si5351_power_on() {    
+  if (hw_cfg.pin_pwr_si >= 0) {    
+    digitalWrite(hw_cfg.pin_pwr_si, HIGH);    
+    delay(10);    
+  }    
+  // После реального power-cycle чип теряет PLL/MS/OEB —    
+  // восстанавливаем минимум: выходы off, CLK0_CTRL, PLLA = s_vco_hz.    
+  if (!s_present || !s_wire) return;    
+  si_bus_claim();    
+  s_oeb_shadow = 0xFF;    
+  si_write(SI_REG_OUTPUT_EN, s_oeb_shadow);    
+  si_write(SI_REG_CLK0_CTRL, 0x4F);    
+  uint64_t a = s_vco_hz / SI_XTAL_HZ;    
+  uint64_t b = ((s_vco_hz % SI_XTAL_HZ) * SI_DENOM) / SI_XTAL_HZ;    
+  uint8_t plla[8];    
+  si_pack_div(a, b, SI_DENOM, plla);    
+  si_write_burst(SI_REG_MSNA_P1, plla, 8);    
+  si_write(SI_REG_PLL_RESET, 0xA0);    
+}    
 
 // ----------------------------------------------------------------------------    
 // Тестовая несущая на CLK0..CLK2 (команда CARRIER)    
@@ -289,5 +303,8 @@ bool si5351_carrier(uint8_t clk, uint64_t freq_mHz, bool on) {
   s_oeb_shadow &= ~(1 << clk);        
   return si_write(SI_REG_OUTPUT_EN, s_oeb_shadow);     
 }      
+
+// Фактический VCO после автотюна — для калибровки XOSC_PPB и диагностики    
+uint64_t si5351_vco_hz() { return s_vco_hz; }    
 
 TwoWire* si5351_wire() { return s_wire; }  

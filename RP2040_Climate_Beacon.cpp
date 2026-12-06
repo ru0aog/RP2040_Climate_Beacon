@@ -52,21 +52,17 @@ static uint32_t    s_idle_enter_ms = 0;   // метка входа в IDLE (дл
 // ============================================================================  
 // Формирование JTTY-отчёта (по образцу RP2040_beacon)  
 // ============================================================================  
-static void build_tx_message(char* buf, uint8_t buf_size) {  
-  char tele[48];  
-  SensorData d;  
-  sensors_measure(&d);  
-  sensors_telemetry(&d, tele, sizeof(tele));  
-  
-  const ClimateStats* st = climate_stats();  
-  char stat[48] = "";  
-  if (st->valid) {  
-    snprintf(stat, sizeof(stat), " TMIN=%.1f TMAX=%.1f PAVG=%.0f",  
-             st->t_min, st->t_max, st->p_avg * 0.75006f);  
-  }  
-  snprintf(buf, buf_size, "DE %s/B %s %s%s OVER",    
-           tx_cfg.callsign.c_str(), tx_cfg.qth.c_str(), tele, stat);    
-}  
+static void build_tx_message(char* buf, uint8_t buf_size) {    
+  char tele[48];    
+  SensorData d;    
+  sensors_measure(&d);    
+  sensors_telemetry(&d, tele, sizeof(tele));    
+    
+  // Короткий формат: без climate-блока и OVER — иначе сообщение    
+  // не влезает в JTTY_MAX_FRAMES*5 и jtty_load_message возвращает false    
+  snprintf(buf, buf_size, "DE %s/B %s %s",      
+           tx_cfg.callsign.c_str(), tx_cfg.qth.c_str(), tele);      
+}    
   
 // ============================================================================  
 // Обработчики состояний  
@@ -154,20 +150,24 @@ static void st_tx_prepare() {
   // Сообщение грузим ДО поднятия ВЧ — отказ без эфира  
   char msg[80];  
   build_tx_message(msg, sizeof(msg));  
-  if (!jtty_load_message(msg)) {  
-    s_tx_task = -1;  
-    beacon_set_state(ST_IDLE);  
-    return;  
-  }  
-  
-  // Поднимаем тракт: AMP → несущая → старт мода  
-  if (hw_cfg.pin_amp_act >= 0) digitalWrite(hw_cfg.pin_amp_act, HIGH);  
-  if (!vfo_key(true)) {  
-    if (hw_cfg.pin_amp_act >= 0) digitalWrite(hw_cfg.pin_amp_act, LOW);  
-    s_tx_task = -1;  
-    beacon_set_state(ST_IDLE);  
-    return;  
-  }  
+  if (!jtty_load_message(msg)) {      
+    Serial.printf("[TX] encode FAIL len=%u msg='%s'\n",    
+                  (unsigned)strlen(msg), msg);    
+    diag_event(EV_TX_ABORT, 0xE1);        // encode fail — битый позывной/сообщение      
+    s_tx_task = -1;      
+    beacon_set_state(ST_IDLE);      
+    return;      
+  }      
+    
+  // Поднимаем тракт: AMP → несущая → старт мода    
+  if (hw_cfg.pin_amp_act >= 0) digitalWrite(hw_cfg.pin_amp_act, HIGH);    
+  if (!vfo_key(true)) {    
+    diag_event(EV_TX_ABORT, 0xE2);        // vfo_key/start fail    
+    if (hw_cfg.pin_amp_act >= 0) digitalWrite(hw_cfg.pin_amp_act, LOW);    
+    s_tx_task = -1;    
+    beacon_set_state(ST_IDLE);    
+    return;    
+  }    
   
   rt.is_transmitting = true;  
   wd_resume(WD_CH_TX);  
