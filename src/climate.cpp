@@ -10,7 +10,9 @@
 #include "diagnostics.h"  
 #include "storage/file_manager.h"  
 #include "storage/config_parser.h"   // hw_cfg.clim_sample_min  
-  
+#include "storage/file_manager.h"   // fm_file_table, fm_file_data, fm_file_write, FM_LOG  
+#include "storage/flash_store.h"    // flash_store_request, FREQ_CONFIG  
+
 extern HwConfig hw_cfg;  
   
 // ----------------------------------------------------------------------------  

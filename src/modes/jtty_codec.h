@@ -1,34 +1,52 @@
 #pragma once  
 // ============================================================================  
-// jtty_codec.h — кодек JTTY (перенос из JTTY_beacon, актуальная версия)  
-// TEXT5-алфавит с русским регистром и пробелами, кадры по 59 символов,  
-// CRC-12. Эталонные тесты — в SELF_TEST.  
+// jtty_codec.h — кодек JTTY (TEXT5), актуальная версия  
+// Кадр: 13 sync-тонов + 46 информационных (34 payload + 12 CRC) = 59 тонов.  
 // ============================================================================  
   
 #include <Arduino.h>  
   
-#define JTTY_NSYMS      59      // символов в кадре  
-#define JTTY_NTONES     4       // 4-FSK  
-#define JTTY_SYMBOL_US  32000   // 32 мс  
-#define JTTY_STEP_MHZ   31250   // 31.25 Гц в миллигерцах  
-#define JTTY_MAX_MSG    80      // макс. длина сообщения  
+#define JTTY_NSYMS        59    // тонов в кадре  
+#define JTTY_NSYNC        13    // sync-тонов  
+#define JTTY_INFO_BITS    46    // payload + CRC  
+#define JTTY_PAYLOAD_BITS 34  
+#define JTTY_MAX_MSG      80    // макс. длина сообщения  
+#define JTTY_MAX_FRAMES   4     // макс. кадров на сообщение  
   
-// Кадр JTTY — упакованные данные одного кадра  
-struct JttyFrame {  
-  uint8_t data[16];           // размер по оригинальному кодеку  
+// Виды атомов сообщения  
+enum JttyAtomKind : uint8_t {  
+  JTTY_ATOM_TEXT5 = 0,   // 5 символов текста  
+  JTTY_ATOM_EOM          // конец сообщения  
 };  
   
+// Атом — элемент сообщения до упаковки в кадр  
+struct JttyAtom {  
+  uint8_t kind;               // JttyAtomKind  
+  char    text[6];            // до 5 символов + NUL  
+};  
+  
+// Список кадров — результат упаковки сообщения  
 struct JttyFrameList {  
-  JttyFrame frames[4];        // до 4 кадров на сообщение  
-  uint8_t   nframes;  
+  uint64_t frames[JTTY_MAX_FRAMES];   // payload34 каждого кадра  
+  int      nframes;  
 };  
   
-// Упаковка текста в кадры. false — сообщение недопустимо.  
-bool jtty_pack_message(const char* text, JttyFrameList* fl, uint8_t flags, int8_t snr);  
+// Упаковка одного атома в payload34  
+bool jtty_pack_atom(const JttyAtom* atom, bool eom, uint64_t* payload34);  
   
-// FEC-кодирование кадра в последовательность индексов тонов [JTTY_NSYMS].  
-void jtty_payload_to_tones(const JttyFrame* frame, uint8_t* itone);  
+// Упаковка массива атомов в кадры  
+bool jtty_pack_atoms(const JttyAtom* atoms, int natoms,  
+                     uint64_t* frames, int* nframes, int is_final);  
   
-// Самотест: эталонные векторы (сообщение → атомы → биты → 59 тонов, CRC-12).  
-// Вызывается из SELF_TEST. false — расхождение с эталоном.  
-bool jtty_self_test();  
+// Упаковка текстового сообщения в кадры  
+bool jtty_pack_message(const char* msg, JttyFrameList* fl,  
+                       int frame_start, int is_final);  
+  
+// CRC-12 по 34 битам payload  
+uint16_t jtty_crc12(const uint8_t* info);  
+  
+// Кадр payload34 → 59 индексов тонов (13 sync + 46 data)  
+void jtty_payload_to_tones(uint64_t payload34, uint8_t* itone);  
+  
+// Сообщение → плоский массив тонов всех кадров; возвращает число тонов  
+int jtty_encode_message(const char* msg, uint8_t* tones);  

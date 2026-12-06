@@ -6,11 +6,11 @@
 // ============================================================================  
   
 #include "board_init.h"  
-#include "../diagnostics.h"  
-#include "../beacon_state.h"  
-#include "../storage/config_parser.h"  
-#include "../storage/file_manager.h"  
-#include "../storage/flash_store.h"  
+#include "diagnostics.h"  
+#include "beacon_state.h"  
+#include "storage/config_parser.h"  
+#include "storage/file_manager.h"  
+#include "storage/flash_store.h"  
 #include "pico/stdlib.h"  
 #include "hardware/i2c.h"  
   
