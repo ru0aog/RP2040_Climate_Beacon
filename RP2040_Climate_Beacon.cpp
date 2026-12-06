@@ -116,13 +116,14 @@ static void st_log_flush() {
   
 static void st_config_update() {  
   // Применение новой конфигурации: парсинг + коммит Flash  
-  cfg_parse_set(fm_file_data(FM_SET), fm_file_size(FM_SET), &hw_cfg);  
-  cfg_parse_tx(fm_file_data(FM_TX),  fm_file_size(FM_TX),  &tx_cfg);  
-  debug_flag = hw_cfg.debug_flag;  
-  flash_store_commit();  
-  rt.config_pending = false;  
-  rt.applied_generation = rt.config_generation;  
-  beacon_set_state(ST_IDLE);  
+  cfg_parse_set(fm_file_data(FM_SET), fm_file_size(FM_SET), &hw_cfg);
+  cfg_parse_tx(fm_file_data(FM_TX),  fm_file_size(FM_TX),  &tx_cfg);
+  memcpy(scheduler_tasks(), tx_cfg.tasks, sizeof(tx_cfg.tasks));
+  debug_flag = hw_cfg.debug_flag;
+  flash_store_commit();
+  rt.config_pending = false;
+  rt.applied_generation = rt.config_generation;
+  beacon_set_state(ST_IDLE);
 }  
   
 static void st_tx_prepare() {    
@@ -238,9 +239,10 @@ void setup() {
 
   cfg_defaults(&hw_cfg, &tx_cfg);  
   scheduler_init();             // ДО cfg_parse_tx — парсер пишет в scheduler_tasks()  
-  cfg_parse_set(fm_file_data(FM_SET), fm_file_size(FM_SET), &hw_cfg);  
-  cfg_parse_tx (fm_file_data(FM_TX),  fm_file_size(FM_TX),  &tx_cfg);  
-  debug_flag = hw_cfg.debug_flag;  
+  cfg_parse_set(fm_file_data(FM_SET), fm_file_size(FM_SET), &hw_cfg);
+  cfg_parse_tx (fm_file_data(FM_TX),  fm_file_size(FM_TX),  &tx_cfg);
+  memcpy(scheduler_tasks(), tx_cfg.tasks, sizeof(tx_cfg.tasks));  // задачи → планировщик  
+  debug_flag = hw_cfg.debug_flag;
   
   power_init();                 // hw_cfg заполнен — пины корректны  
   
