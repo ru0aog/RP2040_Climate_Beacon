@@ -7,17 +7,20 @@
 //  - AHT20: init 0xBE, trigger 0xAC 0x33 0x00, 6 байт + CRC-8.  
 // ============================================================================  
   
-#include "sensors.h"  
-#include "diagnostics.h"  
-#include "beacon_state.h"  
-#include "storage/config_parser.h"   // hw_cfg (pin_pwr_bm)  
-  
-extern HwConfig hw_cfg;  
-  
-// Адреса  
-#define AHT20_ADDR    0x38  
-#define BME_ADDR_LOW  0x76  
-#define BME_ADDR_HIGH 0x77  
+#include "sensors.h"    
+#include "diagnostics.h"    
+#include "beacon_state.h"    
+#include "board_init.h"            // device_BM, device_AH, device_DS    
+#include "storage/config_parser.h"   // hw_cfg (pin_pwr_bm)    
+    
+extern HwConfig hw_cfg;    
+    
+// Адреса по умолчанию — fallback, если таблица устройств пуста    
+#define AHT20_ADDR    0x38    
+#define BME_ADDR_LOW  0x76    
+#define BME_ADDR_HIGH 0x77    
+    
+static uint8_t s_aht_addr = AHT20_ADDR;   // фактический адрес AHT20    
   
 // ----------------------------------------------------------------------------  
 // Состояние  
@@ -66,10 +69,10 @@ static uint8_t detect_bosch(uint8_t addr) {
   return SENS_NONE;  
 }  
   
-static bool aht20_present() {  
-  s_wire->beginTransmission(AHT20_ADDR);  
-  return s_wire->endTransmission() == 0;  
-}  
+static bool aht20_present() {    
+  s_wire->beginTransmission(s_aht_addr);    
+  return s_wire->endTransmission() == 0;    
+}    
   
 static void bme_read_calib() {  
   uint8_t c[26];  
@@ -94,41 +97,59 @@ static void bme_read_calib() {
   }  
 }  
   
-uint8_t sensors_init() {  
-  // Шина датчиков — из таблицы устройств (device_BM/device_AH).  
-  // Упрощение первой версии: одна шина Wire; board_init передаст  
-  // фактическую при появлении мультишинной таблицы.  
-  s_wire = &Wire;  
-  s_found = 0;  
-  
-  // Топология: если RTC и датчики на одной шине — отсечка запрещена  
-  s_shared_with_rtc = true;   // консервативно: считаем общей, пока  
-                            // board_init не докажет обратное  
-  
-  sensors_power_on();  
-  
-  // Bosch: пробуем оба адреса  
-  for (uint8_t addr = BME_ADDR_LOW; addr <= BME_ADDR_HIGH; addr++) {  
-    uint8_t k = detect_bosch(addr);  
-    if (k != SENS_NONE) {  
-      s_bme_addr = addr; s_bme_kind = k;  
-      s_found |= (1 << k);  
-      bme_read_calib();  
-      // Нормальный режим, oversampling x1  
-      if (k == SENS_BME280) wr8(addr, 0xF2, 0x01);   // ctrl_hum x1  
-      wr8(addr, 0xF4, 0x27);                        // ctrl_meas x1, normal  
-      break;  
-    }  
-  }  
-  
-  // AHT20  
-  if (aht20_present()) {  
-    s_found |= (1 << SENS_AHT20);  
-    s_wire->beginTransmission(AHT20_ADDR);  
-    s_wire->write(0xBE); s_wire->write(0x08); s_wire->write(0x00);  
-    s_wire->endTransmission();  
-    delay(10);  
-  }  
+uint8_t sensors_init() {    
+  // Шина и пины — из таблицы устройств. Датчики могут сидеть на разных    
+  // шинах: берём шину Bosch как основную; если AHT20 на другой —    
+  // инициализируем её шину отдельно (упрощение: обе на одной — типичный случай).    
+  const uint8_t* dev = (device_BM[0] == 1) ? device_BM    
+                     : (device_AH[0] == 1) ? device_AH : nullptr;    
+    
+  if (dev) {    
+    s_wire = (dev[1] == 0) ? &Wire : &Wire1;    
+    s_wire->setSDA(dev[2]);    
+    s_wire->setSCL(dev[3]);    
+    s_wire->begin();    
+    s_wire->setClock(100000);    
+  } else {    
+    s_wire = &Wire;   // fallback: дефолтная шина    
+  }    
+  s_found = 0;    
+    
+  // Топология: отсечка запрещена, только если датчики делят шину с RTC    
+  s_shared_with_rtc = (device_DS[0] == 1) && dev &&    
+                      (device_DS[1] == dev[1]) &&    
+                      (device_DS[2] == dev[2]) &&    
+                      (device_DS[3] == dev[3]);    
+    
+  sensors_power_on();    
+    
+  // Bosch: адрес из device_BM, иначе перебор обоих    
+  uint8_t bm_try[2]; uint8_t bm_n = 0;    
+  if (device_BM[0] == 1) bm_try[bm_n++] = device_BM[4];    
+  else { bm_try[bm_n++] = BME_ADDR_LOW; bm_try[bm_n++] = BME_ADDR_HIGH; }    
+    
+  for (uint8_t i = 0; i < bm_n; i++) {    
+    uint8_t k = detect_bosch(bm_try[i]);    
+    if (k != SENS_NONE) {    
+      s_bme_addr = bm_try[i]; s_bme_kind = k;    
+      s_found |= (1 << k);    
+      bme_read_calib();    
+      // Нормальный режим, oversampling x1    
+      if (k == SENS_BME280) wr8(s_bme_addr, 0xF2, 0x01);   // ctrl_hum x1    
+      wr8(s_bme_addr, 0xF4, 0x27);                        // ctrl_meas x1, normal    
+      break;    
+    }    
+  }    
+    
+  // AHT20: адрес из device_AH, иначе дефолтный    
+  if (device_AH[0] == 1) s_aht_addr = device_AH[4];    
+  if (aht20_present()) {    
+    s_found |= (1 << SENS_AHT20);    
+    s_wire->beginTransmission(s_aht_addr);    
+    s_wire->write(0xBE); s_wire->write(0x08); s_wire->write(0x00);    
+    s_wire->endTransmission();    
+    delay(10);    
+  }    
   
   sensors_power_off();  
   
@@ -207,13 +228,13 @@ static bool bme_read(SensorData* d) {
 }  
   
 static bool aht20_read(SensorData* d) {  
-  s_wire->beginTransmission(AHT20_ADDR);  
+  s_wire->beginTransmission(s_aht_addr);
   s_wire->write(0xAC); s_wire->write(0x33); s_wire->write(0x00);  
   if (s_wire->endTransmission() != 0) return false;  
   delay(80);   // время измерения по даташиту  
   
   uint8_t b[6];  
-  if (s_wire->requestFrom(AHT20_ADDR, (uint8_t)6) != 6) return false;  
+  if (s_wire->requestFrom(s_aht_addr, (uint8_t)6) != 6) return false;
   for (uint8_t i = 0; i < 6; i++) b[i] = s_wire->read();  
   if (b[0] & 0x80) return false;   // busy  
   
@@ -230,8 +251,9 @@ bool sensors_measure(SensorData* out) {
   out->valid = false;  
   out->temp_c = NAN; out->press_hpa = NAN; out->humid_pct = NAN;  
   
-  bool need_power = sensors_power_switchable();  
-  if (need_power) sensors_power_on();  
+  // Питание включаем всегда, если пин задан; ВЫключаем — только на выделенной шине  
+  bool need_power = (hw_cfg.pin_pwr_bm >= 0);    
+  if (need_power) sensors_power_on();    
   
   bool ok = false;  
   if (s_bme_addr) {  

@@ -40,16 +40,21 @@ void vfo_si5351_set_deadline(uint64_t t_boundary_us) {
 // ----------------------------------------------------------------------------  
 // VfoEngine  
 // ----------------------------------------------------------------------------  
-static bool si_init(void) {  
-  if (device_SI[0] != 1) return false;          // нет в таблице устройств  
-  
-  TwoWire* w = (device_SI[1] == 0) ? &Wire : &Wire1;  
-  // Пины шины уже настроены board_init при скане  
-  if (!si5351_init(w)) return false;  
-  
-  s_initialized = true;  
-  return true;  
-}  
+static bool si_init(void) {    
+  if (device_SI[0] != 1) return false;          // нет в таблице устройств    
+    
+  TwoWire* w = (device_SI[1] == 0) ? &Wire : &Wire1;    
+  // Шину поднимаем сами по дескриптору: после BI_BASIC (без скана)    
+  // пины Wire1 не настроены, и транзакции ушли бы на дефолтные.    
+  w->setSDA(device_SI[2]);    
+  w->setSCL(device_SI[3]);    
+  w->begin();    
+  w->setClock(400000);   // смена тона = транзакция; 400 кГц ≈ 250 мкс на 8 байт    
+  if (!si5351_init(w)) return false;    
+    
+  s_initialized = true;    
+  return true;    
+}    
   
 static bool si_prepare_grid(uint64_t base_mHz, uint64_t step_mHz, uint8_t ntones) {  
   if (!s_initialized || ntones > 8) return false;  
@@ -93,9 +98,12 @@ static bool si_set_tone(uint8_t idx) {
   
 static void si_poll(void) { /* нет фоновой работы */ }  
   
-static bool si_is_ready(void) {  
-  return s_initialized && si5351_ping();  
-}  
+static bool si_is_ready(void) {    
+  // si5351_ping() должен использовать ту же шину, что и si_init —    
+  // проверьте, что драйвер хранит TwoWire* из si5351_init(),    
+  // а не ходит по дефолтному Wire.    
+  return s_initialized && si5351_ping();    
+}    
   
 static uint64_t si_actual_mHz(void) {  
   return s_base_mHz;   // Si5351 не сообщает фактическую частоту  

@@ -4,7 +4,8 @@
 //   HELP          — список команд  
 //   STATUS        — состояние автомата, RTC, VFO, датчиков  
 //   SCAN          — принудительный I2C-скан (board_init BI_FULL_SCAN)  
-//   DEVICES       — дамп DEVICES.TBL  
+//   DEVICES       — дамп DEVICES.TBL    
+//   DEVTABLE      — таблица устройств (слоты, пины, адреса)    
 //   FMTEST        — диагностика RAM-диска и MSC (главное для текущей отладки)  
 //   FMTABLE       — таблица файлов (кластеры, размеры)  
 //   LOGDUMP       — содержимое LOG.TXT в порт  
@@ -47,7 +48,7 @@ static uint8_t s_len = 0;
 // ----------------------------------------------------------------------------  
 static void cmd_help() {  
   Serial.println(F("--- Команды ---"));  
-  Serial.println(F("HELP STATUS SCAN DEVICES FMTEST FMTABLE LOGDUMP"));    
+  Serial.println(F("HELP STATUS SCAN DEVICES DEVTABLE FMTEST FMTABLE LOGDUMP"));      
   Serial.println(F("CLIMATE SCHED CAL EXTREME TXTEST REBOOT WIPEDEV"));    
 }  
   
@@ -108,6 +109,29 @@ static void cmd_devices() {
     if ((i & 15) == 15) Serial.println();  
   }  
   Serial.println();  
+}
+
+// Таблица устройств — как printDeviceTable() в RP2040_beacon  
+static void cmd_devtable() {  
+  const uint8_t* t = board_devices_table();   // 6 слотов по 5 байт  
+  static const char* names[6] =  
+    {"device_SI", "device_DS", "device_BM",  
+     "device_AH", "device_AT", "device_DL"};  
+  
+  Serial.println(F("=========================================================================="));  
+  Serial.println(F("  Устройство   PIN SDA   PIN SCL   Wire No   Address     Имя"));  
+  Serial.println(F("--------------------------------------------------------------------------"));  
+  
+  char buf[96];  
+  for (uint8_t i = 0; i < 6; i++) {  
+    const uint8_t* d = t + i * 5;  
+    if (d[0] == 0) continue;   // слот пуст — строку пропускаем  
+    snprintf(buf, sizeof(buf),  
+             "  %-10s    %2u        %2u        %u        0x%02X       %s",  
+             names[i], d[2], d[3], d[1], d[4], names[i]);  
+    Serial.println(buf);  
+  }  
+  Serial.println(F("=========================================================================="));  
 }  
 
 static void cmd_sched() {  
@@ -132,7 +156,8 @@ static void serial_cmd_exec(char* cmd) {
   
   if      (!strcmp(cmd, "HELP"))    cmd_help();  
   else if (!strcmp(cmd, "STATUS"))  cmd_status();  
-  else if (!strcmp(cmd, "SCAN"))    board_init(BI_FULL_SCAN);  
+  else if (!strcmp(cmd, "SCAN"))    { board_init(BI_FULL_SCAN); cmd_devtable(); }    
+  else if (!strcmp(cmd, "DEVTABLE")) cmd_devtable();    
   else if (!strcmp(cmd, "DEVICES")) cmd_devices();  
   else if (!strcmp(cmd, "FMTEST"))  cmd_fmtest();  
   else if (!strcmp(cmd, "FMTABLE")) cmd_fmtable();  

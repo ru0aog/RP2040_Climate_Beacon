@@ -223,7 +223,9 @@ static void st_error_recovery() {
 
 void setup() {  
   fm_msc_register();            // MSC-дескрипторы ПЕРВЫМИ — до энумерации  
-  Serial.begin(115200);  
+  Serial.begin(115200);
+  led_init();
+  led_set(0, 0, 100);
   uint32_t t0 = millis();  
   while (!Serial && (millis() - t0) < 2000) { TinyUSBDevice.task(); }  
   serial_cmd_init();  
@@ -232,7 +234,8 @@ void setup() {
   beacon_init();  
   flash_store_init();           // ДО fm_init: скан слотов  
   fm_init();                    // восстановление файлов + fm_set_ready()  
-  
+  led_set(100, 0, 0);
+
   cfg_defaults(&hw_cfg, &tx_cfg);  
   scheduler_init();             // ДО cfg_parse_tx — парсер пишет в scheduler_tasks()  
   cfg_parse_set(fm_file_data(FM_SET), fm_file_size(FM_SET), &hw_cfg);  
@@ -240,25 +243,30 @@ void setup() {
   debug_flag = hw_cfg.debug_flag;  
   
   power_init();                 // hw_cfg заполнен — пины корректны  
-  led_init();  
-  core_sync_init();  
   
+  core_sync_init();  
+
   // Самодиагностика: FULL_SCAN при пустой DEVICES.TBL / кнопке USR  
   if (board_first_start_pending()) {  
     board_init(BI_FULL_SCAN);  
-    board_init(BI_DDS_CAL);     // калибровка разгона → паспорт  
+    //board_init(BI_DDS_CAL);     // калибровка разгона → паспорт  
   } else {  
     board_init(BI_BASIC);  
   }  
-  
+
+  //board_init(BI_BASIC);
+
   rtc_dev_init(&Wire);          // после board_init — шина жива  
   sensors_init();  
   climate_init();  
-  vfo_init();                   // после cfg_parse — hw_cfg.vfo_backend известен  
-  
+  //vfo_init();                   // после cfg_parse — hw_cfg.vfo_backend известен  
+
+  led_set(0, 100, 0);
+
   wd_init(8000);                // watchdog — последним, всё уже живо  
   diag_event(EV_SELFTEST_OK, 0);  
-  beacon_set_state(ST_IDLE);  
+  beacon_set_state(ST_IDLE);
+  led_set(0, 0, 0);
 }  
 
 void loop() {  

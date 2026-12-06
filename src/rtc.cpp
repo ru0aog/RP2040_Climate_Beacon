@@ -2,16 +2,18 @@
 // rtc.cpp — DS3231/DS1307/внутренний RTC, безопасный детект  
 // ============================================================================  
   
-#include "rtc.h"  
-#include "diagnostics.h"  
-#include "beacon_state.h"  
-#include <pico/stdlib.h>  
-#include <hardware/rtc.h>  
-#include <pico/util/datetime.h>  
-
-extern bool debug_flag;   // определён в RP2040_Climate_Beacon.ino  
-static TwoWire*  s_wire = nullptr;  
-static RtcStatus s_st   = { RTC_NONE, false, false, false };  
+#include "rtc.h"    
+#include "diagnostics.h"    
+#include "beacon_state.h"    
+#include "board_init.h"        // device_DS — шина/пины/адрес из DEVICES.TBL    
+#include <pico/stdlib.h>    
+#include <hardware/rtc.h>    
+#include <pico/util/datetime.h>    
+  
+extern bool debug_flag;   // определён в RP2040_Climate_Beacon.ino    
+static TwoWire*  s_wire = nullptr;    
+static uint8_t   s_addr = RTC_I2C_ADDRESS;   // адрес из device_DS[4]    
+static RtcStatus s_st   = { RTC_NONE, false, false, false };    
 static uint32_t  s_last_poll_ms = 0;  
 #define RTC_POLL_INTERVAL_MS  30000UL  
   
@@ -24,27 +26,27 @@ static uint8_t from_bcd(uint8_t v) { return ((v >> 4) * 10) + (v & 0x0F); }
 // ----------------------------------------------------------------------------  
 // Низкоуровневый I2C  
 // ----------------------------------------------------------------------------  
-static bool rtc_read_reg(uint8_t reg, uint8_t* val) {  
-  s_wire->beginTransmission(RTC_I2C_ADDRESS);  
-  s_wire->write(reg);  
-  if (s_wire->endTransmission() != 0) return false;  
-  if (s_wire->requestFrom(RTC_I2C_ADDRESS, (uint8_t)1) != 1) return false;  
-  *val = s_wire->read();  
-  return true;  
-}  
-  
-static bool rtc_write_reg(uint8_t reg, uint8_t val) {  
-  s_wire->beginTransmission(RTC_I2C_ADDRESS);  
-  s_wire->write(reg);  
-  s_wire->write(val);  
-  return s_wire->endTransmission() == 0;  
-}  
-  
-// Проверка ACK на адресе RTC  
-static bool rtc_ping() {  
-  s_wire->beginTransmission(RTC_I2C_ADDRESS);  
-  return s_wire->endTransmission() == 0;  
-}  
+static bool rtc_read_reg(uint8_t reg, uint8_t* val) {    
+  s_wire->beginTransmission(s_addr);    
+  s_wire->write(reg);    
+  if (s_wire->endTransmission() != 0) return false;    
+  if (s_wire->requestFrom(s_addr, (uint8_t)1) != 1) return false;    
+  *val = s_wire->read();    
+  return true;    
+}    
+    
+static bool rtc_write_reg(uint8_t reg, uint8_t val) {    
+  s_wire->beginTransmission(s_addr);    
+  s_wire->write(reg);    
+  s_wire->write(val);    
+  return s_wire->endTransmission() == 0;    
+}    
+    
+// Проверка ACK на адресе RTC    
+static bool rtc_ping() {    
+  s_wire->beginTransmission(s_addr);    
+  return s_wire->endTransmission() == 0;    
+}    
   
 // ----------------------------------------------------------------------------  
 // БЕЗОПАСНЫЙ детект DS3231 vs DS1307 (спецификация V2.3 п.1)  
@@ -122,11 +124,25 @@ static bool rtc_plausible(uint16_t y, uint8_t mo, uint8_t d) {
 // ----------------------------------------------------------------------------  
 // Инициализация  
 // ----------------------------------------------------------------------------  
-void rtc_dev_init(TwoWire* pWire) {
-  s_wire = pWire;  
-  memset(&s_st, 0, sizeof(s_st));  
-  
-  if (!rtc_ping()) {  
+void rtc_dev_init(TwoWire* pWire) {  
+  memset(&s_st, 0, sizeof(s_st));    
+    
+  // Шина/пины/адрес — из DEVICES.TBL (device_DS), а не дефолтный Wire.    
+  // pWire используется как fallback, если таблица пуста.    
+  if (device_DS[0] == 1) {    
+    s_wire = (device_DS[1] == 0) ? &Wire : &Wire1;    
+    s_addr = device_DS[4];    
+    s_wire->setSDA(device_DS[2]);    
+    s_wire->setSCL(device_DS[3]);    
+    s_wire->begin();    
+    s_wire->setClock(100000);    
+  } else {    
+    s_wire = pWire;    
+    s_addr = RTC_I2C_ADDRESS;    
+    if (s_wire) { s_wire->begin(); s_wire->setClock(100000); }    
+  }    
+    
+  if (!s_wire || !rtc_ping()) {    
     // Внешний RTC не отвечает — резерв: внутренний RTC RP2040  
     s_st.type = RTC_INTERNAL;  
     rtc_init();                          // Pico SDK: запуск внутреннего RTC  
@@ -179,10 +195,10 @@ bool rtc_get_datetime(uint16_t* year, uint8_t* mon, uint8_t* day,
   
   if (!s_wire || !s_st.responding) return false;  
   
-  s_wire->beginTransmission(RTC_I2C_ADDRESS);  
-  s_wire->write(0x00);  
-  if (s_wire->endTransmission() != 0) return false;  
-  if (s_wire->requestFrom(RTC_I2C_ADDRESS, (uint8_t)7) != 7) return false;  
+  s_wire->beginTransmission(s_addr);    
+  s_wire->write(0x00);    
+  if (s_wire->endTransmission() != 0) return false;    
+  if (s_wire->requestFrom(s_addr, (uint8_t)7) != 7) return false;    
   
   uint8_t b[7];  
   for (uint8_t i = 0; i < 7; i++) b[i] = s_wire->read();  
@@ -213,8 +229,8 @@ bool rtc_set_datetime(uint16_t year, uint8_t mon, uint8_t day,
   
   if (!s_wire || !s_st.responding) return false;  
   
-  s_wire->beginTransmission(RTC_I2C_ADDRESS);  
-  s_wire->write(0x00);  
+  s_wire->beginTransmission(s_addr);    
+  s_wire->write(0x00);    
   s_wire->write(to_bcd(sec) & 0x7F);   // CH=0 — осциллятор разрешён  
   s_wire->write(to_bcd(min));  
   s_wire->write(to_bcd(hour) & 0x3F);  // 24-часовой режим  

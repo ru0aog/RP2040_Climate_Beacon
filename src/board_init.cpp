@@ -5,14 +5,15 @@
 // (vfo_hardware.cpp RP2040_beacon / vfo_rp2040.cpp RP2040_radiomodem).  
 // ============================================================================  
   
-#include "board_init.h"  
-#include "diagnostics.h"  
-#include "beacon_state.h"  
-#include "storage/config_parser.h"  
-#include "storage/file_manager.h"  
-#include "storage/flash_store.h"  
-#include "pico/stdlib.h"  
-#include "hardware/i2c.h"  
+#include "board_init.h"
+#include "diagnostics.h"
+#include "beacon_state.h"
+#include "storage/config_parser.h"
+#include "storage/file_manager.h"
+#include "storage/flash_store.h"
+#include "pico/stdlib.h"
+#include "hardware/i2c.h"
+#include "watchdog.h"
   
 extern HwConfig hw_cfg;  
 extern bool debug_flag;  
@@ -27,10 +28,12 @@ uint8_t device_AH[5] = {0};
 uint8_t device_AT[5] = {0};  
 uint8_t device_DL[5] = {0};  
   
-// Пары пинов для сканирования (как в V1: SDA 0,4,8,12,16,20; SCL=SDA+1)  
-static const uint8_t SCAN_PAIRS[][2] = {  
-  {0,1}, {4,5}, {8,9}, {12,13}, {16,17}, {20,21}  
-};  
+// Пары пинов: {шина, SDA, SCL} — как scanRP2040Ports() в RP2040_beacon:  
+// i2c0: SDA 0,4,8,12,16,20,24; i2c1: SDA 2,6,10,14,18,26 (SCL=SDA+1)  
+static const uint8_t SCAN_PAIRS[][3] = {    
+  {0, 0,1}, {0, 4,5}, {0, 8,9}, {0, 12,13}, {0, 16,17}, {0, 20,21}, {0, 24,25},  
+  {1, 2,3}, {1, 6,7}, {1, 10,11}, {1, 14,15}, {1, 18,19}, {1, 26,27}  
+};    
 #define SCAN_PAIRS_COUNT (sizeof(SCAN_PAIRS)/sizeof(SCAN_PAIRS[0]))  
   
 // ----------------------------------------------------------------------------  
@@ -42,8 +45,13 @@ static bool pin_excluded(uint8_t pin) {
   int start = 0;  
   while (start <= (int)ex.length()) {  
     int comma = ex.indexOf(',', start);  
-    String tok = (comma < 0) ? ex.substring(start) : ex.substring(start, comma);  
-    if (tok.toInt() == pin && tok.length() > 0) return true;  
+    String tok = (comma < 0) ? ex.substring(start) : ex.substring(start, comma);    
+    tok.trim();    
+    // Только числовой токен: "abc".toInt()==0 молча исключил бы пин 0    
+    if (tok.length() > 0 && (int)tok.toInt() == pin) {    
+      // toInt не отличает "0" от мусора — проверяем первый символ    
+      if (isdigit(tok[0])) return true;    
+    }    
     if (comma < 0) break;  
     start = comma + 1;  
   }  
@@ -70,16 +78,24 @@ static void i2c_bus_recovery(uint8_t sda, uint8_t scl) {
 // ----------------------------------------------------------------------------  
 static void scan_pair(TwoWire* wire, uint8_t sda, uint8_t scl,  
                       uint8_t* found, uint8_t* found_n) {  
-  *found_n = 0;  
-  wire->setSDA(sda);  
-  wire->setSCL(scl);  
-  wire->begin();  
+  *found_n = 0;    
+  wire->end();              // сброс предыдущей конфигурации шины  
+  wire->setSDA(sda);    
+  wire->setSCL(scl);    
+  wire->begin();    
   wire->setClock(100000);  
   delay(5);  
   
-  for (uint8_t addr = 0x08; addr <= 0x77 && *found_n < 8; addr++) {  
-    wire->beginTransmission(addr);  
-    if (wire->endTransmission() == 0) {  
+  for (uint8_t addr = 0x08; addr <= 0x77 && *found_n < 8; addr++) {    
+    wire->beginTransmission(addr);    
+    uint32_t t0 = millis();    
+    uint8_t rc = wire->endTransmission();    
+    if (millis() - t0 > 50) {          // шина зависла — прерываем пару    
+      if (debug_flag) Serial.printf("[SCAN] SDA=%u SCL=%u timeout @0x%02X\n",    
+                                    sda, scl, addr);    
+      break;    
+    }    
+    if (rc == 0) {    
       found[(*found_n)++] = addr;  
       if (debug_flag) Serial.printf("[SCAN] SDA=%u SCL=%u -> 0x%02X\n",  
                                     sda, scl, addr);  
@@ -92,6 +108,8 @@ static void scan_pair(TwoWire* wire, uint8_t sda, uint8_t scl,
 // ----------------------------------------------------------------------------  
 // Классификация найденного адреса в дескриптор устройства  
 // ----------------------------------------------------------------------------  
+static bool deep_verify(uint8_t addr, uint8_t wire_no, uint8_t sda, uint8_t scl);  
+  
 static void classify(uint8_t addr, uint8_t wire_no, uint8_t sda, uint8_t scl) {  
   uint8_t* slot = nullptr;  
   switch (addr) {  
@@ -103,25 +121,98 @@ static void classify(uint8_t addr, uint8_t wire_no, uint8_t sda, uint8_t scl) {
     case 0x54: case 0x55: case 0x56: case 0x57: slot = device_AT; break;  
     default:   slot = device_DL; break;   // неизвестное — в резерв  
   }  
-  if (slot[0] == 1) return;   // уже найдено на другой паре — первое wins  
-  slot[0] = 1; slot[1] = wire_no; slot[2] = sda; slot[3] = scl; slot[4] = addr;  
+  if (slot[0] == 1) return;   // уже найдено на другой паре — первое wins    
+  // Глубокая верификация: ACK без ответа регистром = ложное устройство    
+  if (!deep_verify(addr, wire_no, sda, scl)) {    
+    if (debug_flag) Serial.printf("[SCAN] 0x%02X на %u/%u — ACK есть, чип не подтвердился\n",    
+                                  addr, sda, scl);    
+    return;    
+  }    
+  slot[0] = 1; slot[1] = wire_no; slot[2] = sda; slot[3] = scl; slot[4] = addr;    
 }  
+
+// ----------------------------------------------------------------------------  
+// Глубокая верификация: ACK мало — читаем характерный регистр чипа.  
+// Как hardware_verified в RP2040_beacon: устройство должно ответить данными.  
+// Возвращает true, если чип подтвердил себя регистром.  
+// ----------------------------------------------------------------------------  
+static bool deep_verify(uint8_t addr, uint8_t wire_no, uint8_t sda, uint8_t scl) {  
+  TwoWire* w = wire_no ? &Wire1 : &Wire;  
+  w->setSDA(sda); w->setSCL(scl);  
+  w->begin(); w->setClock(100000);  
+  bool ok = false;  
   
+  switch (addr) {  
+    case 0x60: {   // Si5351: рег.0 = SYS_INIT/DIV — читаем, любой ответ = жив    
+      w->beginTransmission(0x60); w->write(0x00);    
+      if (w->endTransmission(false) == 0 && w->requestFrom(0x60, (uint8_t)1) == 1) {    
+        w->read();    
+        ok = true;    
+      }    
+      break;    
+    }    
+    case 0x68: {   // DS3231/DS1307: рег.0 = секунды, бит7=CH; значение BCD ≤ 0x59  
+      w->beginTransmission(0x68); w->write(0x00);  
+      if (w->endTransmission(false) == 0 && w->requestFrom(0x68, (uint8_t)1) == 1) {  
+        uint8_t sec = w->read() & 0x7F;  
+        ok = (sec <= 0x59);   // BCD-секунды — мусор отсеивается  
+      }  
+      break;  
+    }  
+    case 0x76: case 0x77: {   // BMP280/BME280: рег.0xD0 = chip_id (0x58/0x60)  
+      w->beginTransmission(addr); w->write(0xD0);  
+      if (w->endTransmission(false) == 0 && w->requestFrom(addr, (uint8_t)1) == 1) {  
+        uint8_t id = w->read();  
+        ok = (id == 0x58 || id == 0x60);   // BMP280 / BME280  
+      }  
+      break;  
+    }  
+    case 0x38: {   // AHT20: рег. статуса 0x71, бит3 (0x08) = calibrated  
+      w->beginTransmission(0x38); w->write(0x71);  
+      if (w->endTransmission(false) == 0 && w->requestFrom(0x38, (uint8_t)1) == 1)  
+        ok = (w->read() & 0x08);  
+      break;  
+    }  
+    case 0x50 ... 0x57: {   // AT24Cxx: чтение байта по адресу 0 — ACK+данные    
+      w->beginTransmission(addr); w->write(0x00); w->write(0x00);    
+      if (w->endTransmission(false) == 0 && w->requestFrom(addr, (uint8_t)1) == 1) {    
+        w->read();    
+        ok = true;   // requestFrom вернул байт — чип ответил данными    
+      }    
+      break;    
+    }    
+    default:       // неизвестное — верифицировать нечем, доверяем ACK  
+      ok = true;  
+      break;  
+  }  
+  w->end();  
+  return ok;  
+}  
+
 // ----------------------------------------------------------------------------  
 // Полный скан  
 // ----------------------------------------------------------------------------  
-void board_full_scan() {  
-  memset(device_SI, 0, 5); memset(device_DS, 0, 5); memset(device_BM, 0, 5);  
-  memset(device_AH, 0, 5); memset(device_AT, 0, 5); memset(device_DL, 0, 5);  
-  
+void board_full_scan() {    
+  memset(device_SI, 0, 5); memset(device_DS, 0, 5); memset(device_BM, 0, 5);    
+  memset(device_AH, 0, 5); memset(device_AT, 0, 5); memset(device_DL, 0, 5);    
+    
+  wd_resume(WD_CH_I2C);   // канал suspended по умолчанию — открыть на время скана  
   for (uint8_t i = 0; i < SCAN_PAIRS_COUNT; i++) {  
-    uint8_t sda = SCAN_PAIRS[i][0], scl = SCAN_PAIRS[i][1];  
-    if (pin_excluded(sda) || pin_excluded(scl)) continue;  
-    uint8_t found[8]; uint8_t n;  
-    scan_pair(&Wire, sda, scl, found, &n);  
-    for (uint8_t k = 0; k < n; k++) classify(found[k], 0, sda, scl);  
+    uint8_t bus = SCAN_PAIRS[i][0];
+    uint8_t sda = SCAN_PAIRS[i][1], scl = SCAN_PAIRS[i][2];
+    // Системные пины: LED (GP16/GP23) и heartbeat (GP25) — не сканировать
+    // никогда, иначе ломается LED и ловятся ложные устройства (DL-мусор)
+    if (sda == 16 || scl == 16 || sda == 23 || scl == 23 ||
+        sda == 25 || scl == 25) continue;
+    if (pin_excluded(sda) || pin_excluded(scl)) continue;
+    uint8_t found[8]; uint8_t n;
+    TwoWire* w = bus ? &Wire1 : &Wire;
+    scan_pair(w, sda, scl, found, &n);
+    for (uint8_t k = 0; k < n; k++) classify(found[k], bus, sda, scl);  
     delay(20);  
+    wd_report(WD_CH_I2C);   // 13 пар × ~112 адресов — дольше 8 с WDT  
   }  
+  wd_suspend(WD_CH_I2C);  // скан закончен — канал снова вне транзакции  
   
   // Сохранение таблицы в DEVICES.TBL + Flash  
   uint8_t tbl[30];  
@@ -168,7 +259,9 @@ static void basic_verify() {
   const uint8_t* devs[6] = {device_SI, device_DS, device_BM,  
                             device_AH, device_AT, device_DL};  
   for (uint8_t i = 0; i < 6; i++) {  
-    if (devs[i][0] == 1 && !board_ping_device(devs[i])) {  
+    if (devs[i][0] == 1 &&    
+        !(board_ping_device(devs[i]) &&    
+          deep_verify(devs[i][4], devs[i][1], devs[i][2], devs[i][3]))) {    
       // Устройство пропало — помечаем, но таблицу не стираем:  
       // runtime-статус решает, критично ли это (V2.3, трёхуровневая модель)  
       diag_event(EV_SELFTEST_FAIL, i);  
