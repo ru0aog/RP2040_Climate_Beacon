@@ -27,8 +27,10 @@ extern HwConfig hw_cfg;
 #define SI_PLL_MAX_HZ     880000000ULL  // 900 — край даташита, PLL теряет захват    
 #define SI_DENOM          0xFFFFFULL    // фиксированный знаменатель дроби  
   
-// Текущий VCO — меняется автотюном в prepare_grid  
-static uint64_t s_vco_hz = SI_PLL_MID_HZ;  
+// Текущий VCO в мГц — меняется автотюном в prepare_grid    
+static uint64_t s_vco_mHz = SI_PLL_MID_HZ * 1000ULL;    
+// Фактические регистры PLLA — для восстановления в power_on    
+static uint8_t  s_pll_regs[8] = {0x00,0x01,0x00,0x0A,0x00,0x00,0x00,0x00};    
   
 static TwoWire* s_wire = nullptr;  
 static bool     s_present = false;
@@ -99,10 +101,16 @@ static void si_pack_div(uint64_t a, uint64_t b, uint64_t c, uint8_t* out8) {
 // шаблона и отстройку спура ~f/q.    
 static bool si_best_frac(uint64_t vco, uint64_t f, uint64_t tol,    
                          uint64_t* pa, uint64_t* pp, uint64_t* pq) {    
-  uint64_t a = vco / f;    
-  if (a < 4 || a > 900) return false;    
-  uint64_t r = vco - a * f;    
-  if (r == 0) { *pa = a; *pp = 0; *pq = 1; return true; }    
+  uint64_t a = vco / f;      
+  if (a < 4 || a > 900) return false;      
+  uint64_t r = vco - a * f;      
+  if (r == 0) { *pa = a; *pp = 0; *pq = 1; return true; }      
+  // Целочисленный делитель в допуске — лучший случай (q=1, спуров нет).  
+  // Точная проверка без деления: |vco - f*a| <= tol*a  
+  {  
+    uint64_t lhs = (vco > f * a) ? vco - f * a : f * a - vco;  
+    if (lhs <= tol * a) { *pa = a; *pp = 0; *pq = 1; return true; }  
+  }  
     
   const uint64_t QMAX = 0xFFFFF;    
   uint64_t n = f, d = r;                 // Euclid: a_k = n/d    
@@ -122,14 +130,20 @@ static bool si_best_frac(uint64_t vco, uint64_t f, uint64_t tol,
       uint64_t p = pm2 + t * pm1;      
       uint64_t q = qm2 + t * qm1;      
       if (q > QMAX) { hi = t - 1; continue; }      
-      uint64_t fact = (vco * q) / (a * q + p);      
-      uint64_t err = (fact > f) ? fact - f : f - fact;      
-      if (err <= tol) { t_best = t; hi = t - 1; }  // точность есть — ищем меньший q      
-      else            { lo = t + 1; }              // мало точности — q больше      
+      // Точная проверка: |vco*q - f*(a*q+p)| <= tol*(a*q+p).  
+      // Деление (vco*q)/(a*q+p) округляет вниз до 1 мГц и теряет  
+      // точность допуска 500 мГц — сравниваем рационально.  
+      uint64_t den = a * q + p;  
+      uint64_t lhs = (vco * q > f * den) ? vco * q - f * den : f * den - vco * q;  
+      if (lhs <= tol * den) { t_best = t; hi = t - 1; }  // точность есть — ищем меньший q  
+      else                  { lo = t + 1; }              // мало точности — q больше     
     }      
-    if (t_best) {      
-      *pa = a; *pp = pm2 + t_best * pm1; *pq = qm2 + t_best * qm1;      
-      return true;      
+    if (t_best) {  
+      uint64_t p = pm2 + t_best * pm1;  
+      uint64_t q = qm2 + t_best * qm1;  
+      if (p == q) { p = 0; q = 1; ++a; }   // p/q=1 → a+1, иначе спур f/q=f  
+      *pa = a; *pp = p; *pq = q;  
+      return true;  
     }      
     uint64_t pk = pm2 + ak * pm1;    
     uint64_t qk = qm2 + ak * qm1;    
@@ -139,35 +153,39 @@ static bool si_best_frac(uint64_t vco, uint64_t f, uint64_t tol,
   return false;   // точность недостижима при q <= 0xFFFFF    
 }    
     
-// MS-делитель для заданного VCO; tol_mHz — допуск на тон    
-static bool si_calc_ms(uint64_t vco_hz, uint64_t freq_hz,    
-                       uint64_t tol_mHz, uint8_t* out8, uint64_t* out_q) {    
-  if (freq_hz < 4000) return false;    
-  uint64_t a, p, q;    
-  if (!si_best_frac(vco_hz * 1000ULL, freq_hz * 1000ULL, tol_mHz,    
-                    &a, &p, &q)) return false;    
-  si_pack_div(a, p, q, out8);    
-  if (out_q) *out_q = q;    
-  uint64_t fact = (vco_hz * 1000ULL * q) / (a * q + p);    
-  long err = (long)(fact / 1000ULL) - (long)freq_hz;    
-  Serial.printf("[MS] f=%llu a=%llu p/q=%llu/%llu spur~%llu Hz err=%ld mHz\n",    
-                (unsigned long long)freq_hz, (unsigned long long)a,    
-                (unsigned long long)p, (unsigned long long)q,    
-                (unsigned long long)(q ? freq_hz / q : 0), err);    
-  return true;    
-}    
-    
-bool si5351_calc_multisynth(uint64_t freq_mHz, uint8_t* out8) {      
-  uint64_t f = freq_mHz / 1000ULL;      
-  if (si_calc_ms(s_vco_hz, f, 0, out8, nullptr)) return true;   // точно      
-  // Точная дробь при q<=0xFFFFF недостижима — старый режим:      
-  // фиксированный знаменатель, ошибка < 1 Гц, спур близко к тону.      
-  uint64_t a = s_vco_hz / f;      
-  uint64_t b = ((s_vco_hz % f) * SI_DENOM) / f;      
-  if (a < 4 || a > 900) return false;      
-  si_pack_div(a, b, SI_DENOM, out8);      
+// MS-делитель для заданного VCO; все частоты в мГц; tol_mHz — допуск на тон      
+static bool si_calc_ms(uint64_t vco_mHz, uint64_t freq_mHz,      
+                       uint64_t tol_mHz, uint8_t* out8, uint64_t* out_q) {      
+  if (freq_mHz < 4000000ULL) return false;      
+  uint64_t a, p, q;      
+  if (!si_best_frac(vco_mHz, freq_mHz, tol_mHz, &a, &p, &q)) return false;      
+  si_pack_div(a, p, q, out8);      
+  if (out_q) *out_q = q;      
+  // err в мГц без деления: (vco*q - f*(a*q+p)) / (a*q+p)  
+  uint64_t den = a * q + p;  
+  bool neg = vco_mHz * q < freq_mHz * den;  
+  uint64_t num = neg ? freq_mHz * den - vco_mHz * q : vco_mHz * q - freq_mHz * den;  
+  long err = (long)(num / den);  
+  if (neg) err = -err;  
+  Serial.printf("[MS] f=%llu a=%llu p/q=%llu/%llu spur~%llu Hz err=%ld mHz\n",      
+                (unsigned long long)(freq_mHz / 1000ULL), (unsigned long long)a,      
+                (unsigned long long)p, (unsigned long long)q,      
+                (unsigned long long)(q ? (freq_mHz / 1000ULL) / q : 0), err);      
   return true;      
-}    
+}      
+      
+bool si5351_calc_multisynth(uint64_t freq_mHz, uint8_t* out8) {        
+  if (si_calc_ms(s_vco_mHz, freq_mHz, 0, out8, nullptr)) return true;  // точно        
+  // Точная дробь при q<=0xFFFFF недостижима — старый режим:        
+  // фиксированный знаменатель, ошибка < 1 Гц, спур близко к тону.        
+  uint64_t f = freq_mHz / 1000ULL;        
+  uint64_t vco = s_vco_mHz / 1000ULL;        
+  uint64_t a = vco / f;        
+  uint64_t b = ((vco % f) * SI_DENOM) / f;        
+  if (a < 4 || a > 900) return false;        
+  si_pack_div(a, b, SI_DENOM, out8);        
+  return true;        
+}      
 
 
 // ----------------------------------------------------------------------------  
@@ -204,10 +222,12 @@ bool si5351_init(TwoWire* pWire) {
     (uint8_t)(2560 >> 8), (uint8_t)(2560 & 0xFF),  // P1  
     0x00, 0x00, 0x00                         // P2 = 0  
   };  
-  si_write_burst(SI_REG_MSNA_P1, plla, 8);  
-  si_write(SI_REG_PLL_RESET, 0xA0);          // повторный сброс после записи MSNA    
-  s_oeb_shadow = 0xFF;                       // тень = реальность после init    
-  s_vco_hz = SI_PLL_MID_HZ;                  // VCO = 600 МГц, как записано в PLLA    
+  memcpy(s_pll_regs, plla, 8);    
+  si_write_burst(SI_REG_MSNA_P1, plla, 8);    
+  si_write(SI_REG_PLL_RESET, 0xA0);          // повторный сброс после записи MSNA      
+  s_oeb_shadow = 0xFF;                       // тень = реальность после init      
+  s_vco_mHz = SI_PLL_MID_HZ * 1000ULL;       // VCO = 600 МГц, как записано в PLLA      
+  s_divby4[0] = s_divby4[1] = s_divby4[2] = false;    
     
   return true;      
 }    
@@ -236,25 +256,28 @@ static bool si5351_tune_pll(const uint64_t* freqs_mHz, uint8_t n) {
   const uint64_t TOL = 500;                     // 0.5 Гц на тон      
   const uint64_t XT = SI_XTAL_HZ * 1000ULL;     // кварц в мГц      
       
-  uint64_t best_vco = 0, best_d = 0;      
-  double   best_score = -1;      
-  bool     best_exact = false;      
+  uint64_t best_vco = 0, best_d = 0;  
+  uint64_t best_aerr = ~0ULL;          // ошибка якоря, мГц — первичный ключ  
+  double   best_score = -1;  
       
   for (uint64_t d = 4; d <= 900; d += 2) {      
     uint64_t vco_t = f0 * d;                    // целевой VCO, мГц      
     if (vco_t < SI_PLL_MIN_HZ * 1000ULL ||      
         vco_t > SI_PLL_MAX_HZ * 1000ULL) continue;      
       
-    // ФАКТИЧЕСКИЙ VCO из коэффициентов PLLA (c = 0xFFFFF)      
-    uint64_t pa = vco_t / XT;      
-    uint64_t pb = ((vco_t % XT) * SI_DENOM) / XT;      
-    uint64_t vco = XT * pa + (XT * pb) / SI_DENOM;      
-      
-    // Якорь: integer-делитель d, ошибка в допуске; точный — приоритет      
-    uint64_t fa = vco / d;      
-    uint64_t aerr = (fa > f0) ? fa - f0 : f0 - fa;      
-    if (aerr > TOL) continue;      
-    bool exact = (vco % f0) == 0;      
+    // ФАКТИЧЕСКИЙ VCO из коэффициентов PLLA (c = 0xFFFFF);        
+    // pb — округление к ближайшему, иначе систематический сдвиг вниз        
+    uint64_t pa = vco_t / XT;  
+    uint64_t pb = ((vco_t % XT) * SI_DENOM + XT / 2) / XT;  
+    if (pb >= SI_DENOM) { ++pa; pb = 0; }   // перенос, не кламп  
+    uint64_t vco = XT * pa + (XT * pb) / SI_DENOM;  
+  
+    // Якорь: integer-делитель d; точность — по фактической ошибке,  
+    // а не по делимости vco%f0 (после округления PLLA она почти  
+    // никогда не выполняется, хотя якорь может быть точным)  
+    uint64_t fa = vco / d;  
+    uint64_t aerr = (fa > f0) ? fa - f0 : f0 - fa;  
+    if (aerr > TOL) continue;  
       
     // Остальные тоны: худшая отстройка спура min(f_i / q_i)        
     double score = 0;           // n==1: нет не-якорных тонов — 0, не мусор      
@@ -270,31 +293,33 @@ static bool si5351_tune_pll(const uint64_t* freqs_mHz, uint8_t n) {
     }      
     if (!ok) continue;      
       
-    // Лексикографически: сначала точный якорь, потом отстройка спура      
-    if ((exact && !best_exact) ||      
-        (exact == best_exact && score > best_score)) {      
-      best_exact = exact; best_score = score;      
-      best_vco = vco; best_d = d;      
-    }      
+    // Лексикографически: сначала минимальная ошибка якоря, потом спур  
+    if (aerr < best_aerr ||  
+        (aerr == best_aerr && score > best_score)) {  
+      best_aerr = aerr; best_score = score;  
+      best_vco = vco; best_d = d;  
+    }  
   }      
   if (!best_vco) return false;      
       
-  // PLLA на best_vco (мГц → коэффициенты)      
-  uint64_t pa = best_vco / XT;      
-  uint64_t pb = ((best_vco % XT) * SI_DENOM) / XT;      
-  uint8_t plla[8];      
-  si_pack_div(pa, pb, SI_DENOM, plla);      
-  if (!si_write_burst(SI_REG_MSNA_P1, plla, 8)) return false;      
-  if (!si_write(SI_REG_PLL_RESET, 0xA0)) return false;      
-  delayMicroseconds(500);      
-      
-  s_vco_hz = best_vco / 1000ULL;      
-  Serial.printf("[PLL] anchor=%u D=%llu vco=%llu Hz worst_spur~%ld Hz%s\n",      
-                anchor, (unsigned long long)best_d,      
-                (unsigned long long)s_vco_hz, (long)best_score,      
-                best_exact ? " exact" : "");      
-  return true;      
-}    
+  // PLLA на best_vco (мГц → коэффициенты, округление к ближайшему)  
+  uint64_t pa = best_vco / XT;  
+  uint64_t pb = ((best_vco % XT) * SI_DENOM + XT / 2) / XT;  
+  if (pb >= SI_DENOM) { ++pa; pb = 0; }  
+  si_pack_div(pa, pb, SI_DENOM, s_pll_regs);  
+  if (!si_write_burst(SI_REG_MSNA_P1, s_pll_regs, 8)) return false;  
+  if (!si_write(SI_REG_PLL_RESET, 0xA0)) return false;  
+  delayMicroseconds(500);  
+  
+  // s_vco_mHz — ФАКТИЧЕСКИЙ VCO из записанных коэффициентов,  
+  // а не целевой: иначе MS-расчёты идут от несуществующей частоты  
+  s_vco_mHz = (pa * SI_DENOM + pb) * XT / SI_DENOM;  
+  Serial.printf("[PLL] anchor=%u D=%llu vco=%llu Hz anchor_err=%llu mHz worst_spur~%ld Hz\n",  
+                anchor, (unsigned long long)best_d,  
+                (unsigned long long)(s_vco_mHz / 1000ULL),  
+                (unsigned long long)best_aerr, (long)best_score);  
+  return true;  
+}      
 
 bool si5351_prepare_grid(const uint64_t* freqs_mHz, uint8_t n) {      
   if (n > SI_GRID_MAX || n == 0 || !s_present) return false;      
@@ -302,13 +327,19 @@ bool si5351_prepare_grid(const uint64_t* freqs_mHz, uint8_t n) {
   for (uint8_t i = 0; i < n; i++)        
     if (freqs_mHz[i] / 1000ULL > SI_PLL_MAX_HZ / 6) return false;        
   si_bus_claim();      
-  if (!si5351_tune_pll(freqs_mHz, n)) return false;   // VCO под сетку    
-  for (uint8_t i = 0; i < n; i++) {    
-    if (!si_calc_ms(s_vco_hz, freqs_mHz[i] / 1000ULL, 500,    
-                    s_grid_regs[i], nullptr))    
-      return false;    
-    s_grid_mHz[i] = freqs_mHz[i];    
-  }    
+  if (!si5351_tune_pll(freqs_mHz, n)) return false;   // VCO под сетку  
+  // Во временный массив: при ошибке на i-м тоне кэш не остаётся  
+  // частично заполненным под новый VCO  
+  uint8_t tmp_regs[SI_GRID_MAX][8];  
+  for (uint8_t i = 0; i < n; i++) {  
+    if (!si_calc_ms(s_vco_mHz, freqs_mHz[i], 500,  
+                    tmp_regs[i], nullptr)) {  
+      s_grid_n = 0;                       // кэш невалиден  
+      return false;  
+    }  
+    s_grid_mHz[i] = freqs_mHz[i];  
+  }  
+  memcpy(s_grid_regs, tmp_regs, sizeof(tmp_regs));  
   s_grid_n = n;  
   return true;  
 }  
@@ -369,13 +400,10 @@ void si5351_power_on() {
   si_bus_claim();    
   s_oeb_shadow = 0xFF;    
   si_write(SI_REG_OUTPUT_EN, s_oeb_shadow);    
-  si_write(SI_REG_CLK0_CTRL, 0x0F);    // fractional MS — как в init/carrier    
-  uint64_t a = s_vco_hz / SI_XTAL_HZ;    
-  uint64_t b = ((s_vco_hz % SI_XTAL_HZ) * SI_DENOM) / SI_XTAL_HZ;    
-  uint8_t plla[8];    
-  si_pack_div(a, b, SI_DENOM, plla);    
-  si_write_burst(SI_REG_MSNA_P1, plla, 8);    
-  si_write(SI_REG_PLL_RESET, 0xA0);    
+  si_write(SI_REG_CLK0_CTRL, 0x0F);    // fractional MS — как в init/carrier      
+  si_write_burst(SI_REG_MSNA_P1, s_pll_regs, 8);  // фактические регистры PLLA      
+  si_write(SI_REG_PLL_RESET, 0xA0);      
+  s_divby4[0] = s_divby4[1] = s_divby4[2] = false;    
 }    
 
 // ----------------------------------------------------------------------------    
@@ -392,53 +420,83 @@ bool si5351_carrier(uint8_t clk, uint64_t freq_mHz, bool on) {
     return si_write(SI_REG_OUTPUT_EN, s_oeb_shadow);        
   }    
       
-  // Частота: multisynth-параметры из существующего калькулятора          
-  Serial.printf("[CARR] clk=%u f=%llu Hz vco=%llu Hz\n",    
-                clk, (unsigned long long)(freq_mHz / 1000ULL),    
-                (unsigned long long)s_vco_hz);    
+  // Частота: перебор кандидатов VCO — выбираем делитель с максимальной  
+  // отстройкой спура (min q → max f/q), точность 0 мГц для несущей.  
+  // Дробный делитель a < 6 нестабилен (145 МГц при VCO=600 давал ~76).  
+  // Режимы:  
+  //   f <= 146.6 МГц — обычный MS, a>=6, VCO = f*D (D=6..8 чётные);  
+  //   f >  146.6 МГц — DIVBY4 (делитель ровно 4), VCO = f*4 → до 225 МГц.  
+  uint64_t f_hz = freq_mHz / 1000ULL;  
+  const uint64_t XT = SI_XTAL_HZ * 1000ULL;  
+  bool divby4 = false;  
+  uint64_t best_vco = 0, best_a = 0, best_p = 0, best_q = 0;  
+  double   best_spur = -1;  
   
-  // Дробный делитель a < 6 у Si5351 нестабилен (145 МГц при VCO=600      
-  // давал a=4.14 → на выходе ~76 МГц). Два режима:      
-  //   f <= 150 МГц — retune VCO на f*6, integer-делитель 6;      
-  //   f >  150 МГц — DIVBY4-режим MSx (делитель ровно 4, биты [3:2]=11      
-  //                  в регистре MSx+2), VCO = f*4 → до 225 МГц.      
-  uint64_t f_hz = freq_mHz / 1000ULL;      
-  bool divby4 = false;      
-  if (f_hz && s_vco_hz / f_hz < 6) {      
-    uint64_t new_vco;      
-    if (f_hz > SI_PLL_MAX_HZ / 6) {   // >146.6 МГц — DIVBY4 или D=6 у края  
-      new_vco = f_hz * 4;  
-      divby4 = true;  
-      if (new_vco < SI_PLL_MIN_HZ) {  // 146.7–150 МГц: f*4 < 600 — fallback  
-        new_vco = f_hz * 6;           // D=6, VCO до 900 МГц (край, но работает)  
-        divby4 = false;  
-      }  
-    } else {  
-      new_vco = f_hz * 6;  
+  Serial.printf("[CARR] clk=%u f=%llu Hz vco=%llu Hz\n",  
+                clk, (unsigned long long)f_hz,  
+                (unsigned long long)(s_vco_mHz / 1000ULL));  
+  
+  if (f_hz > SI_PLL_MAX_HZ / 6) {  
+    // DIVBY4: единственный вариант — VCO = f*4  
+    uint64_t v = f_hz * 4;  
+    if (v < SI_PLL_MIN_HZ || v > 900000000ULL) return false;  
+    best_vco = v * 1000ULL; divby4 = true;  
+  } else {  
+    // Кандидаты: текущий VCO + f*D для чётных D=6..8 в диапазоне.  
+    // Скоринг: exact (p=0) приоритетно, затем max f/q.  
+    uint64_t cand[4]; uint8_t nc = 0;  
+    cand[nc++] = s_vco_mHz;  
+    for (uint64_t d = 6; d <= 8; d += 2) {  
+      uint64_t v = freq_mHz * d;  
+      if (v >= SI_PLL_MIN_HZ * 1000ULL && v <= SI_PLL_MAX_HZ * 1000ULL)  
+        cand[nc++] = v;  
     }  
-    if (new_vco < SI_PLL_MIN_HZ || new_vco > 900000000ULL) return false;  
-    uint64_t pa = new_vco / SI_XTAL_HZ;      
-    uint64_t pb = ((new_vco % SI_XTAL_HZ) * SI_DENOM) / SI_XTAL_HZ;      
-    uint8_t plla[8];      
-    si_pack_div(pa, pb, SI_DENOM, plla);      
-    if (!si_write_burst(SI_REG_MSNA_P1, plla, 8)) return false;      
-    if (!si_write(SI_REG_PLL_RESET, 0xA0)) return false;        
-    delayMicroseconds(500);            // захват PLL после reset    
-    s_vco_hz = new_vco;        
-    Serial.printf("[CARR] VCO retuned: %llu Hz (D=%s)\n",      
-                  (unsigned long long)new_vco, divby4 ? "4 DIVBY4" : "6");      
-  }      
-    
-  uint8_t regs8[8];            
-  if (divby4) {      
-    // DIVBY4: P1=0 (a=4), P2=0, P3=1 + биты [3:2]=11 в MSx+2      
-    memset(regs8, 0, 8);        
-    regs8[1] = 0x01;                    // P3 = 1 (младший байт)        
-    regs8[2] = 0x0C;                    // MSx_DIVBY4        
-  } else {        
-    if (!si5351_calc_multisynth(freq_mHz, regs8)) return false;        
-    regs8[2] &= ~0x0C;                 // снять DIVBY4, если был ранее    
-  }        
+    bool best_exact = false;  
+    for (uint8_t i = 0; i < nc; i++) {  
+      uint64_t a, p, q;  
+      if (!si_best_frac(cand[i], freq_mHz, 0, &a, &p, &q) || a < 6) continue;  
+      bool ex = (p == 0);  
+      double spur = (double)f_hz / (double)q;  
+      if ((ex && !best_exact) ||  
+          (ex == best_exact && spur > best_spur)) {  
+        best_exact = ex; best_spur = spur;  
+        best_vco = cand[i]; best_a = a; best_p = p; best_q = q;  
+      }  
+    }  
+    if (!best_vco) return false;  
+    Serial.printf("[CARR] candidates: best vco=%llu Hz a=%llu p/q=%llu/%llu spur~%ld Hz%s\n",  
+                  (unsigned long long)(best_vco / 1000ULL),  
+                  (unsigned long long)best_a,  
+                  (unsigned long long)best_p, (unsigned long long)best_q,  
+                  (long)best_spur, best_exact ? " exact" : "");  
+  }  
+  
+  // Retune PLLA, если выбранный VCO отличается от текущего  
+  if (best_vco != s_vco_mHz) {  
+    uint64_t pa = best_vco / XT;  
+    uint64_t pb = ((best_vco % XT) * SI_DENOM + XT / 2) / XT;  
+    if (pb >= SI_DENOM) { ++pa; pb = 0; }  
+    si_pack_div(pa, pb, SI_DENOM, s_pll_regs);  
+    if (!si_write_burst(SI_REG_MSNA_P1, s_pll_regs, 8)) return false;  
+    if (!si_write(SI_REG_PLL_RESET, 0xA0)) return false;  
+    delayMicroseconds(500);            // захват PLL после reset  
+    // Фактический VCO из записанных коэффициентов  
+    s_vco_mHz = (pa * SI_DENOM + pb) * XT / SI_DENOM;  
+    Serial.printf("[CARR] VCO retuned: %llu Hz (%s)\n",  
+                  (unsigned long long)(s_vco_mHz / 1000ULL),  
+                  divby4 ? "D=4 DIVBY4" : "MS");  
+  }  
+  
+  uint8_t regs8[8];  
+  if (divby4) {  
+    // DIVBY4: P1=0 (a=4), P2=0, P3=1 + биты [3:2]=11 в MSx+2  
+    memset(regs8, 0, 8);  
+    regs8[1] = 0x01;                    // P3 = 1 (младший байт)  
+    regs8[2] = 0x0C;                    // MSx_DIVBY4  
+  } else {  
+    si_pack_div(best_a, best_p, best_q, regs8);  // коэффициенты уже выбраны  
+    regs8[2] &= ~0x0C;                 // снять DIVBY4, если был ранее  
+  }  
       
   // Пишем MSx (база 42 + 8*clk)        
   if (!si_write_burst(SI_REG_MS0_P1 + 8 * clk, regs8, 8)) return false;        
@@ -462,6 +520,6 @@ bool si5351_carrier(uint8_t clk, uint64_t freq_mHz, bool on) {
 }      
 
 // Фактический VCO после автотюна — для калибровки XOSC_PPB и диагностики    
-uint64_t si5351_vco_hz() { return s_vco_hz; }    
+uint64_t si5351_vco_hz() { return s_vco_mHz / 1000ULL; }      
 
 TwoWire* si5351_wire() { return s_wire; }  
