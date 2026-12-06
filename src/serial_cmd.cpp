@@ -15,25 +15,26 @@
 //   TXTEST        — одна тестовая JTTY-передача вне расписания  
 //   REBOOT        — перезагрузка  
 //   WIPEDEV       — стереть DEVICES.TBL (следующий старт = первый)    
-//   SETTIME       — установка RTC: SETTIME YYYY-MM-DD HH:MM:SS DOW    
+//   SETTIME       — установка RTC: SETTIME YYYY-MM-DD HH:MM:SS DOW      
+//   TIME          — текущее время RTC      
 // ============================================================================  
   
-#include "serial_cmd.h"  
-#include "config.h"  
-#include "diagnostics.h"  
-#include "beacon_state.h"  
-#include "board_init.h"  
-#include "rtc.h"  
-#include "climate.h"  
-#include "sensors.h"  
-#include "storage/file_manager.h"  
-#include "storage/flash_store.h"  
-#include "storage/config_parser.h"  
-#include "vfo/vfo.h"    
-#include "scheduler.h"   // TaskItem, scheduler_tasks, MAX_SCHEDULE_TASKS    
-#include "tusb.h"   // tud_cdc_available, tud_cdc_read_char    
-#include <Adafruit_TinyUSB.h>  
-  
+#include "serial_cmd.h"
+#include "config.h"
+#include "diagnostics.h"
+#include "beacon_state.h"
+#include "board_init.h"
+#include "rtc.h"
+#include "climate.h"
+#include "sensors.h"
+#include "storage/file_manager.h"
+#include "storage/flash_store.h"
+#include "storage/config_parser.h"
+#include "vfo/vfo.h"
+#include "scheduler.h"   // TaskItem, scheduler_tasks, MAX_SCHEDULE_TASKS
+#include "tusb.h"   // tud_cdc_available, tud_cdc_read_char
+#include <Adafruit_TinyUSB.h>
+
 extern BeaconRuntime rt;  
 extern HwConfig hw_cfg;  
 extern TxConfig tx_cfg;  
@@ -51,7 +52,8 @@ static void cmd_help() {
   Serial.println(F("--- Команды ---"));  
   Serial.println(F("HELP STATUS SCAN DEVICES DEVTABLE FMTEST FMTABLE LOGDUMP"));      
   Serial.println(F("CLIMATE SCHED CAL EXTREME TXTEST REBOOT WIPEDEV"));      
-  Serial.println(F("SETTIME YYYY-MM-DD HH:MM:SS DOW — установка RTC (1=Пн..7=Вс)"));    
+  Serial.println(F("SETTIME YYYY-MM-DD HH:MM:SS DOW — установка RTC (1=Пн..7=Вс)"));      
+  Serial.println(F("TIME — текущее время RTC"));      
 }  
   
 static void cmd_status() {  
@@ -172,6 +174,17 @@ static void cmd_settime(const char* args) {
     Serial.println(F("SETTIME: записано, но readback не удался"));    
 }    
 
+// TIME — текущее время RTC  
+static void cmd_time() {  
+  uint16_t y; uint8_t mo, d, h, mi, s, w;  
+  if (!rtc_get_datetime(&y, &mo, &d, &h, &mi, &s, &w)) {  
+    Serial.println(F("RTC unavailable"));  
+    return;  
+  }  
+  Serial.printf("%04u-%02u-%02u %02u:%02u:%02u dow=%u%s\n",  
+                y, mo, d, h, mi, s, w,  
+                rt.rtc_time_valid ? "" : " (INVALID)");  
+}  
 
 // ----------------------------------------------------------------------------  
 // Диспетчер  
@@ -196,11 +209,12 @@ static void serial_cmd_exec(char* cmd) {
   else if (!strcmp(cmd, "EXTREME")) board_init(BI_EXTREME);  
   else if (!strcmp(cmd, "TXTEST"))  { Serial.println("TX: -> ST_TX_PREPARE");    
                                       beacon_set_state(ST_TX_PREPARE); }    
-  else if (!strncmp(cmd, "SETTIME", 7)) {    
-            // пропускаем "SETTIME" и пробелы перед аргументами    
-            const char* a = cmd + 7;    
-            while (*a == ' ') a++;    
-            cmd_settime(a); }    
+  else if (!strncmp(cmd, "SETTIME", 7)) {      
+            // пропускаем "SETTIME" и пробелы перед аргументами      
+            const char* a = cmd + 7;      
+            while (*a == ' ') a++;      
+            cmd_settime(a); }      
+  else if (!strcmp(cmd, "TIME"))    cmd_time();  
   else if (!strcmp(cmd, "REBOOT"))  { Serial.println("reboot..."); delay(100);  
                                       rp2040.reboot(); }  
   else if (!strcmp(cmd, "WIPEDEV")) { static const uint8_t z = 0;  
