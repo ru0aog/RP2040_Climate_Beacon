@@ -9,7 +9,8 @@
 #include "led.h"  
 #include "beacon_state.h"     // rt.state, rt.is_transmitting  
   
-#define LED_PIN   16          // WS2812B на RP2040-Zero  
+#define LED_PIN   16          // WS2812B на RP2040-Zero    
+#define LED2_PIN  25          // однотонный LED на полноформатной Pico    
   
 static bool s_enabled = true;  
   
@@ -48,12 +49,15 @@ void __not_in_flash_func(led_set)(uint8_t r, uint8_t g, uint8_t b) {
   
 void __not_in_flash_func(led_off)(void) { led_set(0, 0, 0); }  
   
-void led_init(void) {  
-  gpio_init(LED_PIN);  
-  gpio_set_dir(LED_PIN, GPIO_OUT);  
-  sio_hw->gpio_clr = (1u << LED_PIN);  
-  led_set(0, 0, 10);   // слабый синий — маркер старта  
-}  
+void led_init(void) {    
+  gpio_init(LED_PIN);    
+  gpio_set_dir(LED_PIN, GPIO_OUT);    
+  sio_hw->gpio_clr = (1u << LED_PIN);    
+  gpio_init(LED2_PIN);                 // GP25 — полноформатная плата    
+  gpio_set_dir(LED2_PIN, GPIO_OUT);    
+  sio_hw->gpio_clr = (1u << LED2_PIN);    
+  led_set(0, 0, 10);   // слабый синий — маркер старта    
+}    
   
 // ----------------------------------------------------------------------------  
 // Heartbeat: огибающая 0..50 по фазе 1 с; цвет — по состоянию маяка.  
@@ -81,8 +85,17 @@ void led_poll(void) {
     r = 0; g = e; b = 0;              // норма — зелёный  
   }  
   
-  if (r != last_r || g != last_g || b != last_b) {  
-    led_set(r, g, b);  
-    last_r = r; last_g = g; last_b = b;  
-  }  
-}  
+  if (r != last_r || g != last_g || b != last_b) {    
+    led_set(r, g, b);    
+    last_r = r; last_g = g; last_b = b;    
+  }    
+  
+  // GP25: мигает в такт огибающей — живой loop() виден и на обычной Pico    
+  static bool last_on = false;    
+  bool on = (e > 0);    
+  if (on != last_on) {    
+    if (on) sio_hw->gpio_set = (1u << LED2_PIN);    
+    else    sio_hw->gpio_clr = (1u << LED2_PIN);    
+    last_on = on;    
+  }    
+}    
