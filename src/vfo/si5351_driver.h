@@ -30,8 +30,12 @@ bool si5351_set_freq_mHz(uint64_t freq_mHz);
 // Возвращает false, если частота вне диапазона Si5351.  
 bool si5351_calc_multisynth(uint64_t freq_mHz, uint8_t* out_regs8);  
   
-// Включение/выключение выхода CLK0 (OE + драйвер).  
-void si5351_output_enable(bool on);  
+// Включение/выключение выхода CLK0 (OE + драйвер).    
+void si5351_output_enable(bool on);    
+    
+// Тестовая несущая на произвольном выходе (команда CARRIER).    
+// clk: 0..2 (CLK0..CLK2). on=false — погасить выход.    
+bool si5351_carrier(uint8_t clk, uint64_t freq_mHz, bool on);    
   
 // Полное выключение питания модуля (PIN_PWR_SI) + OE off.  
 void si5351_power_off();  

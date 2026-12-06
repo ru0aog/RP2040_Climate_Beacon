@@ -16,7 +16,8 @@
 //   REBOOT        — перезагрузка  
 //   WIPEDEV       — стереть DEVICES.TBL (следующий старт = первый)    
 //   SETTIME       — установка RTC: SETTIME YYYY-MM-DD HH:MM:SS DOW      
-//   TIME          — текущее время RTC      
+//   TIME          — текущее время RTC
+//   CARRIER       — несущая: CARRIER <clk 0..2> <freq_hz> | CARRIER OFF
 // ============================================================================  
   
 #include "serial_cmd.h"
@@ -31,6 +32,7 @@
 #include "storage/flash_store.h"
 #include "storage/config_parser.h"
 #include "vfo/vfo.h"
+#include "vfo/si5351_driver.h"  
 #include "scheduler.h"   // TaskItem, scheduler_tasks, MAX_SCHEDULE_TASKS
 #include "tusb.h"   // tud_cdc_available, tud_cdc_read_char
 #include <Adafruit_TinyUSB.h>
@@ -48,18 +50,20 @@ static uint8_t s_len = 0;
 // ----------------------------------------------------------------------------  
 // Команды  
 // ----------------------------------------------------------------------------  
-static void cmd_help() {  
-  Serial.println(F("--- Команды ---"));  
-  Serial.println(F("HELP STATUS SCAN DEVICES DEVTABLE FMTEST FMTABLE LOGDUMP"));      
-  Serial.println(F("CLIMATE SCHED CAL EXTREME TXTEST REBOOT WIPEDEV"));      
-  Serial.println(F("SETTIME YYYY-MM-DD HH:MM:SS DOW — установка RTC (1=Пн..7=Вс)"));      
-  Serial.println(F("TIME — текущее время RTC"));      
+static void cmd_help() {
+  Serial.println(F("--- Команды ---"));
+  Serial.println(F("HELP STATUS SCAN DEVICES DEVTABLE FMTEST FMTABLE LOGDUMP"));
+  Serial.println(F("CLIMATE SCHED CAL EXTREME TXTEST REBOOT WIPEDEV"));
+  Serial.println(F("SETTIME YYYY-MM-DD HH:MM:SS DOW — установка RTC (1=Пн..7=Вс)"));
+  Serial.println(F("TIME — текущее время RTC"));
+  Serial.println(F("CARRIER <clk> <freq_hz> | CARRIER OFF — тестовая несущая"));
 }  
   
-static void cmd_status() {  
-  Serial.printf("state=%d usb=%d rtc_valid=%d vfo=%d sensors=%d tx=%d\r\n",  
-    (int)rt.state, (int)rt.usb_connected, (int)rt.rtc_time_valid,  
-    (int)rt.vfo_ready, (int)rt.sensors_ready, (int)rt.is_transmitting);  
+static void cmd_status() {    
+  Serial.printf("state=%d usb=%d rtc_valid=%d vfo=%d backend=%d sensors=%d tx=%d\r\n",    
+    (int)rt.state, (int)rt.usb_connected, (int)rt.rtc_time_valid,    
+    (int)rt.vfo_ready, (int)rt.active_backend,    
+    (int)rt.sensors_ready, (int)rt.is_transmitting);    
   Serial.printf("uptime=%lu ms  heap_free~%u\r\n",  
     (unsigned long)millis(), (unsigned)rp2040.getFreeHeap());  
 }  
@@ -186,6 +190,32 @@ static void cmd_time() {
                 rt.rtc_time_valid ? "" : " (INVALID)");  
 }  
 
+// CARRIER <clk> <freq_hz> — непрерывная несущая на CLK0..CLK2    
+// CARRIER OFF — погасить все выходы    
+// Пример: CARRIER 0 14097000    
+static void cmd_carrier(const char* args) {    
+  if (!strncasecmp(args, "OFF", 3)) {    
+    for (uint8_t c = 0; c < 3; c++) si5351_carrier(c, 0, false);    
+    Serial.println(F("CARRIER off"));    
+    return;    
+  }    
+  unsigned clk; unsigned long freq;    
+  if (sscanf(args, "%u %lu", &clk, &freq) != 2 || clk > 2 ||    
+      freq < 8000UL || freq > 160000000UL) {    
+    Serial.println(F("Формат: CARRIER <clk 0..2> <freq_hz> | CARRIER OFF"));    
+    return;    
+  }    
+  if (rt.active_backend != VFO_BACKEND_SI5351) {    
+    Serial.println(F("CARRIER: backend != Si5351"));    
+    return;    
+  }    
+  if (!si5351_carrier((uint8_t)clk, (uint64_t)freq * 1000ULL, true)) {    
+    Serial.println(F("CARRIER: ошибка установки"));    
+    return;    
+  }    
+  Serial.printf("CARRIER on: CLK%u %lu Hz\n", clk, freq);    
+}    
+
 // ----------------------------------------------------------------------------  
 // Диспетчер  
 // ----------------------------------------------------------------------------  
@@ -214,7 +244,11 @@ static void serial_cmd_exec(char* cmd) {
             const char* a = cmd + 7;      
             while (*a == ' ') a++;      
             cmd_settime(a); }      
-  else if (!strcmp(cmd, "TIME"))    cmd_time();  
+  else if (!strcmp(cmd, "TIME"))    cmd_time();    
+  else if (!strncmp(cmd, "CARRIER", 7)) {    
+            const char* a = cmd + 7;    
+            while (*a == ' ') a++;    
+            cmd_carrier(a); }    
   else if (!strcmp(cmd, "REBOOT"))  { Serial.println("reboot..."); delay(100);  
                                       rp2040.reboot(); }  
   else if (!strcmp(cmd, "WIPEDEV")) { static const uint8_t z = 0;  

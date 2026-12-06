@@ -9,7 +9,8 @@
 #include "../diagnostics.h"  
 #include "../beacon_state.h"  
 #include "../storage/config_parser.h"   // hw_cfg (pin_pwr_si, si5351_clk_out)  
-  
+#include "../board_init.h"   // device_SI — пины шины из DEVICES.TBL  
+
 extern HwConfig hw_cfg;  
   
 // Регистры Si5351A  
@@ -180,5 +181,61 @@ void si5351_power_on() {
     delay(10);  
   }  
 }  
-  
+
+// ----------------------------------------------------------------------------    
+// Тестовая несущая на CLK0..CLK2 (команда CARRIER)    
+// Регистры Si5351A: OEB=3, CLKx_CTRL=16+clk, MSx база=42+8*clk    
+// ----------------------------------------------------------------------------    
+bool si5351_carrier(uint8_t clk, uint64_t freq_mHz, bool on) {      
+  if (clk > 2 || !s_present || !s_wire) return false;      
+    
+  // Перепривязка Wire1 к пинам Si5351 — шина делится с DS3231/AT24C32    
+  // (GP14/15), после rtc_poll пины указывают на часы    
+  s_wire->setSDA(device_SI[2]);    
+  s_wire->setSCL(device_SI[3]);    
+  s_wire->begin();    
+  s_wire->setClock(400000);    
+      
+  // OEB (reg 3): 0 = выход включён      
+  uint8_t oeb = 0;      
+  // читаем текущее состояние OEB, чтобы не трогать другие выходы    
+  // (если в драйвере есть si_rd/si_wr-хелперы — используйте их)    
+  s_wire->beginTransmission(SI5351_I2C_ADDR);    
+  s_wire->write(3);    
+  s_wire->endTransmission(false);    
+  s_wire->requestFrom(SI5351_I2C_ADDR, (uint8_t)1);    
+  if (s_wire->available()) oeb = s_wire->read();    
+    
+  if (!on) {    
+    oeb |= (1 << clk);                       // бит = 1 → выход off    
+    s_wire->beginTransmission(SI5351_I2C_ADDR);    
+    s_wire->write(3); s_wire->write(oeb);    
+    return s_wire->endTransmission() == 0;    
+  }    
+    
+  // Частота: multisynth-параметры из существующего калькулятора    
+  uint8_t regs8[8];    
+  if (!si5351_calc_multisynth(freq_mHz, regs8)) return false;    
+    
+  // Пишем MSx (база 42 + 8*clk)    
+  s_wire->beginTransmission(SI5351_I2C_ADDR);    
+  s_wire->write(42 + 8 * clk);    
+  for (uint8_t i = 0; i < 8; i++) s_wire->write(regs8[i]);    
+  if (s_wire->endTransmission() != 0) return false;    
+    
+  // CLKx_CTRL (16+clk): powered up, integer mode, source = PLLA    
+  // 0x0F = MSx integer, CLKx_PDN=0, src PLLA, drive 8mA —    
+  // сверьте с тем, что si5351_init пишет в reg 16 для CLK0, и повторите.    
+  s_wire->beginTransmission(SI5351_I2C_ADDR);    
+  s_wire->write(16 + clk);    
+  s_wire->write(0x0F);    
+  if (s_wire->endTransmission() != 0) return false;    
+    
+  // OEB: бит = 0 → выход on    
+  oeb &= ~(1 << clk);    
+  s_wire->beginTransmission(SI5351_I2C_ADDR);    
+  s_wire->write(3); s_wire->write(oeb);    
+  return s_wire->endTransmission() == 0;    
+}    
+
 TwoWire* si5351_wire() { return s_wire; }  
