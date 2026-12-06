@@ -125,8 +125,11 @@ static void st_tx_prepare() {
     // TXTEST без задачи расписания — берём задачу 0 как тестовую  
     s_tx_task = 0;  
   }  
-  TaskItem* t = &scheduler_tasks()[s_tx_task];    
-  s_mode = mode_jtty();   // пока единственная мода; позже — по t->mode  
+  TaskItem* t = &scheduler_tasks()[s_tx_task];      
+  if (!t->active || t->freq_hz == 0) {  
+    t->freq_hz = 14097000;   // тестовая частота для TXTEST без задачи  
+  }  
+  s_mode = mode_jtty();  
   
   // Сетка тонов: база = freq_hz + смещение мода  
   const ModeDesc* md = s_mode->desc();  
