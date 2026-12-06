@@ -44,6 +44,9 @@ bool          debug_flag = true;   // до загрузки SET.TXT — отла
 // ----------------------------------------------------------------------------  
 static const Mode* s_mode = nullptr;      // активная мода сеанса  
 static int8_t      s_tx_task = -1;        // задача расписания в работе  
+static bool        s_tx_loop = false;     // TXLOOP: кадр перезапускается бесконечно  
+  
+void txloop_set(bool on) { s_tx_loop = on; }   // вызывается из serial_cmd  
 static uint32_t    s_idle_enter_ms = 0;   // метка входа в IDLE (для SLEEP)  
   
 // ============================================================================  
@@ -180,10 +183,14 @@ static void st_tx_active() {
     return;  
   }  
   wd_report(WD_CH_TX);  
-  if (s_mode->is_finished()) {  
-    rt.last_tx_stop_reason = TX_STOP_OK;  
-    beacon_set_state(ST_TX_STOP);  
-  }  
+  if (s_mode->is_finished()) {    
+    if (s_tx_loop) {    
+      s_mode->start(time_us_64());   // новый кадр сразу, без паузы    
+    } else {    
+      rt.last_tx_stop_reason = TX_STOP_OK;    
+      beacon_set_state(ST_TX_STOP);    
+    }    
+  }    
 }  
   
 static void st_tx_stop() {  
@@ -202,8 +209,9 @@ static void st_tx_stop() {
     // Потерянный бэкенд → попытка отката на резервный  
     if (rt.last_tx_stop_reason == TX_STOP_VFO_ERROR) vfo_fallback();  
   }  
-  s_tx_task = -1;  
-  beacon_set_state(ST_IDLE);  
+  s_tx_task = -1;    
+  s_tx_loop = false;                 // одноразовый режим: стоп снимает loop    
+  beacon_set_state(ST_IDLE);    
 }  
   
 static void st_sleep() {  

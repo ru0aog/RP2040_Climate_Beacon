@@ -18,6 +18,8 @@
 //   SETTIME       — установка RTC: SETTIME YYYY-MM-DD HH:MM:SS DOW      
 //   TIME          — текущее время RTC
 //   CARRIER       — несущая: CARRIER <clk 0..2> <freq_hz> | CARRIER OFF
+//   TXLOOP        — непрерывная JTTY-посылка до TXSTOP
+//   TXSTOP        — остановить передачу
 // ============================================================================  
   
 #include "serial_cmd.h"
@@ -37,10 +39,11 @@
 #include "tusb.h"   // tud_cdc_available, tud_cdc_read_char
 #include <Adafruit_TinyUSB.h>
 
-extern BeaconRuntime rt;  
-extern HwConfig hw_cfg;  
-extern TxConfig tx_cfg;  
-  
+extern BeaconRuntime rt;    
+extern HwConfig hw_cfg;    
+extern TxConfig tx_cfg;
+extern void txloop_set(bool en);   // флаг непрерывной посылки (главный файл)  
+
 // ----------------------------------------------------------------------------  
 // Приём строки  
 // ----------------------------------------------------------------------------  
@@ -57,6 +60,7 @@ static void cmd_help() {
   Serial.println(F("SETTIME YYYY-MM-DD HH:MM:SS DOW — установка RTC (1=Пн..7=Вс)"));
   Serial.println(F("TIME — текущее время RTC"));
   Serial.println(F("CARRIER <clk> <freq_hz> | CARRIER OFF — тестовая несущая"));
+  Serial.println(F("TXLOOP — непрерывная JTTY-посылка, TXSTOP — стоп"));
 }  
   
 static void cmd_status() {    
@@ -216,6 +220,24 @@ static void cmd_carrier(const char* args) {
   Serial.printf("CARRIER on: CLK%u %lu Hz\n", clk, freq);    
 }    
 
+// TXLOOP — непрерывная JTTY-посылка до TXSTOP (для осциллографа/SDR/настройки)    
+static void cmd_txloop() {      
+  if (rt.state != ST_IDLE) {      
+    Serial.println(F("TXLOOP: автомат занят"));      
+    return;      
+  }      
+  txloop_set(true);      
+  Serial.println(F("TX: loop -> ST_TX_PREPARE (TXSTOP для остановки)"));      
+  beacon_set_state(ST_TX_PREPARE);      
+}      
+    
+// TXSTOP — остановить передачу (и снять loop-флаг)    
+static void cmd_txstop() {      
+  txloop_set(false);      
+  beacon_request_tx_stop(TX_STOP_CMD);      
+  Serial.println(F("TX: stop requested"));      
+}      
+
 // ----------------------------------------------------------------------------  
 // Диспетчер  
 // ----------------------------------------------------------------------------  
@@ -237,8 +259,10 @@ static void serial_cmd_exec(char* cmd) {
   else if (!strcmp(cmd, "SCHED"))   cmd_sched();    
   else if (!strcmp(cmd, "CAL"))     board_init(BI_DDS_CAL);  
   else if (!strcmp(cmd, "EXTREME")) board_init(BI_EXTREME);  
-  else if (!strcmp(cmd, "TXTEST"))  { Serial.println("TX: -> ST_TX_PREPARE");    
-                                      beacon_set_state(ST_TX_PREPARE); }    
+  else if (!strcmp(cmd, "TXTEST"))  { Serial.println("TX: -> ST_TX_PREPARE");      
+                                      beacon_set_state(ST_TX_PREPARE); }      
+  else if (!strcmp(cmd, "TXLOOP"))  cmd_txloop();    
+  else if (!strcmp(cmd, "TXSTOP"))  cmd_txstop();    
   else if (!strncmp(cmd, "SETTIME", 7)) {      
             // пропускаем "SETTIME" и пробелы перед аргументами      
             const char* a = cmd + 7;      
