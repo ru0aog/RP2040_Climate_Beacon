@@ -259,7 +259,7 @@ void setup() {
   rtc_dev_init(&Wire);          // после board_init — шина жива  
   sensors_init();  
   climate_init();  
-  //vfo_init();                   // после cfg_parse — hw_cfg.vfo_backend известен  
+  vfo_init();                   // после cfg_parse — hw_cfg.vfo_backend известен  
 
   led_set(0, 100, 0);
 

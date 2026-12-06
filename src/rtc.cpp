@@ -23,11 +23,13 @@ static uint32_t  s_last_poll_ms = 0;
 static uint8_t to_bcd(uint8_t v)   { return ((v / 10) << 4) | (v % 10); }  
 static uint8_t from_bcd(uint8_t v) { return ((v >> 4) * 10) + (v & 0x0F); }  
   
-// ----------------------------------------------------------------------------  
-// Низкоуровневый I2C  
-// ----------------------------------------------------------------------------  
-static bool rtc_read_reg(uint8_t reg, uint8_t* val) {      
-  rtc_bus_restart();   // Wire1 делят RTC и Si5351 — вернуть пины RTC    
+// ----------------------------------------------------------------------------    
+// Низкоуровневый I2C    
+// ----------------------------------------------------------------------------    
+static void rtc_bus_restart();   // forward decl — определение ниже    
+  
+static bool rtc_read_reg(uint8_t reg, uint8_t* val) {        
+  rtc_bus_restart();   // Wire1 делят RTC и Si5351 — вернуть пины RTC      
   s_wire->beginTransmission(s_addr);      
   s_wire->write(reg);    
   if (s_wire->endTransmission() != 0) return false;    
