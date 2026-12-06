@@ -203,9 +203,9 @@ static void cmd_carrier(const char* args) {
     Serial.println(F("CARRIER off"));    
     return;    
   }    
-  unsigned clk; unsigned long freq;    
-  if (sscanf(args, "%u %lu", &clk, &freq) != 2 || clk > 2 ||    
-      freq < 8000UL || freq > 160000000UL) {    
+  unsigned clk; unsigned long freq;      
+  if (sscanf(args, "%u %lu", &clk, &freq) != 2 || clk > 2 ||      
+      freq < 8000UL || freq > 225000000UL) {      
     Serial.println(F("Формат: CARRIER <clk 0..2> <freq_hz> | CARRIER OFF"));    
     return;    
   }    

@@ -21,11 +21,10 @@ extern HwConfig hw_cfg;
 #define SI_REG_PLL_RESET      177  
   
 // Параметры синтеза  
-// Параметры синтеза  
 #define SI_XTAL_HZ        25000000ULL   // кварц модуля 25 МГц  
 #define SI_PLL_MID_HZ     600000000ULL  // рабочая точка VCO (дефолт)  
 #define SI_PLL_MIN_HZ     600000000ULL  // диапазон VCO по даташиту  
-#define SI_PLL_MAX_HZ     900000000ULL  
+#define SI_PLL_MAX_HZ     880000000ULL  // 900 — край даташита, PLL теряет захват    
 #define SI_DENOM          0xFFFFFULL    // фиксированный знаменатель дроби  
   
 // Текущий VCO — меняется автотюном в prepare_grid  
@@ -33,7 +32,8 @@ static uint64_t s_vco_hz = SI_PLL_MID_HZ;
   
 static TwoWire* s_wire = nullptr;  
 static bool     s_present = false;
-static uint8_t  s_oeb_shadow = 0xFF;   // теневой OEB: 1 = выход off  
+static uint8_t  s_oeb_shadow = 0xFF;  
+static bool     s_divby4[3]  = {false, false, false};  // clk был в DIVBY4  
   
 // Кэш предвычисленных multisynth-параметров для сетки тонов  
 #define SI_GRID_MAX 8  
@@ -91,19 +91,83 @@ static void si_pack_div(uint64_t a, uint64_t b, uint64_t c, uint8_t* out8) {
   out8[7] = P2 & 0xFF;  
 }  
   
-// MS-делитель для заданного VCO  
-static bool si_calc_ms(uint64_t vco_hz, uint64_t freq_hz, uint8_t* out8) {  
-  if (freq_hz < 4000 || freq_hz > 200000000ULL) return false;  
-  uint64_t a = vco_hz / freq_hz;  
-  uint64_t b = ((vco_hz % freq_hz) * SI_DENOM) / freq_hz;  
-  if (a < 4 || a > 900) return false;  
-  si_pack_div(a, b, SI_DENOM, out8);  
-  return true;  
-}  
-  
-bool si5351_calc_multisynth(uint64_t freq_mHz, uint8_t* out8) {    
-  return si_calc_ms(s_vco_hz, freq_mHz / 1000ULL, out8);    
-}
+// Наилучшая рациональная аппроксимация делителя a + p/q:    
+// цепная дробь r/f, перебор конвергентов и полуконвергентов —    
+// минимальный СОКРАЩЁННЫЙ знаменатель q при |f_fact - f| <= tol.    
+// Все частоты в мГц (точность без double). q — уже сокращённый    
+// (конвергенты взаимно просты), именно он задаёт период дробного    
+// шаблона и отстройку спура ~f/q.    
+static bool si_best_frac(uint64_t vco, uint64_t f, uint64_t tol,    
+                         uint64_t* pa, uint64_t* pp, uint64_t* pq) {    
+  uint64_t a = vco / f;    
+  if (a < 4 || a > 900) return false;    
+  uint64_t r = vco - a * f;    
+  if (r == 0) { *pa = a; *pp = 0; *pq = 1; return true; }    
+    
+  const uint64_t QMAX = 0xFFFFF;    
+  uint64_t n = f, d = r;                 // Euclid: a_k = n/d    
+  uint64_t pm2 = 1, qm2 = 0;             // p_{-1}, q_{-1}    
+  uint64_t pm1 = 0, qm1 = 1;             // p_0 = 0, q_0 = 1 (a0 = 0)    
+    
+  while (d) {    
+    uint64_t ak = n / d;    
+    uint64_t rem = n - ak * d; n = d; d = rem;    
+    
+    // Полуконвергенты t=1..ak: ошибка монотонна по t — бинарный поиск      
+    // минимального t (минимального q), удовлетворяющего допуску.      
+    // Иначе при ak ~ 1e6 перебор занимал бы миллионы итераций на тон.      
+    uint64_t lo = 1, hi = ak, t_best = 0;      
+    while (lo <= hi) {      
+      uint64_t t = lo + (hi - lo) / 2;      
+      uint64_t p = pm2 + t * pm1;      
+      uint64_t q = qm2 + t * qm1;      
+      if (q > QMAX) { hi = t - 1; continue; }      
+      uint64_t fact = (vco * q) / (a * q + p);      
+      uint64_t err = (fact > f) ? fact - f : f - fact;      
+      if (err <= tol) { t_best = t; hi = t - 1; }  // точность есть — ищем меньший q      
+      else            { lo = t + 1; }              // мало точности — q больше      
+    }      
+    if (t_best) {      
+      *pa = a; *pp = pm2 + t_best * pm1; *pq = qm2 + t_best * qm1;      
+      return true;      
+    }      
+    uint64_t pk = pm2 + ak * pm1;    
+    uint64_t qk = qm2 + ak * qm1;    
+    pm2 = pm1; qm2 = qm1; pm1 = pk; qm1 = qk;    
+    if (qm1 > QMAX) break;    
+  }    
+  return false;   // точность недостижима при q <= 0xFFFFF    
+}    
+    
+// MS-делитель для заданного VCO; tol_mHz — допуск на тон    
+static bool si_calc_ms(uint64_t vco_hz, uint64_t freq_hz,    
+                       uint64_t tol_mHz, uint8_t* out8, uint64_t* out_q) {    
+  if (freq_hz < 4000) return false;    
+  uint64_t a, p, q;    
+  if (!si_best_frac(vco_hz * 1000ULL, freq_hz * 1000ULL, tol_mHz,    
+                    &a, &p, &q)) return false;    
+  si_pack_div(a, p, q, out8);    
+  if (out_q) *out_q = q;    
+  uint64_t fact = (vco_hz * 1000ULL * q) / (a * q + p);    
+  long err = (long)(fact / 1000ULL) - (long)freq_hz;    
+  Serial.printf("[MS] f=%llu a=%llu p/q=%llu/%llu spur~%llu Hz err=%ld mHz\n",    
+                (unsigned long long)freq_hz, (unsigned long long)a,    
+                (unsigned long long)p, (unsigned long long)q,    
+                (unsigned long long)(q ? freq_hz / q : 0), err);    
+  return true;    
+}    
+    
+bool si5351_calc_multisynth(uint64_t freq_mHz, uint8_t* out8) {      
+  uint64_t f = freq_mHz / 1000ULL;      
+  if (si_calc_ms(s_vco_hz, f, 0, out8, nullptr)) return true;   // точно      
+  // Точная дробь при q<=0xFFFFF недостижима — старый режим:      
+  // фиксированный знаменатель, ошибка < 1 Гц, спур близко к тону.      
+  uint64_t a = s_vco_hz / f;      
+  uint64_t b = ((s_vco_hz % f) * SI_DENOM) / f;      
+  if (a < 4 || a > 900) return false;      
+  si_pack_div(a, b, SI_DENOM, out8);      
+  return true;      
+}    
 
 
 // ----------------------------------------------------------------------------  
@@ -159,61 +223,92 @@ bool si5351_ping() {
 // Предвычисление сетки (вызывает vfo_si5351::prepare_grid)  
 // ----------------------------------------------------------------------------  
 
-// ----------------------------------------------------------------------------    
-// Автотюн VCO: центральный тон сетки — целочисленный делитель (якорь),    
-// остальные — минимальная дробность. Перебор чётных D0: VCO = f_anchor * D0    
-// в диапазоне 600..900 МГц; метрика — макс. дробная часть остальных делителей.    
-// ----------------------------------------------------------------------------    
-static bool si5351_tune_pll(const uint64_t* freqs_mHz, uint8_t n) {  
-  uint8_t anchor = n / 2;                       // центральный тон  
-  uint64_t f0 = freqs_mHz[anchor] / 1000ULL;  
-  if (!f0) return false;  
-  
-  uint64_t best_vco = 0;  
-  double   best_err = 1e9;  
-  
-  for (uint64_t d = 4; d <= 900; d += 2) {      // чётные — минимальный джиттер  
-    uint64_t vco = f0 * d;  
-    if (vco < SI_PLL_MIN_HZ || vco > SI_PLL_MAX_HZ) continue;  
-  
-    double worst = 0;  
-    for (uint8_t i = 0; i < n; i++) {  
-      if (i == anchor) continue;  
-      uint64_t fi = freqs_mHz[i] / 1000ULL;  
-      if (!fi) return false;  
-      double di = (double)vco / (double)fi;  
-      double frac = di - floor(di + 0.5);       // расстояние до integer  
-      if (frac < 0) frac = -frac;  
-      if (frac > worst) worst = frac;  
-    }  
-    if (worst < best_err) { best_err = worst; best_vco = vco; }  
-  }  
-  if (!best_vco) return false;  
-  
-  // PLL A = best_vco: feedback-делитель = VCO / XTAL, дробный a + b/c  
-  uint64_t a = best_vco / SI_XTAL_HZ;  
-  uint64_t b = ((best_vco % SI_XTAL_HZ) * SI_DENOM) / SI_XTAL_HZ;  
-  uint8_t plla[8];  
-  si_pack_div(a, b, SI_DENOM, plla);  
-  if (!si_write_burst(SI_REG_MSNA_P1, plla, 8)) return false;  
-  if (!si_write(SI_REG_PLL_RESET, 0xA0)) return false;   // PLLA reset  
-  
-  s_vco_hz = best_vco;  
-  Serial.printf("[PLL] anchor=%u D=%llu vco=%llu Hz worst_frac=%ld ppm\n",
-                anchor, (unsigned long long)(best_vco / f0),
-                (unsigned long long)best_vco, (long)(best_err * 1e6));
-  return true;  
-}  
+// ----------------------------------------------------------------------------      
+// Автотюн VCO: центральный тон сетки — целочисленный делитель (якорь),      
+// остальные — минимальный сокращённый знаменатель q (спур ~f/q).      
+// Перебор чётных D0: VCO = f_anchor * D0 в диапазоне 600..880 МГц;      
+// скоринг — точный якорь приоритетно, затем max min(f_i/q_i).      
+// ----------------------------------------------------------------------------      
+static bool si5351_tune_pll(const uint64_t* freqs_mHz, uint8_t n) {      
+  uint8_t anchor = n / 2;      
+  uint64_t f0 = freqs_mHz[anchor];              // мГц      
+  if (!f0) return false;      
+  const uint64_t TOL = 500;                     // 0.5 Гц на тон      
+  const uint64_t XT = SI_XTAL_HZ * 1000ULL;     // кварц в мГц      
+      
+  uint64_t best_vco = 0, best_d = 0;      
+  double   best_score = -1;      
+  bool     best_exact = false;      
+      
+  for (uint64_t d = 4; d <= 900; d += 2) {      
+    uint64_t vco_t = f0 * d;                    // целевой VCO, мГц      
+    if (vco_t < SI_PLL_MIN_HZ * 1000ULL ||      
+        vco_t > SI_PLL_MAX_HZ * 1000ULL) continue;      
+      
+    // ФАКТИЧЕСКИЙ VCO из коэффициентов PLLA (c = 0xFFFFF)      
+    uint64_t pa = vco_t / XT;      
+    uint64_t pb = ((vco_t % XT) * SI_DENOM) / XT;      
+    uint64_t vco = XT * pa + (XT * pb) / SI_DENOM;      
+      
+    // Якорь: integer-делитель d, ошибка в допуске; точный — приоритет      
+    uint64_t fa = vco / d;      
+    uint64_t aerr = (fa > f0) ? fa - f0 : f0 - fa;      
+    if (aerr > TOL) continue;      
+    bool exact = (vco % f0) == 0;      
+      
+    // Остальные тоны: худшая отстройка спура min(f_i / q_i)        
+    double score = 0;           // n==1: нет не-якорных тонов — 0, не мусор      
+    bool ok = true;        
+    for (uint8_t i = 0; i < n; i++) {      
+      if (i == anchor) continue;      
+      uint64_t a, p, q;      
+      if (!si_best_frac(vco, freqs_mHz[i], TOL, &a, &p, &q) || a < 6) {      
+        ok = false; break;      
+      }      
+      double spur = (double)(freqs_mHz[i] / 1000ULL) / (double)q;        
+      if (score == 0 || spur < score) score = spur;   // min по не-якорным      
+    }      
+    if (!ok) continue;      
+      
+    // Лексикографически: сначала точный якорь, потом отстройка спура      
+    if ((exact && !best_exact) ||      
+        (exact == best_exact && score > best_score)) {      
+      best_exact = exact; best_score = score;      
+      best_vco = vco; best_d = d;      
+    }      
+  }      
+  if (!best_vco) return false;      
+      
+  // PLLA на best_vco (мГц → коэффициенты)      
+  uint64_t pa = best_vco / XT;      
+  uint64_t pb = ((best_vco % XT) * SI_DENOM) / XT;      
+  uint8_t plla[8];      
+  si_pack_div(pa, pb, SI_DENOM, plla);      
+  if (!si_write_burst(SI_REG_MSNA_P1, plla, 8)) return false;      
+  if (!si_write(SI_REG_PLL_RESET, 0xA0)) return false;      
+  delayMicroseconds(500);      
+      
+  s_vco_hz = best_vco / 1000ULL;      
+  Serial.printf("[PLL] anchor=%u D=%llu vco=%llu Hz worst_spur~%ld Hz%s\n",      
+                anchor, (unsigned long long)best_d,      
+                (unsigned long long)s_vco_hz, (long)best_score,      
+                best_exact ? " exact" : "");      
+  return true;      
+}    
 
-bool si5351_prepare_grid(const uint64_t* freqs_mHz, uint8_t n) {    
-  if (n > SI_GRID_MAX || n == 0 || !s_present) return false;    
-  si_bus_claim();    
+bool si5351_prepare_grid(const uint64_t* freqs_mHz, uint8_t n) {      
+  if (n > SI_GRID_MAX || n == 0 || !s_present) return false;      
+  // JTTY: делители дробные, a>=6 → f <= VCO_max/6 = 146.6 МГц        
+  for (uint8_t i = 0; i < n; i++)        
+    if (freqs_mHz[i] / 1000ULL > SI_PLL_MAX_HZ / 6) return false;        
+  si_bus_claim();      
   if (!si5351_tune_pll(freqs_mHz, n)) return false;   // VCO под сетку    
-  for (uint8_t i = 0; i < n; i++) {  
-    if (!si_calc_ms(s_vco_hz, freqs_mHz[i] / 1000ULL, s_grid_regs[i]))  
-      return false;  
-    s_grid_mHz[i] = freqs_mHz[i];  
-  }  
+  for (uint8_t i = 0; i < n; i++) {    
+    if (!si_calc_ms(s_vco_hz, freqs_mHz[i] / 1000ULL, 500,    
+                    s_grid_regs[i], nullptr))    
+      return false;    
+    s_grid_mHz[i] = freqs_mHz[i];    
+  }    
   s_grid_n = n;  
   return true;  
 }  
@@ -230,12 +325,21 @@ bool si5351_set_freq_mHz(uint64_t freq_mHz) {
   for (uint8_t i = 0; i < s_grid_n; i++) {  
     if (s_grid_mHz[i] == freq_mHz) { regs = s_grid_regs[i]; break; }  
   }  
-  if (!regs) {  
-    if (!si5351_calc_multisynth(freq_mHz, tmp)) return false;  
-    regs = tmp;  
-  }  
-  // 8-байтный пакет на MS0 — одна I2C-транзакция на смену тона  
-  return si_write_burst(SI_REG_MS0_P1, regs, 8);  
+  if (!regs) {    
+    if (!si5351_calc_multisynth(freq_mHz, tmp)) return false;    
+    tmp[2] &= ~0x0C;                   // снять DIVBY4 после CARRIER >146 МГц    
+    regs = tmp;    
+  }    
+  // После DIVBY4-CARRIER на CLK0: снять режим и вернуть fractional.    
+  // PDN-цикл сбрасывает залипшее состояние multisynth.    
+  if (s_divby4[0]) {    
+    if (!si_write(SI_REG_CLK0_CTRL, 0x80)) return false;   // CLKx_PDN=1    
+    delayMicroseconds(50);    
+    if (!si_write(SI_REG_CLK0_CTRL, 0x0F)) return false;   // fractional    
+    s_divby4[0] = false;    
+  }    
+  // 8-байтный пакет на MS0 — одна I2C-транзакция на смену тона      
+  return si_write_burst(SI_REG_MS0_P1, regs, 8);      
 }
   
 // ----------------------------------------------------------------------------  
@@ -288,17 +392,69 @@ bool si5351_carrier(uint8_t clk, uint64_t freq_mHz, bool on) {
     return si_write(SI_REG_OUTPUT_EN, s_oeb_shadow);        
   }    
       
-  // Частота: multisynth-параметры из существующего калькулятора      
-  uint8_t regs8[8];      
-  if (!si5351_calc_multisynth(freq_mHz, regs8)) return false;      
+  // Частота: multisynth-параметры из существующего калькулятора          
+  Serial.printf("[CARR] clk=%u f=%llu Hz vco=%llu Hz\n",    
+                clk, (unsigned long long)(freq_mHz / 1000ULL),    
+                (unsigned long long)s_vco_hz);    
+  
+  // Дробный делитель a < 6 у Si5351 нестабилен (145 МГц при VCO=600      
+  // давал a=4.14 → на выходе ~76 МГц). Два режима:      
+  //   f <= 150 МГц — retune VCO на f*6, integer-делитель 6;      
+  //   f >  150 МГц — DIVBY4-режим MSx (делитель ровно 4, биты [3:2]=11      
+  //                  в регистре MSx+2), VCO = f*4 → до 225 МГц.      
+  uint64_t f_hz = freq_mHz / 1000ULL;      
+  bool divby4 = false;      
+  if (f_hz && s_vco_hz / f_hz < 6) {      
+    uint64_t new_vco;      
+    if (f_hz > SI_PLL_MAX_HZ / 6) {   // >146.6 МГц — DIVBY4 или D=6 у края  
+      new_vco = f_hz * 4;  
+      divby4 = true;  
+      if (new_vco < SI_PLL_MIN_HZ) {  // 146.7–150 МГц: f*4 < 600 — fallback  
+        new_vco = f_hz * 6;           // D=6, VCO до 900 МГц (край, но работает)  
+        divby4 = false;  
+      }  
+    } else {  
+      new_vco = f_hz * 6;  
+    }  
+    if (new_vco < SI_PLL_MIN_HZ || new_vco > 900000000ULL) return false;  
+    uint64_t pa = new_vco / SI_XTAL_HZ;      
+    uint64_t pb = ((new_vco % SI_XTAL_HZ) * SI_DENOM) / SI_XTAL_HZ;      
+    uint8_t plla[8];      
+    si_pack_div(pa, pb, SI_DENOM, plla);      
+    if (!si_write_burst(SI_REG_MSNA_P1, plla, 8)) return false;      
+    if (!si_write(SI_REG_PLL_RESET, 0xA0)) return false;        
+    delayMicroseconds(500);            // захват PLL после reset    
+    s_vco_hz = new_vco;        
+    Serial.printf("[CARR] VCO retuned: %llu Hz (D=%s)\n",      
+                  (unsigned long long)new_vco, divby4 ? "4 DIVBY4" : "6");      
+  }      
+    
+  uint8_t regs8[8];            
+  if (divby4) {      
+    // DIVBY4: P1=0 (a=4), P2=0, P3=1 + биты [3:2]=11 в MSx+2      
+    memset(regs8, 0, 8);        
+    regs8[1] = 0x01;                    // P3 = 1 (младший байт)        
+    regs8[2] = 0x0C;                    // MSx_DIVBY4        
+  } else {        
+    if (!si5351_calc_multisynth(freq_mHz, regs8)) return false;        
+    regs8[2] &= ~0x0C;                 // снять DIVBY4, если был ранее    
+  }        
       
-  // Пишем MSx (база 42 + 8*clk)      
-  if (!si_write_burst(SI_REG_MS0_P1 + 8 * clk, regs8, 8)) return false;      
-      
-  // CLKx_CTRL (16+clk): 0x0F = powered up, MSx FRACTIONAL (INT=0),      
-  // src PLLA, drive 8 mA. 0x4F включал бы integer-режим — дробная      
-  // часть делителя отбрасывается, частота уезжает (145 МГц → ~79).      
-  if (!si_write(SI_REG_CLK0_CTRL + clk, 0x0F)) return false;        
+  // Пишем MSx (база 42 + 8*clk)        
+  if (!si_write_burst(SI_REG_MS0_P1 + 8 * clk, regs8, 8)) return false;        
+        
+  // CLKx_CTRL (16+clk): powered up, src PLLA, drive 8 mA.    
+  // Обычный режим — 0x0F (fractional, INT=0): дробная часть делителя работает.    
+  // DIVBY4 — 0x4F (integer, INT=1): режим ÷4 целочисленный, fractional-    
+  // режим с ним несовместим — выход срывается.    
+  // При СМЕНЕ режима multisynth залипает внутренне (регистры пишутся,    
+  // но выход мёртв) — лечится power-cycle драйвера через CLKx_PDN.    
+  if (s_divby4[clk] != divby4) {    
+    if (!si_write(SI_REG_CLK0_CTRL + clk, 0x80)) return false;  // CLKx_PDN=1    
+    delayMicroseconds(50);    
+    s_divby4[clk] = divby4;    
+  }    
+  if (!si_write(SI_REG_CLK0_CTRL + clk, divby4 ? 0x4F : 0x0F)) return false;    
       
   // OEB: бит = 0 → выход on        
   s_oeb_shadow &= ~(1 << clk);        
