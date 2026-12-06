@@ -15,7 +15,8 @@
 #include "src/watchdog.h"  
 #include "src/sensors.h"  
 #include "src/climate.h"  
-#include "src/board_init.h"  
+#include "src/board_init.h"
+#include "src/led.h"
 #include "src/power.h" 
 #include "src/rtc.h"  
 #include "src/scheduler.h"  
@@ -273,22 +274,28 @@ void loop() {
 
 */
 
-
-void setup() {  
-  fm_init();  
-  fm_set_ready();  
-  Serial.begin(115200);  
-  uint32_t t0 = millis();  
-  while (!Serial && (millis() - t0) < 2000) {}  
-  serial_cmd_init();  
-  
+void setup() {      
+  fm_init();      
+  fm_set_ready();      
+  Serial.begin(115200);      
+  uint32_t t0 = millis();      
+  while (!Serial && (millis() - t0) < 2000) {}      
+  serial_cmd_init();      
+      
   diag_init();  
   beacon_init();  
   power_init();  
   flash_store_init();  
-}  
+  led_init();  
   
+  core_sync_init();        // +1: Core 1  
+  board_init(BI_BASIC);    // +2: пины, I2C-мьютексы; БЕЗ скана и разгона  
+}      
+    
 void loop() {  
+  core_sync_poll();  
   fm_update();  
   serial_cmd_poll();  
-}  
+  rtc_poll();  
+  led_poll();  
+}   

@@ -95,12 +95,7 @@ void beacon_process_requests() {
   s_tx_stop_req = 0;   // запрос вне TX_ACTIVE не актуален  
 }  
 
-void beacon_init(void) {  
-  memset(&rt, 0, sizeof(rt));  
-  rt.state = ST_IDLE;  
-  rt.usb_connected = false;  
-  rt.rtc_time_valid = false;  
-  rt.vfo_ready = false;  
-  rt.sensors_ready = false;  
-  rt.is_transmitting = false;  
+void beacon_init(void) {    
+  beacon_state_init();          // полный сброс rt + ST_INIT    
+  beacon_set_state(ST_IDLE);    // сразу в IDLE (SELF_TEST пропускаем на этом этапе)    
 }  
