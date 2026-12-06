@@ -24,7 +24,6 @@ extern uint8_t  device_SI[5];   // board_init: [0]=found [1]=wire [2]=sda [3]=sc
 static bool     s_initialized = false;  
 static bool     s_grid_ok     = false;  
 static uint64_t s_grid_mHz[8];  
-static uint8_t  s_grid_regs[8][8];   // предвычисленные регистры multisynth на тон  
 static uint8_t  s_ntones      = 0;  
 static uint64_t s_base_mHz    = 0;  
   
@@ -58,13 +57,11 @@ static bool si_prepare_grid(uint64_t base_mHz, uint64_t step_mHz, uint8_t ntones
   for (uint8_t i = 0; i < ntones; i++)  
     s_grid_mHz[i] = base_mHz + (uint64_t)i * step_mHz;  
   
-  // Валидация + предвычисление multisynth для всех тонов  
-  for (uint8_t i = 0; i < ntones; i++) {  
-    if (!si5351_calc_multisynth(s_grid_mHz[i], s_grid_regs[i])) {  
-      s_grid_ok = false;  
-      return false;  
-    }  
-  }  
+  // Валидация + предвычисление multisynth в кэш драйвера    
+  if (!si5351_prepare_grid(s_grid_mHz, ntones)) {    
+    s_grid_ok = false;    
+    return false;    
+  }    
   s_ntones   = ntones;  
   s_base_mHz = base_mHz;  
   s_grid_ok  = true;  
@@ -73,7 +70,7 @@ static bool si_prepare_grid(uint64_t base_mHz, uint64_t step_mHz, uint8_t ntones
   
 static bool si_start(void) {  
   if (!s_grid_ok) return false;  
-  if (!si5351_set_regs8(s_grid_regs[0])) return false;  
+  if (!si5351_set_freq_mHz(s_grid_mHz[0])) return false;    
   si5351_output_enable(true);  
   return true;  
 }  
@@ -91,7 +88,7 @@ static bool si_set_tone(uint8_t idx) {
       time_us_64() + SI_TONE_MARGIN_US > s_tone_deadline_us) {  
     return false;  
   }  
-  return si5351_set_regs8(s_grid_regs[idx]);  
+  return si5351_set_freq_mHz(s_grid_mHz[idx]);    
 }  
   
 static void si_poll(void) { /* нет фоновой работы */ }  

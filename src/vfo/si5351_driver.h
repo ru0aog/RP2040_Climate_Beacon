@@ -39,3 +39,8 @@ void si5351_power_on();
   
 // Шина, на которой живёт чип (для повторных транзакций).  
 TwoWire* si5351_wire();  
+
+// Предвычисление сетки тонов: заполняет внутренний кэш freq→regs8.  
+// Вызывается из vfo_si5351::prepare_grid.  
+bool si5351_prepare_grid(const uint64_t* freqs_mHz, uint8_t n);   
+

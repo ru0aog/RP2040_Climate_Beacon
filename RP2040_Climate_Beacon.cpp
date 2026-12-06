@@ -19,7 +19,6 @@
 #include "src/rtc.h"  
 #include "src/scheduler.h"  
 #include "src/modes/mode_iface.h"  
-#include "src/modes/mode_iface.h"
 #include "src/modes/jtty_codec.h"
 #include "src/storage/flash_store.h"  
 #include "src/storage/file_manager.h"  

@@ -104,10 +104,22 @@ bool si5351_init(TwoWire* pWire) {
   }  
   s_present = true;  
   
-  si_write(SI_REG_OUTPUT_EN, 0xFF);          // все выходы off  
-  si_write(SI_REG_CLK0_CTRL, 0x4F);          // CLK0: PLL A, 8 mA, powered up  
-  si_write(SI_REG_PLL_RESET, 0xA0);          // сброс PLL A+B  
-  return true;  
+  si_write(SI_REG_OUTPUT_EN, 0xFF);          // все выходы off    
+  si_write(SI_REG_CLK0_CTRL, 0x4F);          // CLK0: PLL A, 8 mA, powered up    
+  si_write(SI_REG_PLL_RESET, 0xA0);          // сброс PLL A+B    
+  
+  // PLL A = 600 МГц: целочисленный multisynth 24.0 (a=24, b=0, c=1)  
+  // при кварце 25 МГц. P1 = 128*24 - 512 = 2560, P2 = 0, P3 = 1  
+  uint8_t plla[8] = {  
+    0x00, 0x01,                              // P3 = 1  
+    0x00,                                    // старшие биты P1  
+    (uint8_t)(2560 >> 8), (uint8_t)(2560 & 0xFF),  // P1  
+    0x00, 0x00, 0x00                         // P2 = 0  
+  };  
+  si_write_burst(SI_REG_MSNA_P1, plla, 8);  
+  si_write(SI_REG_PLL_RESET, 0xA0);          // повторный сброс после записи MSNA  
+  
+  return true;    
 }  
   
 bool si5351_ping() {  
@@ -146,7 +158,7 @@ bool si5351_set_freq_mHz(uint64_t freq_mHz) {
   }  
   // 8-байтный пакет на MS0 — одна I2C-транзакция на смену тона  
   return si_write_burst(SI_REG_MS0_P1, regs, 8);  
-}  
+}
   
 // ----------------------------------------------------------------------------  
 // Выход и питание  
