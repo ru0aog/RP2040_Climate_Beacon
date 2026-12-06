@@ -149,7 +149,7 @@ static void fm_write_defaults() {
 }  
   
 // Обновить размер файла в записи каталога  
-void fm_dir_set_size(FmFileId id, uint32_t size) {  
+static void fm_dir_set_size(FmFileId id, uint32_t size) {  
   uint8_t* e = &ram_disk[2 * FM_SECTOR_SIZE + id * 32];  
   e[28] = size & 0xFF; e[29] = (size >> 8) & 0xFF;  
   e[30] = (size >> 16) & 0xFF; e[31] = (size >> 24) & 0xFF;  

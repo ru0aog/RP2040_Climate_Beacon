@@ -61,36 +61,42 @@ static void build_tx_message(char* buf, uint8_t buf_size) {
     snprintf(stat, sizeof(stat), " TMIN=%.1f TMAX=%.1f PAVG=%.0f",  
              st->t_min, st->t_max, st->p_avg * 0.75006f);  
   }  
-  snprintf(buf, buf_size, "DE %s/B %s %s%s OVER",  
-           tx_cfg.callsign, tx_cfg.qth, tele, stat);  
+  snprintf(buf, buf_size, "DE %s/B %s %s%s OVER",    
+           tx_cfg.callsign.c_str(), tx_cfg.qth.c_str(), tele, stat);    
 }  
   
 // ============================================================================  
 // Обработчики состояний  
 // ============================================================================  
-static void st_idle() {  
-  // 1. Расписание — высший приоритет  
-  int8_t task = scheduler_check();  
-  if (task >= 0) {  
-    s_tx_task = task;  
-    beacon_set_state(ST_TX_PREPARE);  
-    return;  
-  }  
-  // 2. Суточный сброс климата  
-  if (climate_flush_due()) {  
-    beacon_set_state(ST_LOG_FLUSH);  
-    return;  
-  }  
-  // 3. Климатический замер  
-  if (climate_sample_due()) {  
-    beacon_set_state(ST_MEASURE);  
-    return;  
-  }  
-  // 4. Сон — если разрешён и есть бюджет  
-  if (power_sleep_allowed() && power_sleep_budget_ms() > 0 &&  
-      (uint32_t)(millis() - s_idle_enter_ms) > 5000) {  
-    beacon_set_state(ST_SLEEP);  
-  }  
+static void st_idle() {    
+  if (s_idle_enter_ms == 0) s_idle_enter_ms = millis();  // метка входа в IDLE  
+  // 1. Расписание — высший приоритет    
+  int8_t task = scheduler_check();    
+  if (task >= 0) {    
+    s_tx_task = task;    
+    s_idle_enter_ms = 0;  
+    beacon_set_state(ST_TX_PREPARE);    
+    return;    
+  }    
+  // 2. Суточный сброс климата    
+  if (climate_flush_due()) {    
+    s_idle_enter_ms = 0;  
+    beacon_set_state(ST_LOG_FLUSH);    
+    return;    
+  }    
+  // 3. Климатический замер    
+  if (climate_sample_due()) {    
+    s_idle_enter_ms = 0;  
+    beacon_set_state(ST_MEASURE);    
+    return;    
+  }    
+  // 4. Сон — если разрешён и есть бюджет    
+  if (s_idle_enter_ms == 0) s_idle_enter_ms = millis();   // метка входа в IDLE  
+  if (power_sleep_allowed() && power_sleep_budget_ms() > 0 &&    
+      (uint32_t)(millis() - s_idle_enter_ms) > 5000) {    
+    s_idle_enter_ms = 0;  
+    beacon_set_state(ST_SLEEP);    
+  }    
 }  
   
 static void st_measure() {  
@@ -114,8 +120,12 @@ static void st_config_update() {
   beacon_set_state(ST_IDLE);  
 }  
   
-static void st_tx_prepare() {  
-  TaskItem* t = &scheduler_tasks()[s_tx_task];  
+static void st_tx_prepare() {    
+  if (s_tx_task < 0 || s_tx_task >= MAX_SCHEDULE_TASKS) {  
+    // TXTEST без задачи расписания — берём задачу 0 как тестовую  
+    s_tx_task = 0;  
+  }  
+  TaskItem* t = &scheduler_tasks()[s_tx_task];    
   s_mode = mode_jtty();   // пока единственная мода; позже — по t->mode  
   
   // Сетка тонов: база = freq_hz + смещение мода  
@@ -274,23 +284,29 @@ void loop() {
 
 */
 
-void setup() {      
-  fm_init();      
-  fm_set_ready();      
-  Serial.begin(115200);      
-  uint32_t t0 = millis();      
-  while (!Serial && (millis() - t0) < 2000) {}      
-  serial_cmd_init();      
-      
+void setup() {  
+  Serial.begin(115200);  
+  uint32_t t0 = millis();  
+  while (!Serial && (millis() - t0) < 2000) {}  
+  serial_cmd_init();  
+  
   diag_init();  
   beacon_init();  
-  power_init();  
-  flash_store_init();  
-  led_init();  
+  flash_store_init();      // ДО fm_init: скан слотов  
+  fm_init();               // читает FOBJ_CONFIG — требует flash_store_init  
+  fm_set_ready();  
   
-  core_sync_init();        // +1: Core 1  
-  board_init(BI_BASIC);    // +2: пины, I2C-мьютексы; БЕЗ скана и разгона  
-}      
+  cfg_defaults(&hw_cfg, &tx_cfg);  
+  cfg_parse_set(fm_file_data(FM_SET), fm_file_size(FM_SET), &hw_cfg);  
+  cfg_parse_tx (fm_file_data(FM_TX),  fm_file_size(FM_TX),  &tx_cfg);  
+  
+  power_init();  
+  led_init();    
+    
+  core_sync_init();    
+  board_init(BI_BASIC);      // поднимает пины и I2C  
+  rtc_dev_init(&Wire);       // после board_init — шина уже жива  
+}  
     
 void loop() {  
   core_sync_poll();  
@@ -299,3 +315,9 @@ void loop() {
   rtc_poll();  
   led_poll();  
 }   
+
+// ============================================================================    
+// Core 1 — парковочный протокол для Flash-операций    
+// ============================================================================    
+void setup1() {}  
+void loop1()  { core_sync_core1_poll(); }  
