@@ -18,10 +18,12 @@
 // ============================================================================  
   
 #include "flash_store.h"  
-#include "../diagnostics.h"  
+#include "../diagnostics.h"
+#include "../trx/core_sync.h"   // core_sync_park_core1 / core_sync_unpark_core1  
 #include <hardware/flash.h>  
 #include <hardware/sync.h>  
-  
+#include <pico/flash.h>   // flash_safe_execute, flash_flush_cache  
+
 // ----------------------------------------------------------------------------  
 // Геометрия  
 // ----------------------------------------------------------------------------  
@@ -119,19 +121,35 @@ uint32_t flash_store_read(FlashObjType t, uint8_t* buf, uint32_t buf_size) {
 // сами выполняются в RAM при корректной сборке (PICO_COPY_TO_RAM либо  
 // обёртка ниже). Прерывания запрещены на всю операцию.  
 // ----------------------------------------------------------------------------  
-static void __not_in_flash_func(flash_commit_sector)(  
-    uint32_t flash_offs, const uint8_t* image) {  
-  uint32_t irq = save_and_disable_interrupts();  
-  flash_range_erase(flash_offs, FS_SECTOR_SIZE);  
-  flash_range_program(flash_offs, image, FS_SECTOR_SIZE);  
-  restore_interrupts(irq);  
+ 
+static void __not_in_flash_func(do_flash_commit)(uint32_t offs,  
+                                                 const uint8_t* image) {  
+  flash_range_erase(offs, FS_SECTOR_SIZE);  
+  flash_range_program(offs, image, FS_SECTOR_SIZE);  
 }  
+  
+// Окно записи: Core 1 в RAM-спине (core_sync-протокол, НЕ multicore_lockout),  
+// IRQ off, erase+program, flush cache, IRQ on, unpark.  
+static bool flash_commit_sector(uint32_t flash_offs, const uint8_t* image) {      
+  if (!core_sync_park_core1(100))         // парковка Core 1, таймаут 100 мс  
+    return false;      
+  uint32_t irq = save_and_disable_interrupts();    
+  do_flash_commit(flash_offs, image);    
+  flash_flush_cache();                    // сброс XIP-кэша ДО restore IRQ    
+  restore_interrupts(irq);    
+  core_sync_unpark_core1();    
+  return true;    
+}    
   
 // ----------------------------------------------------------------------------  
 // Запись объекта: следующий слот по кругу, seq+1  
 // ----------------------------------------------------------------------------  
 bool flash_store_write(FlashObjType t, const uint8_t* data, uint32_t len) {  
   if (t >= FOBJ_COUNT || len > FS_DATA_MAX - 4) return false;  
+  if (millis() < 5000) {                    // boot-путь: записи запрещены  
+    diag_event(EV_FLASH_ERROR, 0xFF);       // попытка записи на старте  
+    return false;  
+  }  
   
   // Образ сектора в RAM (стек/куча — SRAM, безопасно)  
   static uint8_t img[FS_SECTOR_SIZE];  
@@ -149,7 +167,11 @@ bool flash_store_write(FlashObjType t, const uint8_t* data, uint32_t len) {
   uint8_t next = (s_cur_slot[t] < 0) ? 0 : (s_cur_slot[t] + 1) % FS_SLOTS;  
   uint32_t offs = slot_addr(t, next) - XIP_BASE;  
   
-  flash_commit_sector(offs, img);  
+  if (!flash_commit_sector(offs, img)) {    
+    diag_event(EV_FLASH_ERROR, 0xFE);     // парковка Core 1 не удалась    
+    diag_count_flash_error();    
+    return false;    
+  }    
   
   // Верификация  
   const uint8_t* p = (const uint8_t*)slot_addr(t, next);  
