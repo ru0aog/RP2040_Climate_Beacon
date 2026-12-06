@@ -60,9 +60,8 @@ bool si5351_calc_multisynth(uint64_t freq_mHz, uint8_t* out8) {
   uint64_t freq_hz = freq_mHz / 1000ULL;  
   if (freq_hz < 4000 || freq_hz > 200000000ULL) return false;  
   
-  // Делитель multisynth = VCO / f, дробный: a + b/c  
-  uint64_t div_num = SI_PLL_MID_HZ * SI_DENOM;   // VCO * c  
-  uint64_t a = SI_PLL_MID_HZ / freq_hz;  
+  // Делитель multisynth = VCO / f, дробный: a + b/c    
+  uint64_t a = SI_PLL_MID_HZ / freq_hz;    
   uint64_t rem = SI_PLL_MID_HZ % freq_hz;  
   uint64_t b = (rem * SI_DENOM) / freq_hz;  
   uint64_t c = SI_DENOM;  
@@ -196,46 +195,34 @@ bool si5351_carrier(uint8_t clk, uint64_t freq_mHz, bool on) {
   s_wire->begin();    
   s_wire->setClock(400000);    
       
-  // OEB (reg 3): 0 = выход включён      
-  uint8_t oeb = 0;      
-  // читаем текущее состояние OEB, чтобы не трогать другие выходы    
-  // (если в драйвере есть si_rd/si_wr-хелперы — используйте их)    
-  s_wire->beginTransmission(SI5351_I2C_ADDR);    
-  s_wire->write(3);    
-  s_wire->endTransmission(false);    
-  s_wire->requestFrom(SI5351_I2C_ADDR, (uint8_t)1);    
-  if (s_wire->available()) oeb = s_wire->read();    
-    
-  if (!on) {    
-    oeb |= (1 << clk);                       // бит = 1 → выход off    
-    s_wire->beginTransmission(SI5351_I2C_ADDR);    
-    s_wire->write(3); s_wire->write(oeb);    
-    return s_wire->endTransmission() == 0;    
-  }    
-    
-  // Частота: multisynth-параметры из существующего калькулятора    
-  uint8_t regs8[8];    
-  if (!si5351_calc_multisynth(freq_mHz, regs8)) return false;    
-    
-  // Пишем MSx (база 42 + 8*clk)    
-  s_wire->beginTransmission(SI5351_I2C_ADDR);    
-  s_wire->write(42 + 8 * clk);    
-  for (uint8_t i = 0; i < 8; i++) s_wire->write(regs8[i]);    
-  if (s_wire->endTransmission() != 0) return false;    
-    
-  // CLKx_CTRL (16+clk): powered up, integer mode, source = PLLA    
-  // 0x0F = MSx integer, CLKx_PDN=0, src PLLA, drive 8mA —    
-  // сверьте с тем, что si5351_init пишет в reg 16 для CLK0, и повторите.    
-  s_wire->beginTransmission(SI5351_I2C_ADDR);    
-  s_wire->write(16 + clk);    
-  s_wire->write(0x0F);    
-  if (s_wire->endTransmission() != 0) return false;    
-    
-  // OEB: бит = 0 → выход on    
-  oeb &= ~(1 << clk);    
-  s_wire->beginTransmission(SI5351_I2C_ADDR);    
-  s_wire->write(3); s_wire->write(oeb);    
-  return s_wire->endTransmission() == 0;    
-}    
+  // OEB (reg 3): 0 = выход включён. Читаем текущее, чтобы не трогать    
+  // другие выходы; при неудаче чтения — 0xFF (все off), безопасный дефолт.    
+  uint8_t oeb = 0xFF;        
+  s_wire->beginTransmission(SI5351_I2C_ADDR);      
+  s_wire->write(SI_REG_OUTPUT_EN);      
+  s_wire->endTransmission(false);      
+  s_wire->requestFrom(SI5351_I2C_ADDR, (uint8_t)1);      
+  if (s_wire->available()) oeb = s_wire->read();      
+      
+  if (!on) {      
+    oeb |= (1 << clk);                       // бит = 1 → выход off      
+    return si_write(SI_REG_OUTPUT_EN, oeb);      
+  }      
+      
+  // Частота: multisynth-параметры из существующего калькулятора      
+  uint8_t regs8[8];      
+  if (!si5351_calc_multisynth(freq_mHz, regs8)) return false;      
+      
+  // Пишем MSx (база 42 + 8*clk)      
+  if (!si_write_burst(SI_REG_MS0_P1 + 8 * clk, regs8, 8)) return false;      
+      
+  // CLKx_CTRL (16+clk): то же, что init пишет в CLK0 —    
+  // 0x4F = powered up, MSx integer, src PLLA, drive 8 mA    
+  if (!si_write(SI_REG_CLK0_CTRL + clk, 0x4F)) return false;      
+      
+  // OEB: бит = 0 → выход on      
+  oeb &= ~(1 << clk);      
+  return si_write(SI_REG_OUTPUT_EN, oeb);      
+}      
 
 TwoWire* si5351_wire() { return s_wire; }  
