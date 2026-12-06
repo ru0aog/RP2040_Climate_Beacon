@@ -17,10 +17,11 @@ static void fm_write_defaults();
 // Таблица файлов — единственное место раскладки данных  
 // Кластеры: SET=2..9 (8), TX=10..17 (8), README=18..37 (20),    
 //           SHEM=38..117 (80), DEVICES=118..121 (4), LOG=122..245 (124)    
-// SET/TX ≤ 8 кластеров (4096 Б) — гарантия записи в слот Flash (≤ 4076 Б данных)    
-static const FmFile s_files[FM_FILE_COUNT] = {    
-  { "SET     TXT",   2,   8,   8 * 512, false },   // FM_SET    
-  { "TX      TXT",  10,   8,   8 * 512, false },   // FM_TX    
+// SET/TX: 8 кластеров, но max_size = 4076 — гарантия записи в слот Flash    
+// (FS_DATA_MAX - 4 = 4076; файл больше молча не сохранился бы)    
+static const FmFile s_files[FM_FILE_COUNT] = {      
+  { "SET     TXT",   2,   8,   4076,    false },   // FM_SET      
+  { "TX      TXT",  10,   8,   4076,    false },   // FM_TX      
   { "README  TXT",  18,  20,  20 * 512, true  },   // FM_README    
   { "SHEM    GIF",  38,  80,  80 * 512, true  },   // FM_SHEM    
   { "DEVICES TBL", 118,   4,   4 * 512, false },   // FM_DEVICES    
@@ -252,14 +253,19 @@ uint32_t fm_file_size(FmFileId id) {
   return e[28] | (e[29] << 8) | ((uint32_t)e[30] << 16) | ((uint32_t)e[31] << 24);  
 }  
   
-void fm_file_write(FmFileId id, const uint8_t* data, uint32_t len) {  
-  if (len > s_files[id].max_size) len = s_files[id].max_size;  
-  memcpy(&ram_disk[cluster_to_sector(s_files[id].first_cluster) * FM_SECTOR_SIZE],  
-         data, len);  
-  fm_dir_set_size(id, len);  
-}  
+void fm_file_write(FmFileId id, const uint8_t* data, uint32_t len) {    
+  if (len > s_files[id].max_size) len = s_files[id].max_size;    
+  uint8_t* d = &ram_disk[cluster_to_sector(s_files[id].first_cluster) * FM_SECTOR_SIZE];    
+  memset(d, 0, s_files[id].clusters * FM_SECTOR_SIZE);  // чистый хвост за данными    
+  memcpy(d, data, len);    
+  fm_dir_set_size(id, len);    
+}    
 
 uint32_t fm_file_max_size(FmFileId id) { return s_files[id].max_size; }  
+
+// Read-only доступ к образу для диагностики (cmd_fmtest в serial_cmd.cpp)    
+const uint8_t* fm_disk_image()    { return ram_disk; }    
+uint32_t       fm_disk_image_len(){ return FM_DISK_SIZE; }    
 
 void fm_set_ready(void) {      
   s_ready = true;  
