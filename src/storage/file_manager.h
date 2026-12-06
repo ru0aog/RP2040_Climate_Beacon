@@ -82,3 +82,5 @@ extern volatile uint32_t last_msc_write_time;    // millis() последней 
 
 // Размер окна файла, байт  
 uint32_t fm_file_max_size(FmFileId id);  
+
+void fm_set_ready(void);                 // диск "вставлен" для хоста  

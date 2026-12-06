@@ -5,8 +5,8 @@
   
 #include "file_manager.h"  
 #include "flash_store.h"  
-#include "diagnostics.h"  
-#include "beacon_state.h"  
+#include "../diagnostics.h"  
+#include "../beacon_state.h"
 #include "shem_gif.h"          // const uint8_t shem_gif[] / shem_gif_len  
 #include <Adafruit_TinyUSB.h>  
 

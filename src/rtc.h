@@ -66,3 +66,6 @@ void rtc_poll();
   
 // Активный тип чипа.  
 RtcType rtc_type();  
+
+void rtc_dev_init(TwoWire* pWire);       // детект DS3231/DS1307 + fallback  
+

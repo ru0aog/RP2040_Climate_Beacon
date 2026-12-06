@@ -66,3 +66,7 @@ bool climate_flush_due();
 // Формирует блок: заголовок + строки + счётчик; пишет через  
 // fm_file_write() с сохранением хвоста файла.  
 void climate_flush();  
+
+bool climate_sample_due(void);      // пора делать замер (интервал + не TX)  
+void climate_take_sample(void);     // замер датчиков → буфер  
+

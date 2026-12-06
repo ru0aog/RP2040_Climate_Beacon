@@ -20,6 +20,7 @@
 #include "src/scheduler.h"  
 #include "src/modes/mode_iface.h"  
 #include "src/modes/jtty_codec.h"
+#include "src/modes/jtty.h"
 #include "src/storage/flash_store.h"  
 #include "src/storage/file_manager.h"  
 #include "src/storage/config_parser.h"

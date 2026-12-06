@@ -114,3 +114,7 @@ inline bool beacon_can_transmit()   { return rt.rtc_time_valid && rt.vfo_ready
 inline bool beacon_can_sleep()      { return !rt.is_transmitting  
                                            && !rt.usb_connected  
                                            && !rt.config_pending; }  
+
+void beacon_init(void);                  // инициализация автомата  
+void beacon_process_requests(void);      // отложенные стоп/ошибки из loop()  
+
