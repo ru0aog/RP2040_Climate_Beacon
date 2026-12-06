@@ -25,11 +25,12 @@ static uint8_t s_aht_addr = AHT20_ADDR;   // фактический адрес A
 // ----------------------------------------------------------------------------  
 // Состояние  
 // ----------------------------------------------------------------------------  
-static TwoWire* s_wire      = nullptr;  
-static uint8_t  s_found     = 0;          // битовая маска SensorKind  
-static uint8_t  s_bme_addr  = 0;          // адрес BME/BMP (0 = нет)  
-static uint8_t  s_bme_kind  = SENS_NONE;  // какой именно Bosch  
-static bool     s_shared_with_rtc = false; // датчики на шине RTC  
+static TwoWire* s_wire      = nullptr;    
+static const uint8_t* s_dev = nullptr;    // дескриптор шины датчиков (BM или AH)    
+static uint8_t  s_found     = 0;          // битовая маска SensorKind    
+static uint8_t  s_bme_addr  = 0;          // адрес BME/BMP (0 = нет)    
+static uint8_t  s_bme_kind  = SENS_NONE;  // какой именно Bosch    
+static bool     s_shared_with_rtc = false; // датчики на шине RTC    
   
 // Калибровочные коэффициенты BME280/BMP280 (dig_T1..T3, dig_P1..P9, dig_H1..H6)  
 static uint16_t dig_T1; static int16_t dig_T2, dig_T3;  
@@ -56,7 +57,19 @@ static bool rd_n(uint8_t addr, uint8_t reg, uint8_t* buf, uint8_t n) {
   for (uint8_t i = 0; i < n; i++) buf[i] = s_wire->read();  
   return true;  
 }  
-  
+
+// Перепривязка шины к пинам датчиков — паттерн I2C_*_restart() из RP2040_beacon.  
+// Если на контроллере Wire появится второе устройство на другой паре пинов,  
+// перед каждым замером возвращаем контроллер на свою пару.  
+static void sensors_bus_restart(void) {  
+  if (!s_dev || !s_wire) return;  
+  s_wire->end();  
+  s_wire->setSDA(s_dev[2]);  
+  s_wire->setSCL(s_dev[3]);  
+  s_wire->begin();  
+  s_wire->setClock(100000);  
+}  
+
 // ============================================================================  
 // Детект и инициализация  
 // ============================================================================  
@@ -101,10 +114,11 @@ uint8_t sensors_init() {
   // Шина и пины — из таблицы устройств. Датчики могут сидеть на разных    
   // шинах: берём шину Bosch как основную; если AHT20 на другой —    
   // инициализируем её шину отдельно (упрощение: обе на одной — типичный случай).    
-  const uint8_t* dev = (device_BM[0] == 1) ? device_BM    
-                     : (device_AH[0] == 1) ? device_AH : nullptr;    
-    
-  if (dev) {    
+  const uint8_t* dev = (device_BM[0] == 1) ? device_BM      
+                     : (device_AH[0] == 1) ? device_AH : nullptr;      
+  s_dev = dev;   // для sensors_bus_restart() в замерах  
+      
+  if (dev) {      
     s_wire = (dev[1] == 0) ? &Wire : &Wire1;    
     s_wire->setSDA(dev[2]);    
     s_wire->setSCL(dev[3]);    
@@ -252,10 +266,12 @@ bool sensors_measure(SensorData* out) {
   out->temp_c = NAN; out->press_hpa = NAN; out->humid_pct = NAN;  
   
   // Питание включаем всегда, если пин задан; ВЫключаем — только на выделенной шине  
-  bool need_power = (hw_cfg.pin_pwr_bm >= 0);    
-  if (need_power) sensors_power_on();    
-  
-  bool ok = false;  
+  bool need_power = (hw_cfg.pin_pwr_bm >= 0);      
+  if (need_power) sensors_power_on();      
+    
+  sensors_bus_restart();   // шина могла быть перепривязана другим устройством  
+    
+  bool ok = false;    
   if (s_bme_addr) {  
     SensorData b = {false, NAN, NAN, NAN};  
     if (bme_read(&b)) {  

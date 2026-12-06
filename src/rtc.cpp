@@ -26,8 +26,9 @@ static uint8_t from_bcd(uint8_t v) { return ((v >> 4) * 10) + (v & 0x0F); }
 // ----------------------------------------------------------------------------  
 // Низкоуровневый I2C  
 // ----------------------------------------------------------------------------  
-static bool rtc_read_reg(uint8_t reg, uint8_t* val) {    
-  s_wire->beginTransmission(s_addr);    
+static bool rtc_read_reg(uint8_t reg, uint8_t* val) {      
+  rtc_bus_restart();   // Wire1 делят RTC и Si5351 — вернуть пины RTC    
+  s_wire->beginTransmission(s_addr);      
   s_wire->write(reg);    
   if (s_wire->endTransmission() != 0) return false;    
   if (s_wire->requestFrom(s_addr, (uint8_t)1) != 1) return false;    
@@ -35,18 +36,31 @@ static bool rtc_read_reg(uint8_t reg, uint8_t* val) {
   return true;    
 }    
     
-static bool rtc_write_reg(uint8_t reg, uint8_t val) {    
-  s_wire->beginTransmission(s_addr);    
+static bool rtc_write_reg(uint8_t reg, uint8_t val) {      
+  rtc_bus_restart();    
+  s_wire->beginTransmission(s_addr);      
   s_wire->write(reg);    
   s_wire->write(val);    
   return s_wire->endTransmission() == 0;    
 }    
     
-// Проверка ACK на адресе RTC    
-static bool rtc_ping() {    
-  s_wire->beginTransmission(s_addr);    
-  return s_wire->endTransmission() == 0;    
-}    
+// Перепривязка шины на пины RTC — как I2C_DS_restart() в RP2040_beacon.  
+// Wire1 делят DS3231 (GP14/15) и Si5351 (GP18/19): кто последний  
+// сделал begin(), того и пины. Перед каждой транзакцией — свой restart.  
+static void rtc_bus_restart() {  
+  if (device_DS[0] != 1 || !s_wire) return;  
+  s_wire->end();  
+  s_wire->setSDA(device_DS[2]);  
+  s_wire->setSCL(device_DS[3]);  
+  s_wire->begin();  
+  s_wire->setClock(100000);  
+}  
+  
+static bool rtc_ping() {  
+  rtc_bus_restart();  
+  s_wire->beginTransmission(s_addr);  
+  return s_wire->endTransmission() == 0;  
+}  
   
 // ----------------------------------------------------------------------------  
 // БЕЗОПАСНЫЙ детект DS3231 vs DS1307 (спецификация V2.3 п.1)  
@@ -193,10 +207,11 @@ bool rtc_get_datetime(uint16_t* year, uint8_t* mon, uint8_t* day,
     return true;  
   }  
   
-  if (!s_wire || !s_st.responding) return false;  
-  
-  s_wire->beginTransmission(s_addr);    
-  s_wire->write(0x00);    
+  if (!s_wire || !s_st.responding) return false;    
+    
+  rtc_bus_restart();    
+  s_wire->beginTransmission(s_addr);      
+  s_wire->write(0x00);      
   if (s_wire->endTransmission() != 0) return false;    
   if (s_wire->requestFrom(s_addr, (uint8_t)7) != 7) return false;    
   
@@ -227,11 +242,12 @@ bool rtc_set_datetime(uint16_t year, uint8_t mon, uint8_t day,
     return ok;  
   }  
   
-  if (!s_wire || !s_st.responding) return false;  
-  
-  s_wire->beginTransmission(s_addr);    
-  s_wire->write(0x00);    
-  s_wire->write(to_bcd(sec) & 0x7F);   // CH=0 — осциллятор разрешён  
+  if (!s_wire || !s_st.responding) return false;    
+    
+  rtc_bus_restart();    
+  s_wire->beginTransmission(s_addr);      
+  s_wire->write(0x00);      
+  s_wire->write(to_bcd(sec) & 0x7F);   // CH=0 — осциллятор разрешён    
   s_wire->write(to_bcd(min));  
   s_wire->write(to_bcd(hour) & 0x3F);  // 24-часовой режим  
   s_wire->write(wday & 0x07);  

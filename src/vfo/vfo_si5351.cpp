@@ -36,21 +36,32 @@ static volatile uint64_t s_tone_deadline_us = 0;
 void vfo_si5351_set_deadline(uint64_t t_boundary_us) {  
   s_tone_deadline_us = t_boundary_us;  
 }  
+
+// Перепривязка шины к пинам Si5351 — паттерн I2C_*_restart() из RP2040_beacon.  
+// Wire1 делится с DS3231/AT24Cxx на других пинах: перед каждой транзакцией  
+// возвращаем контроллер на свою пару.  
+static TwoWire* s_wire = nullptr;  
   
+static void si_bus_restart(void) {  
+  if (!s_wire) return;  
+  s_wire->end();  
+  s_wire->setSDA(device_SI[2]);  
+  s_wire->setSCL(device_SI[3]);  
+  s_wire->begin();  
+  s_wire->setClock(400000);  
+}  
+
 // ----------------------------------------------------------------------------  
 // VfoEngine  
 // ----------------------------------------------------------------------------  
 static bool si_init(void) {    
   if (device_SI[0] != 1) return false;          // нет в таблице устройств    
     
-  TwoWire* w = (device_SI[1] == 0) ? &Wire : &Wire1;    
-  // Шину поднимаем сами по дескриптору: после BI_BASIC (без скана)    
-  // пины Wire1 не настроены, и транзакции ушли бы на дефолтные.    
-  w->setSDA(device_SI[2]);    
-  w->setSCL(device_SI[3]);    
-  w->begin();    
-  w->setClock(400000);   // смена тона = транзакция; 400 кГц ≈ 250 мкс на 8 байт    
-  if (!si5351_init(w)) return false;    
+  s_wire = (device_SI[1] == 0) ? &Wire : &Wire1;      
+  // Шину поднимаем сами по дескриптору: после BI_BASIC (без скана)      
+  // пины Wire1 не настроены, и транзакции ушли бы на дефолтные.      
+  si_bus_restart();      
+  if (!si5351_init(s_wire)) return false;      
     
   s_initialized = true;    
   return true;    
@@ -73,37 +84,40 @@ static bool si_prepare_grid(uint64_t base_mHz, uint64_t step_mHz, uint8_t ntones
   return true;  
 }  
   
-static bool si_start(void) {  
-  if (!s_grid_ok) return false;  
-  if (!si5351_set_freq_mHz(s_grid_mHz[0])) return false;    
+static bool si_start(void) {    
+  if (!s_grid_ok) return false;    
+  si_bus_restart();    
+  if (!si5351_set_freq_mHz(s_grid_mHz[0])) return false;      
   si5351_output_enable(true);  
   return true;  
 }  
   
-static void si_stop(void) {  
-  si5351_output_enable(false);  
-}  
+static void si_stop(void) {    
+  si_bus_restart();   // output_enable — тоже I2C-транзакция;    
+                      // RTC-пинг мог перепривязать Wire1 на GP14/15    
+  si5351_output_enable(false);    
+}    
   
 static bool si_set_tone(uint8_t idx) {  
   if (!s_grid_ok || idx >= s_ntones) return false;  
   
   // Дедлайн: если до границы символа осталось меньше запаса — отказ.  
   // Лучше пропустить символ (TX_ABORT), чем накопить временную ошибку.  
-  if (s_tone_deadline_us != 0 &&  
-      time_us_64() + SI_TONE_MARGIN_US > s_tone_deadline_us) {  
-    return false;  
-  }  
-  return si5351_set_freq_mHz(s_grid_mHz[idx]);    
+  if (s_tone_deadline_us != 0 &&    
+      time_us_64() + SI_TONE_MARGIN_US > s_tone_deadline_us) {    
+    return false;    
+  }    
+  si_bus_restart();    
+  return si5351_set_freq_mHz(s_grid_mHz[idx]);       
 }  
   
 static void si_poll(void) { /* нет фоновой работы */ }  
   
-static bool si_is_ready(void) {    
-  // si5351_ping() должен использовать ту же шину, что и si_init —    
-  // проверьте, что драйвер хранит TwoWire* из si5351_init(),    
-  // а не ходит по дефолтному Wire.    
-  return s_initialized && si5351_ping();    
-}    
+static bool si_is_ready(void) {      
+  if (!s_initialized) return false;    
+  si_bus_restart();    
+  return si5351_ping();      
+}      
   
 static uint64_t si_actual_mHz(void) {  
   return s_base_mHz;   // Si5351 не сообщает фактическую частоту  
