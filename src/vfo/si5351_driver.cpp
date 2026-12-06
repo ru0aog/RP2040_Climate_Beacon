@@ -26,7 +26,8 @@ extern HwConfig hw_cfg;
 #define SI_DENOM          0xFFFFFULL    // фиксированный знаменатель дроби  
   
 static TwoWire* s_wire = nullptr;  
-static bool     s_present = false;  
+static bool     s_present = false;
+static uint8_t  s_oeb_shadow = 0xFF;   // теневой OEB: 1 = выход off  
   
 // Кэш предвычисленных multisynth-параметров для сетки тонов  
 #define SI_GRID_MAX 8  
@@ -163,10 +164,11 @@ bool si5351_set_freq_mHz(uint64_t freq_mHz) {
 // ----------------------------------------------------------------------------  
 // Выход и питание  
 // ----------------------------------------------------------------------------  
-void si5351_output_enable(bool on) {  
-  if (!s_present) return;  
-  uint8_t clk = hw_cfg.si5351_clk_out & 0x03;  
-  si_write(SI_REG_OUTPUT_EN, on ? (uint8_t)~(1 << clk) : 0xFF);  
+void si5351_output_enable(bool on) {    
+  if (!s_present) return;    
+  uint8_t clk = hw_cfg.si5351_clk_out & 0x03;    
+  s_oeb_shadow = on ? (uint8_t)~(1 << clk) : 0xFF;    
+  si_write(SI_REG_OUTPUT_EN, s_oeb_shadow);    
 }  
   
 void si5351_power_off() {  
@@ -190,24 +192,18 @@ bool si5351_carrier(uint8_t clk, uint64_t freq_mHz, bool on) {
     
   // Перепривязка Wire1 к пинам Si5351 — шина делится с DS3231/AT24C32    
   // (GP14/15), после rtc_poll пины указывают на часы    
-  s_wire->setSDA(device_SI[2]);    
-  s_wire->setSCL(device_SI[3]);    
-  s_wire->begin();    
-  s_wire->setClock(400000);    
+  s_wire->end();                       // освободить i2c-периферию  
+  s_wire->setSDA(device_SI[2]);  
+  s_wire->setSCL(device_SI[3]);  
+  s_wire->begin();  
+  s_wire->setClock(400000);  
       
-  // OEB (reg 3): 0 = выход включён. Читаем текущее, чтобы не трогать    
-  // другие выходы; при неудаче чтения — 0xFF (все off), безопасный дефолт.    
-  uint8_t oeb = 0xFF;        
-  s_wire->beginTransmission(SI5351_I2C_ADDR);      
-  s_wire->write(SI_REG_OUTPUT_EN);      
-  s_wire->endTransmission(false);      
-  s_wire->requestFrom(SI5351_I2C_ADDR, (uint8_t)1);      
-  if (s_wire->available()) oeb = s_wire->read();      
+  uint8_t oeb = s_oeb_shadow;   // без чтения чипа — requestFrom на Wire1 виснет   
       
-  if (!on) {      
-    oeb |= (1 << clk);                       // бит = 1 → выход off      
-    return si_write(SI_REG_OUTPUT_EN, oeb);      
-  }      
+  if (!on) {        
+    s_oeb_shadow |= (1 << clk);              // бит = 1 → выход off        
+    return si_write(SI_REG_OUTPUT_EN, s_oeb_shadow);        
+  }    
       
   // Частота: multisynth-параметры из существующего калькулятора      
   uint8_t regs8[8];      
@@ -220,9 +216,9 @@ bool si5351_carrier(uint8_t clk, uint64_t freq_mHz, bool on) {
   // 0x4F = powered up, MSx integer, src PLLA, drive 8 mA    
   if (!si_write(SI_REG_CLK0_CTRL + clk, 0x4F)) return false;      
       
-  // OEB: бит = 0 → выход on      
-  oeb &= ~(1 << clk);      
-  return si_write(SI_REG_OUTPUT_EN, oeb);      
+  // OEB: бит = 0 → выход on        
+  s_oeb_shadow &= ~(1 << clk);        
+  return si_write(SI_REG_OUTPUT_EN, s_oeb_shadow);     
 }      
 
 TwoWire* si5351_wire() { return s_wire; }  
