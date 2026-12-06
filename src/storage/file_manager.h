@@ -84,3 +84,4 @@ extern volatile uint32_t last_msc_write_time;    // millis() последней 
 uint32_t fm_file_max_size(FmFileId id);  
 
 void fm_set_ready(void);                 // диск "вставлен" для хоста  
+bool fm_is_ready(void);  

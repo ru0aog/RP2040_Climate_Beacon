@@ -18,6 +18,7 @@
 #include "src/power.h" 
 #include "src/rtc.h"  
 #include "src/scheduler.h"  
+#include "src/serial_cmd.h"
 #include "src/modes/mode_iface.h"  
 #include "src/modes/jtty_codec.h"
 #include "src/modes/jtty.h"
@@ -199,6 +200,9 @@ static void st_error_recovery() {
 // ============================================================================  
 // setup()  
 // ============================================================================  
+
+/*
+
 void setup() {  
   diag_init();                    // первой: причина сброса, EV_BOOT  
   Serial.begin(115200);  
@@ -235,7 +239,9 @@ void setup() {
   wd_init(8000);                  // watchdog — последним, всё уже живо  
   diag_event(EV_SELFTEST_OK, 0);  
   beacon_set_state(ST_IDLE);  
-}  
+}
+
+
   
 // ============================================================================  
 // loop()  
@@ -262,4 +268,21 @@ void loop() {
   }  
   
   wd_service();                   // кормим только при прогрессе всех каналов  
+}  
+
+*/
+
+
+
+void setup() {  
+  Serial.begin(115200);  
+  uint32_t t0 = millis();  
+  while (!Serial && (millis() - t0) < 2000) {}  
+  fm_init();  
+  serial_cmd_init();  
+}  
+  
+void loop() {  
+  fm_update();  
+  serial_cmd_poll();  
 }  

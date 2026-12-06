@@ -33,9 +33,10 @@ static const FmFile s_files[FM_FILE_COUNT] = {
 static uint8_t  ram_disk[FM_DISK_SIZE];           // 128 КБ RAM-диск  
 static Adafruit_USBD_MSC usb_msc;  
   
-volatile bool     pc_file_written      = false;  
-volatile uint8_t  pc_written_regions   = 0;  
-volatile uint32_t last_msc_write_time  = 0;  
+volatile bool     pc_file_written      = false;    
+volatile uint8_t  pc_written_regions   = 0;    
+volatile uint32_t last_msc_write_time  = 0;    
+static   bool     s_ready              = false;   // диск "вставлен" для хоста  
   
 #define FM_PC_QUIET_MS   800    // дебаунс: покой после последней записи ПК  
   
@@ -250,6 +251,10 @@ void fm_file_write(FmFileId id, const uint8_t* data, uint32_t len) {
 
 uint32_t fm_file_max_size(FmFileId id) { return s_files[id].max_size; }  
 
-void fm_set_ready(void) {    
-  usb_msc.setUnitReady(true);   // диск "вставлен" для USB-хоста    
-}  
+void fm_set_ready(void) {      
+  s_ready = true;  
+  usb_msc.setUnitReady(true);   // диск "вставлен" для USB-хоста      
+}    
+
+bool fm_is_ready(void) { return s_ready; }  
+
