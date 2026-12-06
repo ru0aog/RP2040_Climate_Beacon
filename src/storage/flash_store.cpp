@@ -20,6 +20,7 @@
 #include "flash_store.h"  
 #include "../diagnostics.h"
 #include "../trx/core_sync.h"   // core_sync_park_core1 / core_sync_unpark_core1  
+#include "file_manager.h"       // FmFileId, fm_file_data, fm_file_size  
 #include <hardware/flash.h>  
 #include <hardware/sync.h>  
 #include <pico/flash.h>   // flash_safe_execute, flash_flush_cache  
@@ -35,8 +36,8 @@
 #define FS_OFF_VALID       (FS_DATA_MAX + 8)  
 #define FS_VALID_MARK      0xA5  
   
-// Хранилище: последние 3*8*4КБ = 96 КБ Flash  
-#define FS_STORE_BYTES     (FOBJ_COUNT * FS_SLOTS * FS_SECTOR_SIZE)  
+// Хранилище: последние 4*8*4КБ = 128 КБ Flash    
+#define FS_STORE_BYTES     (FOBJ_COUNT * FS_SLOTS * FS_SECTOR_SIZE)    
 #define FS_STORE_XIP_BASE  (XIP_BASE + PICO_FLASH_SIZE_BYTES - FS_STORE_BYTES)  
   
 // Базовый XIP-адрес слота  
@@ -196,20 +197,23 @@ void flash_store_request(FlashReq req) {
   
 bool flash_store_pending() { return s_requests != 0; }  
   
-// Внешние источники данных для коммита (заполняются file_manager/board_init)  
-extern const uint8_t* fm_disk_image();        // образ диска для FOBJ_CONFIG  
-extern uint32_t       fm_disk_image_len();  
-extern const uint8_t* board_devices_table();  // DEVICES.TBL для FOBJ_DEVICES  
-extern uint32_t       board_devices_table_len();  
-  
-bool flash_store_commit() {  
-  bool ok = true;  
-  
-  if (s_requests & (1u << FREQ_CONFIG)) {  
-    if (!flash_store_write(FOBJ_CONFIG, fm_disk_image(), fm_disk_image_len()))  
-      ok = false;  
-    s_requests &= ~(1u << FREQ_CONFIG);  
-  }  
+// Внешние источники данных для коммита (заполняются file_manager/board_init)    
+extern const uint8_t* fm_file_data(FmFileId id);   // данные файла в RAM-диске    
+extern uint32_t       fm_file_size(FmFileId id);   // фактический размер    
+extern const uint8_t* board_devices_table();  // DEVICES.TBL для FOBJ_DEVICES    
+extern uint32_t       board_devices_table_len();    
+    
+bool flash_store_commit() {    
+  bool ok = true;    
+    
+  if (s_requests & (1u << FREQ_CONFIG)) {    
+    // Конфигурация = два файла по отдельным объектам    
+    if (!flash_store_write(FOBJ_SET, fm_file_data(FM_SET), fm_file_size(FM_SET)))    
+      ok = false;    
+    if (!flash_store_write(FOBJ_TX,  fm_file_data(FM_TX),  fm_file_size(FM_TX)))    
+      ok = false;    
+    s_requests &= ~(1u << FREQ_CONFIG);    
+  }    
   if (s_requests & (1u << FREQ_DEVICES)) {  
     if (!flash_store_write(FOBJ_DEVICES, board_devices_table(),  
                            board_devices_table_len()))  

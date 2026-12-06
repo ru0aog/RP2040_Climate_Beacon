@@ -15,17 +15,17 @@ static void fm_write_defaults();
 
 // ----------------------------------------------------------------------------  
 // Таблица файлов — единственное место раскладки данных  
-// Кластеры: SET=2..21 (20), TX=22..41 (20), README=42..61 (20),  
-//           SHEM=62..141 (80), DEVICES=142..145 (4), LOG=146..245 (100)  
-// ----------------------------------------------------------------------------  
-static const FmFile s_files[FM_FILE_COUNT] = {  
-  { "SET     TXT",   2,  20,  20 * 512, false },   // FM_SET  
-  { "TX      TXT",  22,  20,  20 * 512, false },   // FM_TX  
-  { "README  TXT",  42,  20,  20 * 512, true  },   // FM_README  
-  { "SHEM    GIF",  62,  80,  80 * 512, true  },   // FM_SHEM  
-  { "DEVICES TBL", 142,  4,   4 * 512,  false },   // FM_DEVICES  
-  { "LOG     TXT", 146, 100, 100 * 512, false },   // FM_LOG  
-};  
+// Кластеры: SET=2..9 (8), TX=10..17 (8), README=18..37 (20),    
+//           SHEM=38..117 (80), DEVICES=118..121 (4), LOG=122..245 (124)    
+// SET/TX ≤ 8 кластеров (4096 Б) — гарантия записи в слот Flash (≤ 4076 Б данных)    
+static const FmFile s_files[FM_FILE_COUNT] = {    
+  { "SET     TXT",   2,   8,   8 * 512, false },   // FM_SET    
+  { "TX      TXT",  10,   8,   8 * 512, false },   // FM_TX    
+  { "README  TXT",  18,  20,  20 * 512, true  },   // FM_README    
+  { "SHEM    GIF",  38,  80,  80 * 512, true  },   // FM_SHEM    
+  { "DEVICES TBL", 118,   4,   4 * 512, false },   // FM_DEVICES    
+  { "LOG     TXT", 122, 124, 124 * 512, false },   // FM_LOG    
+};    
   
 // ----------------------------------------------------------------------------  
 // Состояние  
@@ -199,15 +199,21 @@ void fm_msc_register() {
   usb_msc.setUnitReady(false);  
 }  
   
-void fm_init() {    
-  // Пробуем загрузить образ из Flash    
-  uint32_t n = flash_store_read(FOBJ_CONFIG, ram_disk, FM_DISK_SIZE);    
-  if (n == 0) {    
-    fm_build_default_disk();          // первый старт — диск по умолчанию    
-    flash_store_request(FREQ_CONFIG); // и сразу сохранить    
-  }    
-  fm_set_ready();   // s_ready = true + setUnitReady — одна точка    
-}    
+void fm_init() {      
+  fm_build_default_disk();          // сначала дефолт — гарантированная структура    
+    
+  // Перезаписываем файлы сохранёнными копиями из Flash (если есть)    
+  static uint8_t buf[8 * 512];      // макс. размер SET/TX/DEVICES    
+  uint32_t n;    
+  if ((n = flash_store_read(FOBJ_SET, buf, sizeof(buf))) > 0)    
+    fm_file_write(FM_SET, buf, n);    
+  if ((n = flash_store_read(FOBJ_TX, buf, sizeof(buf))) > 0)    
+    fm_file_write(FM_TX, buf, n);    
+  if ((n = flash_store_read(FOBJ_DEVICES, buf, sizeof(buf))) > 0)    
+    fm_file_write(FM_DEVICES, buf, n);    
+    
+  fm_set_ready();   // s_ready = true + setUnitReady — одна точка      
+}      
   
 void fm_update() {  
   // Дебаунс: ПК писал и наступил покой → коммит конфигурации  
@@ -222,20 +228,20 @@ void fm_update() {
     memcpy(d, shem_gif, shem_gif_len); fm_dir_set_size(FM_SHEM, shem_gif_len);  
   }  
   
-  // Новое поколение конфигурации → применение в CONFIG_UPDATE  
-  if (pc_written_regions & (FM_REGION_SET | FM_REGION_TX | FM_REGION_DEVICES)) {  
-    rt.config_generation++;  
-    rt.config_pending = true;  
-  }  
-  
-  flash_store_request(FREQ_CONFIG);   // образ диска → Flash (из loop!)  
+  // Новое поколение конфигурации → применение в CONFIG_UPDATE    
+  if (pc_written_regions & (FM_REGION_SET | FM_REGION_TX | FM_REGION_DEVICES)) {    
+    rt.config_generation++;    
+    rt.config_pending = true;    
+  }    
+    
+  if (pc_written_regions & (FM_REGION_SET | FM_REGION_TX))    
+    flash_store_request(FREQ_CONFIG);    // SET.TXT + TX.TXT → Flash (из loop!)    
+  if (pc_written_regions & FM_REGION_DEVICES)    
+    flash_store_request(FREQ_DEVICES);   // DEVICES.TBL → Flash    
   pc_written_regions = 0;  
   pc_file_written = false;  
   diag_event(EV_CONFIG_CHANGED, 0);  
 }  
-  
-const uint8_t* fm_disk_image()    { return ram_disk; }  
-uint32_t       fm_disk_image_len(){ return FM_DISK_SIZE; }  
   
 const uint8_t* fm_file_data(FmFileId id) {  
   return &ram_disk[cluster_to_sector(s_files[id].first_cluster) * FM_SECTOR_SIZE];  

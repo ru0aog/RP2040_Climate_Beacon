@@ -14,9 +14,10 @@
 // Типы хранимых объектов (каждый — свой набор слотов)  
 // ----------------------------------------------------------------------------  
 enum FlashObjType : uint8_t {  
-  FOBJ_CONFIG = 0,    // образ диска: SET/TX/README/SHEM/DEVICES/LOG сектора  
-  FOBJ_HWPASSPORT,    // аппаратный паспорт: clk_sys_max, pll_vco_max, xosc_ppb  
-  FOBJ_DEVICES,       // таблица устройств DEVICES.TBL (бинарный образ)  
+  FOBJ_SET = 0,       // содержимое SET.TXT (≤ 10 КБ → 3 слота по 4 КБ? нет — см. ниже)  
+  FOBJ_TX,            // содержимое TX.TXT  
+  FOBJ_DEVICES,       // DEVICES.TBL  
+  FOBJ_HWPASSPORT,  
   FOBJ_COUNT  
 };  
   
@@ -38,7 +39,7 @@ struct HwPassport {
 // ----------------------------------------------------------------------------  
 enum FlashReq : uint8_t {  
   FREQ_NONE = 0,  
-  FREQ_CONFIG,        // записать образ диска (новое поколение)  
+  FREQ_CONFIG,        // записать SET.TXT + TX.TXT (новое поколение каждого)    
   FREQ_PASSPORT,      // записать аппаратный паспорт  
   FREQ_DEVICES        // записать таблицу устройств  
 };  
