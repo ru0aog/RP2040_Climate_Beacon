@@ -42,7 +42,8 @@
 extern BeaconRuntime rt;    
 extern HwConfig hw_cfg;    
 extern TxConfig tx_cfg;
-extern void txloop_set(bool en);   // флаг непрерывной посылки (главный файл)  
+extern void txloop_set(bool en);   // флаг непрерывной посылки (главный файл)    
+extern uint32_t g_tx_freq_override; // 0 = частота задачи/дефолт (главный файл)    
 
 // ----------------------------------------------------------------------------  
 // Приём строки  
@@ -60,7 +61,8 @@ static void cmd_help() {
   Serial.println(F("SETTIME YYYY-MM-DD HH:MM:SS DOW — установка RTC (1=Пн..7=Вс)"));
   Serial.println(F("TIME — текущее время RTC"));
   Serial.println(F("CARRIER <clk> <freq_hz> | CARRIER OFF — тестовая несущая"));
-  Serial.println(F("TXLOOP — непрерывная JTTY-посылка, TXSTOP — стоп"));
+  Serial.println(F("TXLOOP [freq_hz] — непрерывная JTTY-посылка, TXSTOP — стоп"));  
+  Serial.println(F("TXTEST [freq_hz] — одна посылка (по умолч. 14.097 МГц)"));  
 }  
   
 static void cmd_status() {    
@@ -220,16 +222,24 @@ static void cmd_carrier(const char* args) {
   Serial.printf("CARRIER on: CLK%u %lu Hz\n", clk, freq);    
 }    
 
-// TXLOOP — непрерывная JTTY-посылка до TXSTOP (для осциллографа/SDR/настройки)    
-static void cmd_txloop() {      
-  if (rt.state != ST_IDLE) {      
-    Serial.println(F("TXLOOP: автомат занят"));      
-    return;      
-  }      
-  txloop_set(true);      
-  Serial.println(F("TX: loop -> ST_TX_PREPARE (TXSTOP для остановки)"));      
-  beacon_set_state(ST_TX_PREPARE);      
-}      
+// TXLOOP [freq_hz] — непрерывная JTTY-посылка до TXSTOP      
+static void cmd_txloop(const char* args) {        
+  if (rt.state != ST_IDLE) {        
+    Serial.println(F("TXLOOP: автомат занят"));        
+    return;        
+  }        
+  unsigned long f = 0;    
+  sscanf(args, "%lu", &f);    
+  if (f && (f < 8000UL || f > 146000000UL)) {    
+    Serial.println(F("TXLOOP: freq вне 8 кГц..146 МГц (предел JTTY-сетки)"));    
+    return;    
+  }    
+  g_tx_freq_override = (uint32_t)f;    
+  txloop_set(true);        
+  Serial.printf("TX: loop -> ST_TX_PREPARE f=%lu Hz (TXSTOP для остановки)\n",    
+                f ? f : 14097000UL);    
+  beacon_set_state(ST_TX_PREPARE);        
+}        
     
 // TXSTOP — остановить передачу (и снять loop-флаг)    
 static void cmd_txstop() {      
@@ -259,9 +269,27 @@ static void serial_cmd_exec(char* cmd) {
   else if (!strcmp(cmd, "SCHED"))   cmd_sched();    
   else if (!strcmp(cmd, "CAL"))     board_init(BI_DDS_CAL);  
   else if (!strcmp(cmd, "EXTREME")) board_init(BI_EXTREME);  
-  else if (!strcmp(cmd, "TXTEST"))  { Serial.println("TX: -> ST_TX_PREPARE");      
-                                      beacon_set_state(ST_TX_PREPARE); }      
-  else if (!strcmp(cmd, "TXLOOP"))  cmd_txloop();    
+  else if (!strncmp(cmd, "TXTEST", 6)) {        
+            if (rt.state != ST_IDLE) {        
+              Serial.println(F("TXTEST: автомат занят"));        
+            } else {    
+              const char* a = cmd + 6;    
+              while (*a == ' ') a++;    
+              unsigned long f = 0;    
+              sscanf(a, "%lu", &f);    
+              if (f && (f < 8000UL || f > 146000000UL)) {    
+                Serial.println(F("TXTEST: freq вне 8 кГц..146 МГц"));    
+              } else {    
+                g_tx_freq_override = (uint32_t)f;    
+                Serial.printf("TX: -> ST_TX_PREPARE f=%lu Hz\n",    
+                              f ? f : 14097000UL);    
+                beacon_set_state(ST_TX_PREPARE);    
+              }    
+            } }        
+  else if (!strncmp(cmd, "TXLOOP", 6)) {      
+            const char* a = cmd + 6;      
+            while (*a == ' ') a++;      
+            cmd_txloop(a); }      
   else if (!strcmp(cmd, "TXSTOP"))  cmd_txstop();    
   else if (!strncmp(cmd, "SETTIME", 7)) {      
             // пропускаем "SETTIME" и пробелы перед аргументами      

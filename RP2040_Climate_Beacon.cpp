@@ -125,20 +125,28 @@ static void st_config_update() {
   beacon_set_state(ST_IDLE);
 }  
   
-static void st_tx_prepare() {    
-  if (s_tx_task < 0 || s_tx_task >= MAX_SCHEDULE_TASKS) {  
-    // TXTEST без задачи расписания — берём задачу 0 как тестовую  
-    s_tx_task = 0;  
-  }  
-  TaskItem* t = &scheduler_tasks()[s_tx_task];      
-  if (!t->active || t->freq_hz == 0) {  
-    t->freq_hz = 14097000;   // тестовая частота для TXTEST без задачи  
-  }  
-  s_mode = mode_jtty();  
+uint32_t g_tx_freq_override = 0;   // 0 = из задачи; >0 = принудительная частота  
   
-  // Сетка тонов: база = freq_hz + смещение мода  
-  const ModeDesc* md = s_mode->desc();  
-  uint64_t base_mHz = (uint64_t)t->freq_hz * 1000ULL + md->base_offset_mHz;  
+static void st_tx_prepare() {      
+  if (s_tx_task < 0 || s_tx_task >= MAX_SCHEDULE_TASKS) {    
+    s_tx_task = 0;    
+  }    
+  TaskItem* t = &scheduler_tasks()[s_tx_task];          
+  // Частота — локально, задачу расписания не трогаем:      
+  // иначе TXLOOP <freq> навсегда переписывал бы freq_hz задачи      
+  uint32_t freq_hz;      
+  if (g_tx_freq_override) {      
+    freq_hz = g_tx_freq_override;      // частота из TXLOOP/TXTEST <freq_hz>      
+  } else if (t->active && t->freq_hz) {      
+    freq_hz = t->freq_hz;              // частота задачи расписания      
+  } else {      
+    freq_hz = 14097000;                // тестовая частота без задачи      
+  }      
+  s_mode = mode_jtty();    
+    
+  // Сетка тонов: база = freq_hz + смещение мода    
+  const ModeDesc* md = s_mode->desc();    
+  uint64_t base_mHz = (uint64_t)freq_hz * 1000ULL + md->base_offset_mHz;    
   
   if (!vfo_prepare_grid(base_mHz, md->step_mHz, md->ntones)) {  
     diag_event(EV_TX_ABORT, TX_STOP_VFO_ERROR);  
@@ -209,8 +217,9 @@ static void st_tx_stop() {
     // Потерянный бэкенд → попытка отката на резервный  
     if (rt.last_tx_stop_reason == TX_STOP_VFO_ERROR) vfo_fallback();  
   }  
-  s_tx_task = -1;    
-  s_tx_loop = false;                 // одноразовый режим: стоп снимает loop    
+  s_tx_task = -1;      
+  s_tx_loop = false;                 // одноразовый режим: стоп снимает loop      
+  g_tx_freq_override = 0;            // и принудительная частота      
   beacon_set_state(ST_IDLE);    
 }  
   
