@@ -198,11 +198,11 @@ void fm_init() {
     flash_store_request(FREQ_CONFIG); // и сразу сохранить  
   }  
   
-  usb_msc.setID("RU0AOG", "ClimateBeacon", "1.0");  
-  usb_msc.setCapacity(FM_SECTOR_COUNT, FM_SECTOR_SIZE);  
-  usb_msc.setReadWriteCallback(msc_read_cb, msc_write_cb, msc_flush_cb);  
-  usb_msc.begin();  
-  usb_msc.setUnitReady(true);  
+  usb_msc.setID("RU0AOG", "ClimateBeacon", "1.0");    
+  usb_msc.setCapacity(FM_SECTOR_COUNT, FM_SECTOR_SIZE);    
+  usb_msc.setReadWriteCallback(msc_read_cb, msc_write_cb, msc_flush_cb);    
+  usb_msc.begin();    
+  fm_set_ready();   // s_ready = true + setUnitReady — одна точка  
 }  
   
 void fm_update() {  

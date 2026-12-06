@@ -7,7 +7,8 @@
 // конфигурация через виртуальный USB-диск FAT12.  
 // ============================================================================  
   
-#include <Arduino.h>  
+#include <Arduino.h>
+#include <Adafruit_TinyUSB.h>   // TinyUSBDevice, usb_msc  
 #include "src/config.h"  
 #include "src/diagnostics.h"  
 #include "src/beacon_state.h"  
@@ -273,13 +274,18 @@ void loop() {
 */
 
 
-
 void setup() {  
+  fm_init();  
+  fm_set_ready();  
   Serial.begin(115200);  
   uint32_t t0 = millis();  
   while (!Serial && (millis() - t0) < 2000) {}  
-  fm_init();  
   serial_cmd_init();  
+  
+  diag_init();  
+  beacon_init();  
+  power_init();  
+  flash_store_init();  
 }  
   
 void loop() {  
