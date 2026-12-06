@@ -6,12 +6,15 @@
   
 #include <Arduino.h>  
   
-#define JTTY_NSYMS        59    // тонов в кадре  
-#define JTTY_NSYNC        13    // sync-тонов  
-#define JTTY_INFO_BITS    46    // payload + CRC  
+#define JTTY_NSYMS        59        // тонов в кадре
+#define JTTY_NTONES       4  
+#define JTTY_STEP_MHZ     15870ULL  // шаг сетки, мГц (15.87 Гц)  
+#define JTTY_SYMBOL_US    63000UL   // длительность символа, мкс  
+#define JTTY_NSYNC        13        // sync-тонов  
+#define JTTY_INFO_BITS    46        // payload + CRC  
 #define JTTY_PAYLOAD_BITS 34  
-#define JTTY_MAX_MSG      80    // макс. длина сообщения  
-#define JTTY_MAX_FRAMES   4     // макс. кадров на сообщение  
+#define JTTY_MAX_MSG      80        // макс. длина сообщения  
+#define JTTY_MAX_FRAMES   4         // макс. кадров на сообщение  
   
 // Виды атомов сообщения  
 enum JttyAtomKind : uint8_t {  

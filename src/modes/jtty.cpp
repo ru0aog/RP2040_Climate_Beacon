@@ -46,7 +46,7 @@ static uint16_t jtty_encode(const char* msg, uint8_t* tones, uint16_t buf_size) 
   if (total > buf_size) return 0;  
   
   for (uint8_t f = 0; f < fl.nframes; f++) {  
-    jtty_payload_to_tones(&fl.frames[f], &tones[f * JTTY_NSYMS]);  
+    jtty_payload_to_tones(fl.frames[f], &tones[f * JTTY_NSYMS]);
   }  
   return total;  
 }  

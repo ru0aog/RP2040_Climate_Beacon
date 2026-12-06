@@ -153,8 +153,7 @@ void climate_flush() {
   // Формируем блок: заголовок + строки CSV  
   // Читаем существующий LOG.TXT, дописываем блок в конец  
   uint32_t old_len = fm_file_size(FM_LOG);  
-  const FmFile* lf = fm_file_table();  
-  uint32_t cap = lf[FM_LOG].max_size;  
+  const uint32_t cap = fm_file_max_size(FM_LOG);
   
   static uint8_t log_buf[64 * 1024];   // окно LOG.TXT целиком (RAM-диск)  
   if (old_len > cap - 4096) old_len = 0;  // переполнение → ротация с нуля  

@@ -79,3 +79,6 @@ void           fm_file_write(FmFileId id, const uint8_t* data, uint32_t len);
 extern volatile bool     pc_file_written;        // SET/TX изменены → стоп TX  
 extern volatile uint8_t  pc_written_regions;     // битовая маска FM_REGION_*  
 extern volatile uint32_t last_msc_write_time;    // millis() последней записи  
+
+// Размер окна файла, байт  
+uint32_t fm_file_max_size(FmFileId id);  

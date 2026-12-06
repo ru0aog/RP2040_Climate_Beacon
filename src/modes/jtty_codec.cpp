@@ -152,7 +152,7 @@ static inline int parity32(uint32_t x) {
 }    
   
 /* CRC-12 поверх 34 бит payload (MSB-first), как tbcc_append_crc из tbcc.f90 */    
-static uint16_t jtty_crc12(const uint8_t* info_bits /*34*/) {    
+uint16_t jtty_crc12(const uint8_t* info_bits /*34*/) {  
     uint16_t reg = 0;    
     for (int i = 0; i < JTTY_PAYLOAD_BITS; i++) {    
         uint16_t fb = (uint16_t)(((reg >> 11) ^ info_bits[i]) & 1);    

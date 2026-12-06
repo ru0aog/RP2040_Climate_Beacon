@@ -1,5 +1,5 @@
 // ============================================================================  
-// RP2040_Climate_Beacon.ino — метео-маяк JTTY на RP2040  
+// RP2040_Climate_Beacon.cpp — метео-маяк JTTY на RP2040  
 // Спецификация V2.3. GPLv3.  
 //  
 // Автономный КВ-маяк: JTTY-передачи по расписанию от DS3231,  
@@ -12,20 +12,21 @@
 #include "src/diagnostics.h"  
 #include "src/beacon_state.h"  
 #include "src/watchdog.h"  
-#include "src/storage/flash_store.h"  
-#include "src/storage/file_manager.h"  
-#include "src/storage/config_parser.h"  
-#include "src/rtc.h"  
-#include "src/scheduler.h"  
-#include "src/vfo/vfo_iface.h"  
-#include "src/vfo/vfo.h"  
-#include "src/modes/mode_iface.h"  
-#include "src/modes/jtty.h"  
 #include "src/sensors.h"  
 #include "src/climate.h"  
 #include "src/board_init.h"  
-#include "src/power.h"  
-#include "src/trx/core_sync.h"  
+#include "src/power.h" 
+#include "src/rtc.h"  
+#include "src/scheduler.h"  
+#include "src/modes/mode_iface.h"  
+#include "src/modes/mode_iface.h"
+#include "src/modes/jtty_codec.h"
+#include "src/storage/flash_store.h"  
+#include "src/storage/file_manager.h"  
+#include "src/storage/config_parser.h"
+#include "src/trx/core_sync.h"
+#include "src/vfo/vfo_iface.h"  
+#include "src/vfo/vfo.h"
   
 // ----------------------------------------------------------------------------  
 // Глобальные объекты  

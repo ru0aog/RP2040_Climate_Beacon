@@ -8,7 +8,8 @@
 #include <pico/stdlib.h>  
 #include <hardware/rtc.h>  
 #include <pico/util/datetime.h>  
-  
+
+extern bool debug_flag;   // определён в RP2040_Climate_Beacon.ino  
 static TwoWire*  s_wire = nullptr;  
 static RtcStatus s_st   = { RTC_NONE, false, false, false };  
 static uint32_t  s_last_poll_ms = 0;  

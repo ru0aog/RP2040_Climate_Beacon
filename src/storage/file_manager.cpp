@@ -244,3 +244,5 @@ void fm_file_write(FmFileId id, const uint8_t* data, uint32_t len) {
          data, len);  
   fm_dir_set_size(id, len);  
 }  
+
+uint32_t fm_file_max_size(FmFileId id) { return s_files[id].max_size; }  
