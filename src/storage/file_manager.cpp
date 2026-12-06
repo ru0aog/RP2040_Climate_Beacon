@@ -9,7 +9,10 @@
 #include "beacon_state.h"  
 #include "shem_gif.h"          // const uint8_t shem_gif[] / shem_gif_len  
 #include <Adafruit_TinyUSB.h>  
-  
+
+static void fm_dir_set_size(FmFileId id, uint32_t size);  
+static void fm_write_defaults();  
+
 // ----------------------------------------------------------------------------  
 // Таблица файлов — единственное место раскладки данных  
 // Кластеры: SET=2..21 (20), TX=22..41 (20), README=42..61 (20),  
@@ -18,7 +21,7 @@
 static const FmFile s_files[FM_FILE_COUNT] = {  
   { "SET     TXT",   2,  20,  20 * 512, false },   // FM_SET  
   { "TX      TXT",  22,  20,  20 * 512, false },   // FM_TX  
-  { "README   TXT", 42,  20,  20 * 512, true  },   // FM_README  
+  { "README  TXT",  42,  20,  20 * 512, true  },   // FM_README  
   { "SHEM    GIF",  62,  80,  80 * 512, true  },   // FM_SHEM  
   { "DEVICES TBL", 142,  4,   4 * 512,  false },   // FM_DEVICES  
   { "LOG     TXT", 146, 100, 100 * 512, false },   // FM_LOG  

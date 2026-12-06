@@ -10,7 +10,8 @@
 #include "../diagnostics.h"  
 #include "../beacon_state.h"  
 #include "../storage/config_parser.h"   // hw_cfg  
-  
+#include "../storage/flash_store.h"     // HwPassport, flash_store_passport()  
+
 extern HwConfig hw_cfg;  
   
 // ----------------------------------------------------------------------------  
@@ -22,6 +23,7 @@ static bool     s_grid_ok     = false;
 static uint8_t  s_ntones      = 0;  
 static uint64_t s_base_mHz    = 0;  
 static uint64_t s_step_mHz    = 0;  
+static uint32_t s_clk_target_hz = 0;     // целевая clk_sys для boost (из паспорта)  
   
 // ----------------------------------------------------------------------------  
 // Хуки парковки Core 1 — сильные версии слабых из core_sync.cpp.  
@@ -54,6 +56,7 @@ static bool dds_init(void) {
   uint32_t clk_limit = 0;  
   const HwPassport* pp = flash_store_passport();  
   if (pp && pp->clk_sys_max_hz > 0) clk_limit = pp->clk_sys_max_hz;  
+  s_clk_target_hz = clk_limit;  
   
   // Инициализация без сетки — реальные base/step придут в prepare_grid.  
   // Здесь только резерв PIO/SM и статических ресурсов.  
@@ -91,6 +94,7 @@ static bool dds_prepare_grid(uint64_t base_mHz, uint64_t step_mHz,
   uint32_t clk_limit = 0;  
   const HwPassport* pp = flash_store_passport();  
   if (pp && pp->clk_sys_max_hz > 0) clk_limit = pp->clk_sys_max_hz;  
+  s_clk_target_hz = clk_limit;  
   
   double base_hz = (double)base_mHz / 1000.0;  
   double step_hz = (double)step_mHz / 1000.0;  
@@ -119,10 +123,7 @@ static bool dds_start(void) {
   // Подъём clk_sys под DDS — ТОЛЬКО отсюда (владелец жизненного цикла).  
   // Внутри: парковка Core 1 через core_sync → смена PLL → отпускание.  
   if (!s_boosted) {  
-    if (!tonegen_clk_boost_enter()) {  
-      diag_count_vfo_error(VFO_BACKEND_DDS);  
-      return false;  
-    }  
+    tonegen_clk_boost_enter(s_clk_target_hz);   // void — ошибок не возвращает  
     s_boosted = true;  
   }  
   
