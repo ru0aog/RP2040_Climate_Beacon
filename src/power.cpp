@@ -118,23 +118,21 @@ bool power_enter_sleep() {
   // Канал состояний watchdog — сон дольше дедлайна, это норма  
   wd_suspend(WD_CH_STATE);  
   
-  uint32_t budget = power_sleep_budget_ms();  
-  uint32_t slept = 0;  
-  
-  while (slept < budget) {  
-    // Прерывания будят из WFI: тикер, UART, RTC-аларм (если заведён)  
-    __wfi();  
-  
-    // Проснулись — проверяем, не пора ли выходить  
-    // (точного таймера сна нет: WFI будит любой IRQ; считаем по millis)  
-    uint32_t now = millis();  
-    static uint32_t sleep_t0 = 0;  
-    if (sleep_t0 == 0) sleep_t0 = now;  
-    slept = now - sleep_t0;  
-  
-    // USB подключился во время сна — немедленный выход  
-    if (rt.usb_connected) break;  
-  }  
+  uint32_t budget = power_sleep_budget_ms();    
+  uint32_t sleep_t0 = millis();   // локальная — сбрасывается при каждом входе  
+  uint32_t slept = 0;    
+    
+  while (slept < budget) {    
+    // Прерывания будят из WFI: тикер, UART, RTC-аларм (если заведён)    
+    __wfi();    
+    
+    // Проснулись — проверяем, не пора ли выходить    
+    // (точного таймера сна нет: WFI будит любой IRQ; считаем по millis)    
+    slept = millis() - sleep_t0;    
+    
+    // USB подключился во время сна — немедленный выход    
+    if (rt.usb_connected) break;    
+  }    
   
   power_wake();  
   return true;  

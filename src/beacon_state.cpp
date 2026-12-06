@@ -73,16 +73,15 @@ void beacon_process_requests() {
     s_error_req = 0;  
     rt.last_error_source = src;  
   
-    // Если шла передача — сначала аварийно гасим ВЧ  
-    if (rt.is_transmitting) {  
-      rt.last_tx_stop_reason = TX_STOP_VFO_ERROR;  
-      rt.is_transmitting = false;  
-      diag_event(EV_TX_ABORT, rt.last_tx_stop_reason);  
-      // Физическое гашение (AMP OFF, vfo stop) выполнит обработчик  
-      // ST_TX_STOP — здесь только фиксируем факт.  
+    // Если шла передача — гашение ВЧ выполнит st_tx_stop():  
+    // is_transmitting НЕ снимаем здесь, иначе st_tx_stop() не сработает.  
+    if (rt.is_transmitting) {    
+      rt.last_tx_stop_reason = TX_STOP_VFO_ERROR;    
+      beacon_set_state(ST_TX_STOP);    
+    } else {  
+      beacon_set_state(ST_ERROR_RECOVERY);    
     }  
-    beacon_set_state(ST_ERROR_RECOVERY);  
-    return;  
+    return;    
   }  
   
   // 2. Запрос остановки передачи  
