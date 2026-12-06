@@ -210,61 +210,60 @@ static void st_error_recovery() {
 }  
   
 // ============================================================================  
-// setup()  
+// Core 0
 // ============================================================================  
 
-/*
-
 void setup() {  
-  diag_init();                    // первой: причина сброса, EV_BOOT  
+  fm_msc_register();            // MSC-дескрипторы ПЕРВЫМИ — до энумерации  
   Serial.begin(115200);  
   uint32_t t0 = millis();  
-  while (!Serial && (millis() - t0) < 2000) {}   // USB-терминал — не обязателен  
+  while (!Serial && (millis() - t0) < 2000) { TinyUSBDevice.task(); }  
+  serial_cmd_init();  
   
+  diag_init();  
   beacon_init();  
-  power_init();                   // безопасные пины AMP/отсечек  
-  core_sync_init();               // до запуска Core 1  
+  flash_store_init();           // ДО fm_init: скан слотов  
+  fm_init();                    // восстановление файлов + fm_set_ready()  
   
-  flash_store_init();  
-  fm_init();                      // RAM-диск + MSC (диск "не вставлен")  
+  cfg_defaults(&hw_cfg, &tx_cfg);  
+  scheduler_init();             // ДО cfg_parse_tx — парсер пишет в scheduler_tasks()  
+  cfg_parse_set(fm_file_data(FM_SET), fm_file_size(FM_SET), &hw_cfg);  
+  cfg_parse_tx (fm_file_data(FM_TX),  fm_file_size(FM_TX),  &tx_cfg);  
+  debug_flag = hw_cfg.debug_flag;  
   
-  // Самодиагностика: BASIC или FULL_SCAN при пустой DEVICES.TBL  
+  power_init();                 // hw_cfg заполнен — пины корректны  
+  led_init();  
+  core_sync_init();  
+  
+  // Самодиагностика: FULL_SCAN при пустой DEVICES.TBL / кнопке USR  
   if (board_first_start_pending()) {  
     board_init(BI_FULL_SCAN);  
-    board_init(BI_DDS_CAL);       // калибровка разгона → паспорт  
+    board_init(BI_DDS_CAL);     // калибровка разгона → паспорт  
   } else {  
     board_init(BI_BASIC);  
   }  
   
-  rtc_dev_init(&Wire);            // шина RTC — из device_DS при необходимости  
-  scheduler_init();  
+  rtc_dev_init(&Wire);          // после board_init — шина жива  
   sensors_init();  
   climate_init();  
-  vfo_init();  
+  vfo_init();                   // после cfg_parse — hw_cfg.vfo_backend известен  
   
-  // Конфигурация с диска (или дефолты при первом создании)  
-  cfg_parse_set(fm_file_data(FM_SET), fm_file_size(FM_SET), &hw_cfg);  
-  cfg_parse_tx(fm_file_data(FM_TX),  fm_file_size(FM_TX),  &tx_cfg);  
-  debug_flag = hw_cfg.debug_flag;  
-  
-  fm_set_ready();                 // диск "вставлен" для хоста  
-  wd_init(8000);                  // watchdog — последним, всё уже живо  
+  wd_init(8000);                // watchdog — последним, всё уже живо  
   diag_event(EV_SELFTEST_OK, 0);  
   beacon_set_state(ST_IDLE);  
-}
+}  
 
-
-  
-// ============================================================================  
-// loop()  
-// ============================================================================  
 void loop() {  
+  TinyUSBDevice.task();         // стек USB — без него нет диска  
   wd_report(WD_CH_MAIN_LOOP);  
-  core_sync_poll();               // обслуживание запросов парковки от Core 1  
-  beacon_process_requests();      // отложенные стоп/ошибки — первым делом  
-  fm_update();                    // MSC: применение правок, remount  
-  rtc_poll();                     // контроль живости RTC  
-  vfo_poll();                     // сервисный тик бэкенда  
+  core_sync_poll();  
+  beacon_process_requests();    // отложенные стоп/ошибки — первым делом  
+  fm_update();  
+  serial_cmd_poll();  
+  rtc_poll();  
+  vfo_poll();  
+  led_poll();  
+  climate_update();             // подзамеры — без этого st_measure() пуст  
   
   switch (rt.state) {  
     case ST_IDLE:           st_idle();           break;  
@@ -279,45 +278,8 @@ void loop() {
     default:                beacon_set_state(ST_IDLE); break;  
   }  
   
-  wd_service();                   // кормим только при прогрессе всех каналов  
+  wd_service();  
 }  
-
-*/
-
-void setup() {    
-  fm_msc_register();       // MSC-дескрипторы ПЕРВЫМИ — до энумерации хостом  
-  Serial.begin(115200);    
-  uint32_t t0 = millis();    
-  while (!Serial && (millis() - t0) < 2000) { TinyUSBDevice.task(); }  
-  serial_cmd_init();    
-    
-  diag_init();    
-  beacon_init();    
-  flash_store_init();      // ДО fm_init: скан слотов    
-  fm_init();               // читает FOBJ_CONFIG + fm_set_ready() внутри  
-    
-  cfg_defaults(&hw_cfg, &tx_cfg);    
-  cfg_parse_set(fm_file_data(FM_SET), fm_file_size(FM_SET), &hw_cfg);    
-  cfg_parse_tx (fm_file_data(FM_TX),  fm_file_size(FM_TX),  &tx_cfg);    
-  debug_flag = hw_cfg.debug_flag;  
-    
-  power_init();    
-  led_init();      
-      
-  core_sync_init();      
-  board_init(BI_BASIC);      // поднимает пины и I2C    
-  rtc_dev_init(&Wire);       // после board_init — шина уже жива    
-}    
-      
-void loop() {    
-  TinyUSBDevice.task();    // обслуживание стека USB — без него нет энумерации  
-  core_sync_poll();    
-  fm_update();    
-  serial_cmd_poll();    
-  rtc_poll();    
-  led_poll();    
-}     
-
 
 // ============================================================================    
 // Core 1 — парковочный протокол для Flash-операций    
