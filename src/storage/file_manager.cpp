@@ -190,20 +190,24 @@ static void msc_flush_cb(void) {
 // ----------------------------------------------------------------------------  
 // API  
 // ----------------------------------------------------------------------------  
-void fm_init() {  
-  // Пробуем загрузить образ из Flash  
-  uint32_t n = flash_store_read(FOBJ_CONFIG, ram_disk, FM_DISK_SIZE);  
-  if (n == 0) {  
-    fm_build_default_disk();          // первый старт — диск по умолчанию  
-    flash_store_request(FREQ_CONFIG); // и сразу сохранить  
-  }  
-  
-  usb_msc.setID("RU0AOG", "ClimateBeacon", "1.0");    
-  usb_msc.setCapacity(FM_SECTOR_COUNT, FM_SECTOR_SIZE);    
-  usb_msc.setReadWriteCallback(msc_read_cb, msc_write_cb, msc_flush_cb);    
-  usb_msc.begin();    
-  fm_set_ready();   // s_ready = true + setUnitReady — одна точка  
+void fm_msc_register() {  
+  // Дескрипторы MSC — до энумерации хостом; диск пока "не вставлен"  
+  usb_msc.setID("RU0AOG", "ClimateBeacon", "1.0");      
+  usb_msc.setCapacity(FM_SECTOR_COUNT, FM_SECTOR_SIZE);      
+  usb_msc.setReadWriteCallback(msc_read_cb, msc_write_cb, msc_flush_cb);      
+  usb_msc.begin();      
+  usb_msc.setUnitReady(false);  
 }  
+  
+void fm_init() {    
+  // Пробуем загрузить образ из Flash    
+  uint32_t n = flash_store_read(FOBJ_CONFIG, ram_disk, FM_DISK_SIZE);    
+  if (n == 0) {    
+    fm_build_default_disk();          // первый старт — диск по умолчанию    
+    flash_store_request(FREQ_CONFIG); // и сразу сохранить    
+  }    
+  fm_set_ready();   // s_ready = true + setUnitReady — одна точка    
+}    
   
 void fm_update() {  
   // Дебаунс: ПК писал и наступил покой → коммит конфигурации  

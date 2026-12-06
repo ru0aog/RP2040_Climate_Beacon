@@ -284,37 +284,40 @@ void loop() {
 
 */
 
-void setup() {  
-  Serial.begin(115200);  
-  uint32_t t0 = millis();  
-  while (!Serial && (millis() - t0) < 2000) {}  
-  serial_cmd_init();  
-  
-  diag_init();  
-  beacon_init();  
-  flash_store_init();      // ДО fm_init: скан слотов  
-  fm_init();               // читает FOBJ_CONFIG — требует flash_store_init  
-  fm_set_ready();  
-  
-  cfg_defaults(&hw_cfg, &tx_cfg);  
-  cfg_parse_set(fm_file_data(FM_SET), fm_file_size(FM_SET), &hw_cfg);  
-  cfg_parse_tx (fm_file_data(FM_TX),  fm_file_size(FM_TX),  &tx_cfg);  
-  
-  power_init();  
-  led_init();    
+void setup() {    
+  fm_msc_register();       // MSC-дескрипторы ПЕРВЫМИ — до энумерации хостом  
+  Serial.begin(115200);    
+  uint32_t t0 = millis();    
+  while (!Serial && (millis() - t0) < 2000) { TinyUSBDevice.task(); }  
+  serial_cmd_init();    
     
-  core_sync_init();    
-  board_init(BI_BASIC);      // поднимает пины и I2C  
-  rtc_dev_init(&Wire);       // после board_init — шина уже жива  
-}  
+  diag_init();    
+  beacon_init();    
+  flash_store_init();      // ДО fm_init: скан слотов    
+  fm_init();               // читает FOBJ_CONFIG + fm_set_ready() внутри  
     
-void loop() {  
-  core_sync_poll();  
-  fm_update();  
-  serial_cmd_poll();  
-  rtc_poll();  
-  led_poll();  
-}   
+  cfg_defaults(&hw_cfg, &tx_cfg);    
+  cfg_parse_set(fm_file_data(FM_SET), fm_file_size(FM_SET), &hw_cfg);    
+  cfg_parse_tx (fm_file_data(FM_TX),  fm_file_size(FM_TX),  &tx_cfg);    
+  debug_flag = hw_cfg.debug_flag;  
+    
+  power_init();    
+  led_init();      
+      
+  core_sync_init();      
+  board_init(BI_BASIC);      // поднимает пины и I2C    
+  rtc_dev_init(&Wire);       // после board_init — шина уже жива    
+}    
+      
+void loop() {    
+  TinyUSBDevice.task();    // обслуживание стека USB — без него нет энумерации  
+  core_sync_poll();    
+  fm_update();    
+  serial_cmd_poll();    
+  rtc_poll();    
+  led_poll();    
+}     
+
 
 // ============================================================================    
 // Core 1 — парковочный протокол для Flash-операций    
