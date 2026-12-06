@@ -129,7 +129,7 @@ bool si5351_init(TwoWire* pWire) {
   s_present = true;  
   
   si_write(SI_REG_OUTPUT_EN, 0xFF);          // все выходы off    
-  si_write(SI_REG_CLK0_CTRL, 0x4F);          // CLK0: PLL A, 8 mA, powered up    
+  si_write(SI_REG_CLK0_CTRL, 0x0F);          // CLK0: PLL A, 8 mA, fractional MS      
   si_write(SI_REG_PLL_RESET, 0xA0);          // сброс PLL A+B    
   
   // PLL A = 600 МГц: целочисленный multisynth 24.0 (a=24, b=0, c=1)  
@@ -265,7 +265,7 @@ void si5351_power_on() {
   si_bus_claim();    
   s_oeb_shadow = 0xFF;    
   si_write(SI_REG_OUTPUT_EN, s_oeb_shadow);    
-  si_write(SI_REG_CLK0_CTRL, 0x4F);    
+  si_write(SI_REG_CLK0_CTRL, 0x0F);    // fractional MS — как в init/carrier    
   uint64_t a = s_vco_hz / SI_XTAL_HZ;    
   uint64_t b = ((s_vco_hz % SI_XTAL_HZ) * SI_DENOM) / SI_XTAL_HZ;    
   uint8_t plla[8];    
@@ -295,9 +295,10 @@ bool si5351_carrier(uint8_t clk, uint64_t freq_mHz, bool on) {
   // Пишем MSx (база 42 + 8*clk)      
   if (!si_write_burst(SI_REG_MS0_P1 + 8 * clk, regs8, 8)) return false;      
       
-  // CLKx_CTRL (16+clk): то же, что init пишет в CLK0 —    
-  // 0x4F = powered up, MSx integer, src PLLA, drive 8 mA    
-  if (!si_write(SI_REG_CLK0_CTRL + clk, 0x4F)) return false;      
+  // CLKx_CTRL (16+clk): 0x0F = powered up, MSx FRACTIONAL (INT=0),      
+  // src PLLA, drive 8 mA. 0x4F включал бы integer-режим — дробная      
+  // часть делителя отбрасывается, частота уезжает (145 МГц → ~79).      
+  if (!si_write(SI_REG_CLK0_CTRL + clk, 0x0F)) return false;        
       
   // OEB: бит = 0 → выход on        
   s_oeb_shadow &= ~(1 << clk);        
