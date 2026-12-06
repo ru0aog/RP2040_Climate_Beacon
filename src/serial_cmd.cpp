@@ -27,10 +27,11 @@
 #include "storage/file_manager.h"  
 #include "storage/flash_store.h"  
 #include "storage/config_parser.h"  
-#include "vfo/vfo.h"  
+#include "vfo/vfo.h"    
+#include "scheduler.h"   // TaskItem, scheduler_tasks, MAX_SCHEDULE_TASKS    
+#include "tusb.h"   // tud_cdc_available, tud_cdc_read_char    
 #include <Adafruit_TinyUSB.h>  
   
-extern Adafruit_USBD_MSC usb_msc;   // определён в file_manager.cpp  
 extern BeaconRuntime rt;  
 extern HwConfig hw_cfg;  
 extern TxConfig tx_cfg;  
@@ -46,8 +47,8 @@ static uint8_t s_len = 0;
 // ----------------------------------------------------------------------------  
 static void cmd_help() {  
   Serial.println(F("--- Команды ---"));  
-  Serial.println(F("HELP STATUS SCAN DEVICES FMTEST FMTABLE LOGDUMP"));  
-  Serial.println(F("CLIMATE CAL EXTREME TXTEST REBOOT WIPEDEV"));  
+  Serial.println(F("HELP STATUS SCAN DEVICES FMTEST FMTABLE LOGDUMP"));    
+  Serial.println(F("CLIMATE SCHED CAL EXTREME TXTEST REBOOT WIPEDEV"));    
 }  
   
 static void cmd_status() {  
@@ -108,7 +109,18 @@ static void cmd_devices() {
   }  
   Serial.println();  
 }  
-  
+
+static void cmd_sched() {  
+  const TaskItem* t = scheduler_tasks();  
+  for (uint8_t i = 0; i < MAX_SCHEDULE_TASKS; i++) {  
+    if (!t[i].active) continue;  
+    Serial.printf("[%u] %02u:%02u freq=%lu mode=%u\r\n", i,  
+      t[i].start_hour, t[i].start_min,  
+      (unsigned long)t[i].freq_hz, (int)t[i].mode);  
+  }  
+  Serial.printf("next_start_min=%ld\r\n", (long)scheduler_next_start_minute());  
+}  
+
 // ----------------------------------------------------------------------------  
 // Диспетчер  
 // ----------------------------------------------------------------------------  
@@ -125,15 +137,17 @@ static void serial_cmd_exec(char* cmd) {
   else if (!strcmp(cmd, "FMTEST"))  cmd_fmtest();  
   else if (!strcmp(cmd, "FMTABLE")) cmd_fmtable();  
   else if (!strcmp(cmd, "LOGDUMP")) cmd_logdump();  
-  else if (!strcmp(cmd, "CLIMATE")) cmd_climate();  
+  else if (!strcmp(cmd, "CLIMATE")) cmd_climate();    
+  else if (!strcmp(cmd, "SCHED"))   cmd_sched();    
   else if (!strcmp(cmd, "CAL"))     board_init(BI_DDS_CAL);  
   else if (!strcmp(cmd, "EXTREME")) board_init(BI_EXTREME);  
-  else if (!strcmp(cmd, "TXTEST"))  beacon_set_state(ST_TX_PREPARE);  
+  else if (!strcmp(cmd, "TXTEST"))  { Serial.println("TX: -> ST_TX_PREPARE");  
+                                      beacon_set_state(ST_TX_PREPARE); }  
   else if (!strcmp(cmd, "REBOOT"))  { Serial.println("reboot..."); delay(100);  
                                       rp2040.reboot(); }  
-  else if (!strcmp(cmd, "WIPEDEV")) { uint8_t z[64] = {0};  
-                                      fm_file_write(FM_DEVICES, z, sizeof(z));  
-                                      Serial.println("DEVICES.TBL cleared"); }  
+  else if (!strcmp(cmd, "WIPEDEV")) { static const uint8_t z = 0;  
+                                      fm_file_write(FM_DEVICES, &z, 0);    
+                                      Serial.println("DEVICES.TBL cleared"); }      
   else Serial.printf("? '%s' — HELP для списка\r\n", cmd);  
 }  
   
@@ -143,9 +157,17 @@ void serial_cmd_init() {
   Serial.println(F("HELP — список команд"));  
 }  
   
-void serial_cmd_poll() {  
-  while (Serial.available()) {  
-    char c = (char)Serial.read();  
+void serial_cmd_poll() {      
+  // Перепечатка баннера, когда хост поднял DTR (открыл терминал)  
+  static bool was_conn = false;  
+  bool conn = tud_cdc_connected();  
+  if (conn && !was_conn) serial_cmd_init();  
+  was_conn = conn;  
+  
+  // tud_cdc_* — независимо от DTR: Serial.available() молчит,    
+  // если терминал не поднял DTR (многие COM-мониторы)    
+  while (tud_cdc_available()) {      
+    char c = (char)tud_cdc_read_char();    
     if (c == '\r' || c == '\n') {  
       if (s_len) { s_line[s_len] = 0; serial_cmd_exec(s_line); s_len = 0; }  
     } else if (c == '\b' || c == 127) {  

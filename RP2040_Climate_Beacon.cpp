@@ -90,9 +90,14 @@ static void st_idle() {
     beacon_set_state(ST_MEASURE);    
     return;    
   }    
-  // 4. Сон — если разрешён и есть бюджет    
-  if (s_idle_enter_ms == 0) s_idle_enter_ms = millis();   // метка входа в IDLE  
-  if (power_sleep_allowed() && power_sleep_budget_ms() > 0 &&    
+  // 4. Конфигурация с ПК — применить и закоммитить во Flash  
+  if (rt.config_pending) {  
+    s_idle_enter_ms = 0;  
+    beacon_set_state(ST_CONFIG_UPDATE);  
+    return;  
+  }  
+  // 5. Сон — если разрешён и есть бюджет      
+  if (power_sleep_allowed() && power_sleep_budget_ms() > 0 &&      
       (uint32_t)(millis() - s_idle_enter_ms) > 5000) {    
     s_idle_enter_ms = 0;  
     beacon_set_state(ST_SLEEP);    
