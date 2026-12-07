@@ -125,7 +125,10 @@ static void st_config_update() {
   beacon_set_state(ST_IDLE);
 }  
   
-uint32_t g_tx_freq_override = 0;   // 0 = из задачи; >0 = принудительная частота  
+uint32_t g_tx_freq_override = 0;   // 0 = из задачи; >0 = принудительная частота    
+uint8_t  g_tx_mode_override = 0xFF; // 0xFF = из задачи; иначе ModeId (RTTYTX/RSIDTX)    
+char     g_tx_text[64] = {0};       // текст из RTTYTX <текст>; "" = build_tx_message    
+bool     g_rtty_invert = false;     // RTTYTX INV — инверсия mark/space    
   
 static void st_tx_prepare() {      
   if (s_tx_task < 0 || s_tx_task >= MAX_SCHEDULE_TASKS) {    
@@ -142,10 +145,20 @@ static void st_tx_prepare() {
   } else {      
     freq_hz = 14097000;                // тестовая частота без задачи      
   }      
-  s_mode = mode_jtty();    
+  // Мода: override из CLI (RTTYTX/RSIDTX) > задача расписания > JTTY    
+  uint8_t mode_id = (g_tx_mode_override != 0xFF) ? g_tx_mode_override    
+                  : (t->active ? t->mode : MODE_JTTY);    
+  s_mode = mode_by_id(mode_id);    
+  if (!s_mode) {    
+    Serial.printf("[TX] FAIL: unknown mode %u\n", (unsigned)mode_id);    
+    diag_event(EV_TX_ABORT, 0xE3);    
+    s_tx_task = -1;    
+    beacon_set_state(ST_IDLE);    
+    return;    
+  }    
     
-  // Сетка тонов: база = freq_hz + смещение мода      
-  const ModeDesc* md = s_mode->desc();      
+  // Сетка тонов: база = freq_hz + смещение мода        
+  const ModeDesc* md = s_mode->desc();        
   uint64_t base_mHz = (uint64_t)freq_hz * 1000ULL + md->base_offset_mHz;      
     
   Serial.printf("[TX] grid: freq=%lu Hz base=%llu mHz step=%llu mHz tones=%u\n",  
@@ -159,17 +172,28 @@ static void st_tx_prepare() {
     return;  
   }  
   
-  // Сообщение грузим ДО поднятия ВЧ — отказ без эфира  
-  char msg[80];  
-  build_tx_message(msg, sizeof(msg));  
-  if (!jtty_load_message(msg)) {      
-    Serial.printf("[TX] encode FAIL len=%u msg='%s'\n",    
-                  (unsigned)strlen(msg), msg);    
-    diag_event(EV_TX_ABORT, 0xE1);        // encode fail — битый позывной/сообщение      
-    s_tx_task = -1;      
-    beacon_set_state(ST_IDLE);      
-    return;      
-  }      
+  // Сообщение грузим ДО поднятия ВЧ — отказ без эфира    
+  char msg[80];    
+  if (g_tx_text[0]) {    
+    strncpy(msg, g_tx_text, sizeof(msg) - 1);   // текст из RTTYTX    
+    msg[sizeof(msg) - 1] = 0;    
+  } else {    
+    build_tx_message(msg, sizeof(msg));         // телеметрия по умолчанию    
+  }    
+  bool load_ok;    
+  switch (mode_id) {    
+    case MODE_RTTY: load_ok = rtty_load_message(msg, g_rtty_invert); break;    
+    case MODE_RSID: load_ok = rsid_load_code(t->active ? t->param : 39); break;    
+    default:        load_ok = jtty_load_message(msg); break;    
+  }    
+  if (!load_ok) {        
+    Serial.printf("[TX] encode FAIL mode=%u len=%u msg='%s'\n",      
+                  (unsigned)mode_id, (unsigned)strlen(msg), msg);      
+    diag_event(EV_TX_ABORT, 0xE1);        // encode fail — битый позывной/сообщение        
+    s_tx_task = -1;        
+    beacon_set_state(ST_IDLE);        
+    return;        
+  }        
     
   // Поднимаем тракт: AMP → несущая → старт мода    
   if (hw_cfg.pin_amp_act >= 0) digitalWrite(hw_cfg.pin_amp_act, HIGH);    
@@ -221,9 +245,12 @@ static void st_tx_stop() {
     // Потерянный бэкенд → попытка отката на резервный  
     if (rt.last_tx_stop_reason == TX_STOP_VFO_ERROR) vfo_fallback();  
   }  
-  s_tx_task = -1;      
-  s_tx_loop = false;                 // одноразовый режим: стоп снимает loop      
-  g_tx_freq_override = 0;            // и принудительная частота      
+  s_tx_task = -1;        
+  s_tx_loop = false;                 // одноразовый режим: стоп снимает loop        
+  g_tx_freq_override = 0;            // и принудительная частота        
+  g_tx_mode_override = 0xFF;         // и мода    
+  g_tx_text[0] = 0;                  // и текст    
+  g_rtty_invert = false;    
   beacon_set_state(ST_IDLE);    
 }  
   

@@ -139,8 +139,9 @@ bool cfg_parse_set(const uint8_t* data, uint32_t len, HwConfig* hw) {
   
 // ----------------------------------------------------------------------------  
 // Парсер TX.TXT  
-// Формат задачи: [TASK_XX]=МОДА,ДНИ,СТАРТ,СТОП,ИНТЕРВАЛ,ЧАСТОТА  
-//   МОДА      — JTTY (расширяемо)  
+// Формат задачи: [TASK_XX]=МОДА,ДНИ,СТАРТ,СТОП,ИНТЕРВАЛ,ЧАСТОТА[,ПАРАМ]    
+//   МОДА      — JTTY | RTTY | RSID    
+//   ПАРАМ     — опционально: для RSID — код моды (напр. 39 = RTTY-45)    
 //   ДНИ       — 1,3,5 или DAILY  
 //   СТАРТ/СТОП— ЧЧ:ММ (окно включительно)  
 //   ИНТЕРВАЛ  — минуты, 0 = разовая  
@@ -159,24 +160,31 @@ bool cfg_parse_tx(const uint8_t* data, uint32_t len, TxConfig* tx) {
     char tag[16]; snprintf(tag, sizeof(tag), "TASK_%02d", i);  
     if (!find_tag(t, len, tag, &s)) continue;  
   
-    // Разбор полей через запятую  
-    String f[6]; int nf = 0, from = 0;  
-    while (from <= (int)s.length() && nf < 6) {  
-      int c = s.indexOf(',', from);  
-      f[nf++] = (c < 0) ? s.substring(from) : s.substring(from, c);  
-      if (c < 0) break;  
-      from = c + 1;  
-    }  
-    if (nf < 6) continue;  
-  
-    TaskItem* it = &tx->tasks[i];  
-    it->active = true;  
-    it->mode   = 0;                          // MODE_JTTY — enum в mode_iface  
-    it->days   = parse_days(f[1]);  
-    parse_hm(f[2], &it->start_hour, &it->start_min);  
-    parse_hm(f[3], &it->end_hour,   &it->end_min);  
-    it->interval_min = (uint16_t)constrain(f[4].toInt(), 0, 1440);  
-    it->freq_hz      = (uint32_t)f[5].toInt();  
+    // Разбор полей через запятую (6 обязательных + 1 опциональный)    
+    String f[7]; int nf = 0, from = 0;    
+    while (from <= (int)s.length() && nf < 7) {    
+      int c = s.indexOf(',', from);    
+      f[nf++] = (c < 0) ? s.substring(from) : s.substring(from, c);    
+      if (c < 0) break;    
+      from = c + 1;    
+    }    
+    if (nf < 6) continue;    
+    
+    TaskItem* it = &tx->tasks[i];    
+    it->active = true;    
+    
+    // Мода по имени; неизвестная — задача пропускается    
+    if      (f[0].equalsIgnoreCase("JTTY")) it->mode = MODE_JTTY;    
+    else if (f[0].equalsIgnoreCase("RTTY")) it->mode = MODE_RTTY;    
+    else if (f[0].equalsIgnoreCase("RSID")) it->mode = MODE_RSID;    
+    else continue;    
+    
+    it->days   = parse_days(f[1]);    
+    parse_hm(f[2], &it->start_hour, &it->start_min);    
+    parse_hm(f[3], &it->end_hour,   &it->end_min);    
+    it->interval_min = (uint16_t)constrain(f[4].toInt(), 0, 1440);    
+    it->freq_hz      = (uint32_t)f[5].toInt();    
+    it->param        = (nf > 6) ? (uint16_t)f[6].toInt() : 0;  // код RSID и пр.    
   }  
   return true;  
 }  
@@ -213,10 +221,11 @@ void fm_default_set_txt(uint8_t* buf, uint32_t* out_len) {
 void fm_default_tx_txt(uint8_t* buf, uint32_t* out_len) {  
   *out_len = put_str(buf,  
     "; Расписание передач\r\n"  
-    "; [TASK_XX]=МОДА,ДНИ,СТАРТ,СТОП,ИНТЕРВАЛ_МИН,ЧАСТОТА_ГЦ\r\n"  
-    "[CALL]=NOCALL\r\n"  
-    "[QTH]=XX00XX\r\n"  
-    "[TASK_00]=JTTY,DAILY,00:00,23:59,60,14097000\r\n");  
+    "; [TASK_XX]=МОДА,ДНИ,СТАРТ,СТОП,ИНТЕРВАЛ_МИН,ЧАСТОТА_ГЦ[,ПАРАМ]\r\n"    
+    "; МОДА: JTTY | RTTY | RSID(код в ПАРАМ, напр. 39=RTTY-45)\r\n"    
+    "[CALL]=N0CALL\r\n"    
+    "[QTH]=XX00XX\r\n"    
+    "[TASK_00]=JTTY,DAILY,00:00,23:59,60,14097000\r\n");    
 }  
   
 void fm_default_readme_txt(uint8_t* buf, uint32_t* out_len) {  

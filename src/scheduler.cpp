@@ -8,6 +8,7 @@
 #include "rtc.h"  
 #include "beacon_state.h"  
 #include "diagnostics.h"  
+#include "modes/mode_iface.h"   // MODE_JTTY/RTTY/RSID  
   
 static TaskItem s_tasks[MAX_SCHEDULE_TASKS];  
   
@@ -108,10 +109,13 @@ void scheduler_print() {
   for (uint8_t i = 0; i < MAX_SCHEDULE_TASKS; i++) {  
     TaskItem* t = &s_tasks[i];  
     if (!t->active) continue;  
-    Serial.printf("[TASK_%02d] mode=%u days=0x%02X %02u:%02u-%02u:%02u "  
-                  "int=%umin freq=%lu Hz\n",  
-                  i, t->mode, t->days,  
-                  t->start_hour, t->start_min, t->end_hour, t->end_min,  
-                  t->interval_min, (unsigned long)t->freq_hz);  
+    const char* mn = (t->mode == MODE_JTTY) ? "JTTY" :  
+                     (t->mode == MODE_RTTY) ? "RTTY" :  
+                     (t->mode == MODE_RSID) ? "RSID" : "?";  
+    Serial.printf("[TASK_%02d] mode=%s days=0x%02X %02u:%02u-%02u:%02u "    
+                  "int=%umin freq=%lu Hz param=%u\n",    
+                  i, mn, t->days,    
+                  t->start_hour, t->start_min, t->end_hour, t->end_min,    
+                  t->interval_min, (unsigned long)t->freq_hz, t->param);    
   }  
 }  

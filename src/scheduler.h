@@ -18,6 +18,7 @@
 struct TaskItem {  
   bool     active;          // задача включена  
   uint8_t  mode;            // индекс мода (0 = JTTY; enum ModeId позже)  
+  uint16_t param;           // параметр моды: код RSID (0 = нет)  
   uint8_t  days;            // битовая маска дней недели, бит d = день (1..7);  
                             // 0 = каждый день  
   uint8_t  start_hour, start_min;   // начало окна  

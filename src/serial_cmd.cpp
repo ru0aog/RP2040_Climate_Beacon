@@ -18,8 +18,10 @@
 //   SETTIME       — установка RTC: SETTIME YYYY-MM-DD HH:MM:SS DOW      
 //   TIME          — текущее время RTC
 //   CARRIER       — несущая: CARRIER <clk 0..2> <freq_hz> | CARRIER OFF
-//   TXLOOP        — непрерывная JTTY-посылка до TXSTOP
-//   TXSTOP        — остановить передачу
+//   TXLOOP        — непрерывная JTTY-посылка до TXSTOP  
+//   RTTYTX        — RTTY-45 посылка: RTTYTX <freq_hz> [INV] <текст>  
+//   RSIDTX        — RSID-маркер: RSIDTX <freq_hz> <код>  
+//   TXSTOP        — остановить передачу  
 // ============================================================================  
   
 #include "serial_cmd.h"
@@ -43,7 +45,11 @@ extern BeaconRuntime rt;
 extern HwConfig hw_cfg;    
 extern TxConfig tx_cfg;
 extern void txloop_set(bool en);   // флаг непрерывной посылки (главный файл)    
-extern uint32_t g_tx_freq_override; // 0 = частота задачи/дефолт (главный файл)    
+extern uint32_t g_tx_freq_override; // 0 = частота задачи/дефолт (главный файл)      
+extern uint8_t  g_tx_mode_override; // 0xFF = мода задачи/дефолт (главный файл)      
+extern bool     g_rtty_invert;      // инверсия mark/space для RTTY (главный файл)  
+extern char     g_tx_text[64];      // текст посылки для RTTY (главный файл)  
+extern uint8_t  g_rsid_code;        // код RSID для RSIDTX (главный файл)  
 
 // ----------------------------------------------------------------------------  
 // Приём строки  
@@ -61,7 +67,9 @@ static void cmd_help() {
   Serial.println(F("SETTIME YYYY-MM-DD HH:MM:SS DOW — установка RTC (1=Пн..7=Вс)"));
   Serial.println(F("TIME — текущее время RTC"));
   Serial.println(F("CARRIER <clk> <freq_hz> | CARRIER OFF — тестовая несущая"));
-  Serial.println(F("TXLOOP [freq_hz] — непрерывная JTTY-посылка, TXSTOP — стоп"));  
+  Serial.println(F("TXLOOP [freq_hz] — непрерывная JTTY-посылка, TXSTOP — стоп"));    
+  Serial.println(F("RTTYTX <freq_hz> [INV] <текст> — RTTY-45 посылка"));    
+  Serial.println(F("RSIDTX <freq_hz> <код> — RSID-маркер (RTTY-45 = 39)"));    
   Serial.println(F("TXTEST [freq_hz] — одна посылка (по умолч. 14.097 МГц)"));  
 }  
   
@@ -248,6 +256,59 @@ static void cmd_txstop() {
   Serial.println(F("TX: stop requested"));      
 }      
 
+// RTTYTX <freq_hz> [INV] <текст> — одна RTTY-45 посылка (45.45 бод, 170 Гц)  
+// freq_hz = средняя частота между mark и space. INV — инверсия mark/space.  
+// Пример: RTTYTX 14097000 TEST RU0AOG  
+static void cmd_rttytx(const char* args) {  
+  if (rt.state != ST_IDLE) {  
+    Serial.println(F("RTTYTX: автомат занят"));  
+    return;  
+  }  
+  unsigned long f = 0;  
+  int n = sscanf(args, "%lu", &f);  
+  if (n != 1 || f < 8000UL || f > 146000000UL) {  
+    Serial.println(F("Формат: RTTYTX <freq_hz> [INV] <текст>"));  
+    return;  
+  }  
+  // пропускаем число и пробелы  
+  while (*args && *args != ' ') args++;  
+  while (*args == ' ') args++;  
+  bool inv = false;  
+  if (!strncasecmp(args, "INV ", 4)) { inv = true; args += 4; }  
+  if (!*args) {  
+    Serial.println(F("RTTYTX: пустой текст"));  
+    return;  
+  }  
+  strncpy(g_tx_text, args, sizeof(g_tx_text) - 1);  
+  g_tx_text[sizeof(g_tx_text) - 1] = 0;  
+  g_rtty_invert = inv;  
+  g_tx_freq_override = (uint32_t)f;  
+  g_tx_mode_override = MODE_RTTY;  
+  Serial.printf("TX: RTTY -> ST_TX_PREPARE f=%lu Hz inv=%d text='%s'\n",  
+                f, (int)inv, g_tx_text);  
+  beacon_set_state(ST_TX_PREPARE);  
+}  
+  
+// RSIDTX <freq_hz> <код> — одиночный RSID-маркер (16 тонов MFSK)  
+// Пример: RSIDTX 14097000 39  
+static void cmd_rsidtx(const char* args) {  
+  if (rt.state != ST_IDLE) {  
+    Serial.println(F("RSIDTX: автомат занят"));  
+    return;  
+  }  
+  unsigned long f = 0; unsigned code = 0;  
+  if (sscanf(args, "%lu %u", &f, &code) != 2 ||  
+      f < 8000UL || f > 146000000UL || code > 511) {  
+    Serial.println(F("Формат: RSIDTX <freq_hz> <код 0..511>"));  
+    return;  
+  }  
+  g_rsid_code = (uint8_t)code;  
+  g_tx_freq_override = (uint32_t)f;  
+  g_tx_mode_override = MODE_RSID;  
+  Serial.printf("TX: RSID -> ST_TX_PREPARE f=%lu Hz code=%u\n", f, code);  
+  beacon_set_state(ST_TX_PREPARE);  
+}  
+
 // ----------------------------------------------------------------------------  
 // Диспетчер  
 // ----------------------------------------------------------------------------  
@@ -286,11 +347,19 @@ static void serial_cmd_exec(char* cmd) {
                 beacon_set_state(ST_TX_PREPARE);    
               }    
             } }        
-  else if (!strncmp(cmd, "TXLOOP", 6)) {      
-            const char* a = cmd + 6;      
-            while (*a == ' ') a++;      
-            cmd_txloop(a); }      
-  else if (!strcmp(cmd, "TXSTOP"))  cmd_txstop();    
+  else if (!strncmp(cmd, "TXLOOP", 6)) {        
+            const char* a = cmd + 6;        
+            while (*a == ' ') a++;        
+            cmd_txloop(a); }        
+  else if (!strncmp(cmd, "RTTYTX", 6)) {  
+            const char* a = cmd + 6;  
+            while (*a == ' ') a++;  
+            cmd_rttytx(a); }  
+  else if (!strncmp(cmd, "RSIDTX", 6)) {  
+            const char* a = cmd + 6;  
+            while (*a == ' ') a++;  
+            cmd_rsidtx(a); }  
+  else if (!strcmp(cmd, "TXSTOP"))  cmd_txstop();      
   else if (!strncmp(cmd, "SETTIME", 7)) {      
             // пропускаем "SETTIME" и пробелы перед аргументами      
             const char* a = cmd + 7;      

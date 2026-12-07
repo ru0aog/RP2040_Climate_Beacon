@@ -11,11 +11,13 @@
 // ----------------------------------------------------------------------------  
 // Идентификаторы модов (mode в TaskItem / TX.TXT)  
 // ----------------------------------------------------------------------------  
-enum ModeId : uint8_t {  
-  MODE_JTTY = 0,  
-  // MODE_CW, MODE_RTTY, ... — добавляются без переделки ядра  
-  MODE_COUNT  
-};  
+enum ModeId : uint8_t {    
+  MODE_JTTY = 0,    
+  MODE_RTTY,        // RTTY-45: 2 тона, 170 Гц, 45.45 бод    
+  MODE_RSID,        // RSID-маркер: 16 тонов MFSK, ~46.4 мс/символ    
+  // MODE_CW, ... — добавляются без переделки ядра    
+  MODE_COUNT    
+};    
   
 // ----------------------------------------------------------------------------  
 // Описание мода — статические параметры для VFO и планировщика  
@@ -56,8 +58,10 @@ struct Mode {
   bool (*is_finished)(void);  
 };  
   
-// Фабрики модов  
-const Mode* mode_jtty(void);  
+// Фабрики модов    
+const Mode* mode_jtty(void);    
+const Mode* mode_rtty(void);    
+const Mode* mode_rsid(void);    
   
 // Доступ к мода по id (для scheduler: task->mode)  
 const Mode* mode_by_id(uint8_t id);  
