@@ -311,13 +311,25 @@ void setup() {
   
   core_sync_init();  
 
-  // Самодиагностика: FULL_SCAN при пустой DEVICES.TBL / кнопке USR  
-  if (board_first_start_pending()) {  
-    board_init(BI_FULL_SCAN);  
-    //board_init(BI_DDS_CAL);     // калибровка разгона → паспорт  
-  } else {  
-    board_init(BI_BASIC);  
-  }  
+  // Самодиагностика: FULL_SCAN при пустой DEVICES.TBL   
+  if (board_first_start_pending()) {    
+    board_init(BI_FULL_SCAN);    
+  } else {    
+    board_init(BI_BASIC);    
+  }    
+  
+  // Автодетект потолка разгона: один раз в жизни платы,    
+  // пока паспорт пуст (clk_sys_max_hz == 0). Прогон может    
+  // умереть на ступени — после ребута паспорт уже записан,    
+  // повторного запуска не будет.    
+  {    
+    const HwPassport* pp = flash_store_passport();    
+    if (!pp || pp->clk_sys_max_hz == 0) {    
+      Serial.println(F("[BOOT] Паспорт пуст — автодетект потолка (DDS_CAL)"));    
+      Serial.flush();    
+      board_init(BI_DDS_CAL);    
+    }    
+  }    
 
   //board_init(BI_BASIC);
 

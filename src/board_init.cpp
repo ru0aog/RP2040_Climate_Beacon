@@ -94,23 +94,32 @@ static void scan_pair(TwoWire* wire, uint8_t sda, uint8_t scl,
   wire->setClock(100000);  
   delay(5);  
   
-  for (uint8_t addr = 0x08; addr <= 0x77 && *found_n < 8; addr++) {    
-    wire->beginTransmission(addr);    
-    uint32_t t0 = millis();    
-    uint8_t rc = wire->endTransmission();    
-    if (millis() - t0 > 50) {          // шина зависла — прерываем пару    
-      if (debug_flag) Serial.printf("[SCAN] SDA=%u SCL=%u timeout @0x%02X\n",    
+  for (uint8_t addr = 0x08; addr <= 0x77 && *found_n < 8; addr++) {      
+    wire->beginTransmission(addr);      
+    uint32_t t0 = millis();      
+    uint8_t rc = wire->endTransmission();      
+    if (millis() - t0 > 50) {          // шина зависла — прерываем пару      
+      if (debug_flag) Serial.printf("[SCAN] SDA=%u SCL=%u timeout @0x%02X\n",      
+                                    sda, scl, addr);      
+      break;      
+    }      
+    if (rc == 0) {      
+      found[(*found_n)++] = addr;    
+      if (debug_flag) Serial.printf("[SCAN] SDA=%u SCL=%u -> 0x%02X\n",    
                                     sda, scl, addr);    
-      break;    
     }    
-    if (rc == 0) {    
-      found[(*found_n)++] = addr;  
-      if (debug_flag) Serial.printf("[SCAN] SDA=%u SCL=%u -> 0x%02X\n",  
-                                    sda, scl, addr);  
-    }  
-  }  
-  wire->end();  
-  i2c_bus_recovery(sda, scl);   // вернуть пины в безопасное состояние  
+  }    
+  // Плавающая SDA (нет подтяжки/устройств): линия в нуле, каждый адрес      
+  // даёт ложный ACK. Реальные чипы не сидят на 4+ адресах подряд —      
+  // серия находок = мусор, всю пару отбрасываем.      
+  if (*found_n >= 4) {      
+    if (debug_flag) Serial.printf("[SCAN] SDA=%u SCL=%u — %u ACK подряд, "      
+                                  "шина плавающая, отброшено\n",      
+                                  sda, scl, *found_n);      
+    *found_n = 0;      
+  }    
+  wire->end();    
+  i2c_bus_recovery(sda, scl);   // вернуть пины в безопасное состояние    
 }  
   
 // ----------------------------------------------------------------------------  
@@ -144,13 +153,15 @@ static void classify(uint8_t addr, uint8_t wire_no, uint8_t sda, uint8_t scl) {
 // Как hardware_verified в RP2040_beacon: устройство должно ответить данными.  
 // Возвращает true, если чип подтвердил себя регистром.  
 // ----------------------------------------------------------------------------  
-static bool deep_verify(uint8_t addr, uint8_t wire_no, uint8_t sda, uint8_t scl) {  
-  TwoWire* w = wire_no ? &Wire1 : &Wire;  
-  w->setSDA(sda); w->setSCL(scl);  
-  w->begin(); w->setClock(100000);  
-  bool ok = false;  
-  
-  switch (addr) {  
+static bool deep_verify(uint8_t addr, uint8_t wire_no, uint8_t sda, uint8_t scl) {    
+  TwoWire* w = wire_no ? &Wire1 : &Wire;    
+  w->setSDA(sda); w->setSCL(scl);    
+  w->begin(); w->setClock(100000);    
+  bool ok = false;    
+  uint32_t t0 = millis();   // сторожок на всю верификацию: мёртвая шина    
+                            // не должна висеть дольше ~100 мс    
+    
+  switch (addr) {    
     case 0x60: {   // Si5351: рег.0 = SYS_INIT/DIV — читаем, любой ответ = жив    
       w->beginTransmission(0x60); w->write(0x00);    
       if (w->endTransmission(false) == 0 && w->requestFrom(0x60, (uint8_t)1) == 1) {    
@@ -189,13 +200,25 @@ static bool deep_verify(uint8_t addr, uint8_t wire_no, uint8_t sda, uint8_t scl)
       }    
       break;    
     }    
-    default:       // неизвестное — верифицировать нечем, доверяем ACK  
-      ok = true;  
-      break;  
+    default: {     // неизвестный адрес: ACK мало — требуем ответ данными.    
+      // Читаем байт без указания регистра: плавающая шина вернёт 0xFF    
+      // или не вернёт ничего; живой чип отдаёт содержимое регистра.    
+      if (w->requestFrom(addr, (uint8_t)1) == 1) {    
+        uint8_t b = w->read();    
+        ok = (b != 0xFF && b != 0x00);   // шина в единице/нуле = фантом    
+      }    
+      break;    
+    }    
   }  
-  w->end();  
-  return ok;  
-}  
+  if (millis() - t0 > 100) {    
+    if (debug_flag) Serial.printf("[INIT] verify 0x%02X на %u/%u — timeout шины\n",    
+                                  addr, sda, scl);    
+    ok = false;    
+  }    
+  w->end();    
+  i2c_bus_recovery(sda, scl);    
+  return ok;    
+}    
 
 // ----------------------------------------------------------------------------  
 // Полный скан  
@@ -235,16 +258,27 @@ void board_full_scan() {
 // ----------------------------------------------------------------------------  
 // Точечный пинг устройства по дескриптору  
 // ----------------------------------------------------------------------------  
-bool board_ping_device(const uint8_t dev[5]) {  
-  if (dev[0] != 1) return false;  
-  TwoWire* w = (dev[1] == 1) ? &Wire1 : &Wire;  
-  w->setSDA(dev[2]); w->setSCL(dev[3]);  
-  w->begin(); w->setClock(100000);  
-  w->beginTransmission(dev[4]);  
-  bool ok = (w->endTransmission() == 0);  
-  w->end();  
-  return ok;  
-}  
+bool board_ping_device(const uint8_t dev[5]) {    
+  if (dev[0] != 1) return false;    
+  TwoWire* w = (dev[1] == 1) ? &Wire1 : &Wire;    
+  w->setSDA(dev[2]); w->setSCL(dev[3]);    
+  w->begin(); w->setClock(100000);    
+  w->beginTransmission(dev[4]);    
+  uint32_t t0 = millis();    
+  uint8_t rc = w->endTransmission();    
+  bool ok = (rc == 0);    
+  // Устройство отключено: endTransmission может виснуть на мёртвой шине    
+  // (SCL/SDA притянуты вниз или нет подтяжек). Таймаут + recovery —    
+  // иначе basic_verify() вешает весь boot/CAL на первом же мёртвом слоте.    
+  if (millis() - t0 > 50) {    
+    if (debug_flag) Serial.printf("[INIT] ping 0x%02X на %u/%u — timeout шины\n",    
+                                  dev[4], dev[2], dev[3]);    
+    ok = false;    
+  }    
+  w->end();    
+  i2c_bus_recovery(dev[2], dev[3]);   // вернуть пины в безопасное состояние    
+  return ok;    
+}    
   
 // ----------------------------------------------------------------------------  
 // Загрузка DEVICES.TBL из файла  
@@ -263,10 +297,17 @@ static bool load_devices_tbl() {
 // ----------------------------------------------------------------------------  
 // BASIC: пинг каждого устройства из таблицы  
 // ----------------------------------------------------------------------------  
-static void basic_verify() {  
-  const uint8_t* devs[6] = {device_SI, device_DS, device_BM,  
-                            device_AH, device_AT, device_DL};  
-  for (uint8_t i = 0; i < 6; i++) {  
+static void basic_verify() {    
+  const uint8_t* devs[6] = {device_SI, device_DS, device_BM,    
+                            device_AH, device_AT, device_DL};    
+  uint32_t t_start = millis();    
+  for (uint8_t i = 0; i < 6; i++) {    
+    // Общий бюджет верификации: 6 устройств × ~150 мс worst-case.    
+    // Если шина систематически виснет — прерываем, не блокируя boot.    
+    if (millis() - t_start > 1500) {    
+      if (debug_flag) Serial.println(F("[INIT] basic_verify: бюджет времени исчерпан"));    
+      break;    
+    }    
     if (devs[i][0] == 1 &&    
         !(board_ping_device(devs[i]) &&    
           deep_verify(devs[i][4], devs[i][1], devs[i][2], devs[i][3]))) {    
