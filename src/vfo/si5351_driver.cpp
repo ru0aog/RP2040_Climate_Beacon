@@ -25,7 +25,10 @@ extern HwConfig hw_cfg;
 #define SI_PLL_MID_HZ     600000000ULL  // рабочая точка VCO (дефолт)  
 #define SI_PLL_MIN_HZ     600000000ULL  // штатный минимум по даташиту    
 #define SI_PLL_MIN_EXP_HZ 400000000ULL  // экспериментальный низ (GSSx11: 400–600)    
-#define SI_PLL_MAX_HZ     890000000ULL  // 900 — край даташита, PLL теряет захват      
+#define SI_PLL_MAX_HZ     880000000ULL  // абсолютный предел (DIVBY4 до 220 МГц)  
+#define SI_PLL_WORK_MAX_HZ 880000000ULL // рабочий потолок автотюна: 875 МГц  
+                                        // давал LOL — шумный горб вместо несущей  
+#define SI_REG_SYS_STATUS   0           // бит 5 = LOL_A (loss of lock PLLA)  
 #define SI_DENOM          0xFFFFFULL    // фиксированный знаменатель дроби  
   
 // Текущий VCO в мГц — меняется автотюном в prepare_grid    
@@ -55,11 +58,30 @@ static bool si_write(uint8_t reg, uint8_t val) {
   return s_wire->endTransmission() == 0;  
 }  
   
-static bool si_write_burst(uint8_t reg, const uint8_t* data, uint8_t len) {  
+static bool si_write_burst(uint8_t reg, const uint8_t* data, uint8_t len) {    
+  s_wire->beginTransmission(SI5351_I2C_ADDR);    
+  s_wire->write(reg);    
+  s_wire->write(data, len);    
+  return s_wire->endTransmission() == 0;    
+}    
+  
+static bool si_read(uint8_t reg, uint8_t* val) {  
   s_wire->beginTransmission(SI5351_I2C_ADDR);  
   s_wire->write(reg);  
-  s_wire->write(data, len);  
-  return s_wire->endTransmission() == 0;  
+  if (s_wire->endTransmission(false) != 0) return false;  // repeated start  
+  if (s_wire->requestFrom(SI5351_I2C_ADDR, (uint8_t)1) != 1) return false;  
+  *val = s_wire->read();  
+  return true;  
+}  
+  
+// Диагностика захвата PLLA после reset: LOL_A=1 — петля не удерживает  
+// VCO (на спектре — шумный горб вместо несущей). Не отказ: вызывающий  
+// код решает, критично ли это; печать — всегда.  
+static void si_pll_check_lock(const char* tag) {  
+  uint8_t st;  
+  if (si_read(SI_REG_SYS_STATUS, &st) && (st & 0x20))  
+    Serial.printf("[%s] LOL_A=1 — PLL не захвачен (vco=%llu Hz)\n",  
+                  tag, (unsigned long long)(s_vco_mHz / 1000ULL));  
 }  
 
 // Привязка шины к пинам Si5351 — работает для Wire0 и Wire1:  
@@ -270,50 +292,85 @@ static bool si5351_tune_pll(const uint64_t* freqs_mHz, uint8_t n,
   s_grid_tol_mHz = tol_mHz;                     // prepare_grid считает тоны по нему          
   const uint64_t XT = SI_XTAL_HZ * 1000ULL;     // кварц в мГц          
         
-  uint64_t best_vco = 0, best_d = 0;    
-  uint64_t best_aerr = ~0ULL;          // ошибка якоря, мГц — первичный ключ    
-  double   best_score = -1;    
+  uint64_t best_vco = 0, best_d = 0;      
+  uint64_t best_aerr = ~0ULL;          // ошибка якоря, мГц — первичный ключ      
+  double   best_score = -1;      
+  double   best_pll_spur = -1;         // отстройка спура PLLA, Гц      
+          
+  for (uint64_t d = 4; d <= 900; d += 2) {          
+    uint64_t vco_t = f0 * d;                    // целевой VCO, мГц            
+    if (vco_t < SI_PLL_MIN_EXP_HZ * 1000ULL ||  // низ расширен до 400 МГц        
+        vco_t > SI_PLL_WORK_MAX_HZ * 1000ULL) continue;  // >860 МГц — LOL  
         
-  for (uint64_t d = 4; d <= 900; d += 2) {        
-    uint64_t vco_t = f0 * d;                    // целевой VCO, мГц        
-    if (vco_t < SI_PLL_MIN_EXP_HZ * 1000ULL ||  // низ расширен до 400 МГц    
-        vco_t > SI_PLL_MAX_HZ * 1000ULL) continue;        
-      
-    // ФАКТИЧЕСКИЙ VCO из коэффициентов PLLA (c = 0xFFFFF);        
-    // pb — округление к ближайшему, иначе систематический сдвиг вниз        
-    uint64_t pa = vco_t / XT;  
-    uint64_t pb = ((vco_t % XT) * SI_DENOM + XT / 2) / XT;  
-    if (pb >= SI_DENOM) { ++pa; pb = 0; }   // перенос, не кламп  
-    uint64_t vco = XT * pa + (XT * pb) / SI_DENOM;  
-  
-    // Якорь: integer-делитель d; точность — по фактической ошибке,  
-    // а не по делимости vco%f0 (после округления PLLA она почти  
-    // никогда не выполняется, хотя якорь может быть точным)  
-    uint64_t fa = vco / d;  
-    uint64_t aerr = (fa > f0) ? fa - f0 : f0 - fa;  
-    if (aerr > TOL) continue;  
-      
-    // Остальные тоны: худшая отстройка спура min(f_i / q_i)        
-    double score = 0;           // n==1: нет не-якорных тонов — 0, не мусор      
-    bool ok = true;        
-    for (uint8_t i = 0; i < n; i++) {      
-      if (i == anchor) continue;      
-      uint64_t a, p, q;      
-      if (!si_best_frac(vco, freqs_mHz[i], TOL, &a, &p, &q) || a < 6) {      
-        ok = false; break;      
-      }      
-      double spur = (double)(freqs_mHz[i] / 1000ULL) / (double)q;        
-      if (score == 0 || spur < score) score = spur;   // min по не-якорным      
-    }      
-    if (!ok) continue;      
-      
-    // Лексикографически: сначала минимальная ошибка якоря, потом спур  
-    if (aerr < best_aerr ||  
-        (aerr == best_aerr && score > best_score)) {  
-      best_aerr = aerr; best_score = score;  
-      best_vco = vco; best_d = d;  
-    }  
-  }      
+    // Два кандидата на каждый d:      
+    //  [0] vco_t — якорь точный (integer-делитель d);      
+    //  [1] ближайший кратный кварцу — целый PLL (pb=0), спуров PLLA нет.      
+    //      Якорь при этом дробный, но si_best_frac подберёт малый q.      
+    //      Рваный тон был именно от дробного PLLA (спур ~23 Гц от      
+    //      несущей — в звуковом диапазоне, слышно на всех тонах).      
+    uint64_t cand[2] = { vco_t, ((vco_t + XT / 2) / XT) * XT };      
+    for (uint8_t ci = 0; ci < 2; ci++) {      
+      uint64_t vt = cand[ci];        
+      if (vt < SI_PLL_MIN_EXP_HZ * 1000ULL ||        
+          vt > SI_PLL_WORK_MAX_HZ * 1000ULL) continue;        
+    
+      // ФАКТИЧЕСКИЙ VCO из коэффициентов PLLA (c = 0xFFFFF);          
+      // pb — округление к ближайшему, иначе систематический сдвиг вниз          
+      uint64_t pa = vt / XT;    
+      uint64_t pb = ((vt % XT) * SI_DENOM + XT / 2) / XT;    
+      if (pb >= SI_DENOM) { ++pa; pb = 0; }   // перенос, не кламп    
+      uint64_t vco = XT * pa + (XT * pb) / SI_DENOM;    
+    
+      // Спур PLLA: q_pll — сокращённый знаменатель pb/0xFFFFF,    
+      // отстройка ~ XT/q_pll. pb=0 → целый PLL, спуров нет (1e18).    
+      uint64_t g = pb, h = SI_DENOM;    
+      while (h) { uint64_t t = g % h; g = h; h = t; }    
+      uint64_t q_pll = g ? SI_DENOM / g : SI_DENOM;    
+      double pll_spur = (pb == 0) ? 1e18    
+                        : (double)SI_XTAL_HZ / (double)q_pll;    
+    
+      // Якорь: для кандидата [0] делитель d целый; для [1] — дробный    
+      // через si_best_frac (общий путь с остальными тонами).    
+      uint64_t aerr;    
+      if (ci == 0) {    
+        uint64_t fa = vco / d;    
+        aerr = (fa > f0) ? fa - f0 : f0 - fa;    
+      } else {    
+        uint64_t a, p, q;    
+        if (!si_best_frac(vco, f0, TOL, &a, &p, &q) || a < 6) continue;    
+        uint64_t den = a * q + p;    
+        uint64_t lhs = (vco * q > f0 * den) ? vco * q - f0 * den    
+                                            : f0 * den - vco * q;    
+        aerr = lhs / den;   // мГц    
+      }    
+      if (aerr > TOL) continue;    
+          
+      // Остальные тоны: худшая отстройка спура min(f_i / q_i)          
+      double score = 0;           // n==1: нет не-якорных тонов — 0, не мусор        
+      bool ok = true;          
+      for (uint8_t i = 0; i < n; i++) {        
+        if (i == anchor) continue;        
+        uint64_t a, p, q;        
+        if (!si_best_frac(vco, freqs_mHz[i], TOL, &a, &p, &q) || a < 6) {        
+          ok = false; break;        
+        }        
+        double spur = (double)(freqs_mHz[i] / 1000ULL) / (double)q;          
+        if (score == 0 || spur < score) score = spur;   // min по не-якорным        
+      }        
+      if (!ok) continue;        
+          
+      // Лексикографически: ошибка якоря → спур PLL → спур MS.    
+      // Спур PLL в звуковом диапазоне слышен на ВСЕХ тонах —    
+      // важнее отстройки спура отдельного тона.    
+      if (aerr < best_aerr ||    
+          (aerr == best_aerr &&    
+           (pll_spur > best_pll_spur ||    
+            (pll_spur == best_pll_spur && score > best_score)))) {    
+        best_aerr = aerr; best_pll_spur = pll_spur; best_score = score;    
+        best_vco = vco; best_d = d;    
+      }    
+    }    
+  }        
   if (!best_vco) {    
     Serial.printf("[PLL] FAIL: f0=%llu mHz (%llu Hz) — нет кандидатов VCO\n",    
                   (unsigned long long)f0,    
@@ -326,18 +383,22 @@ static bool si5351_tune_pll(const uint64_t* freqs_mHz, uint8_t n,
   uint64_t pb = ((best_vco % XT) * SI_DENOM + XT / 2) / XT;  
   if (pb >= SI_DENOM) { ++pa; pb = 0; }  
   si_pack_div(pa, pb, SI_DENOM, s_pll_regs);  
-  if (!si_write_burst(SI_REG_MSNA_P1, s_pll_regs, 8)) return false;  
-  if (!si_write(SI_REG_PLL_RESET, 0xA0)) return false;  
-  delayMicroseconds(500);  
-  
-  // s_vco_mHz — ФАКТИЧЕСКИЙ VCO из записанных коэффициентов,  
-  // а не целевой: иначе MS-расчёты идут от несуществующей частоты  
-  s_vco_mHz = (pa * SI_DENOM + pb) * XT / SI_DENOM;  
-  Serial.printf("[PLL] anchor=%u D=%llu vco=%llu Hz anchor_err=%llu mHz worst_spur~%ld Hz%s\n",    
-                anchor, (unsigned long long)best_d,    
-                (unsigned long long)(s_vco_mHz / 1000ULL),    
-                (unsigned long long)best_aerr, (long)best_score,    
-                s_vco_mHz < SI_PLL_MIN_HZ * 1000ULL ? " EXP" : "");    
+  if (!si_write_burst(SI_REG_MSNA_P1, s_pll_regs, 8)) return false;    
+  if (!si_write(SI_REG_PLL_RESET, 0xA0)) return false;    
+  delayMicroseconds(500);    
+    
+  // s_vco_mHz — ФАКТИЧЕСКИЙ VCO из записанных коэффициентов,    
+  // а не целевой: иначе MS-расчёты идут от несуществующей частоты    
+  s_vco_mHz = (pa * SI_DENOM + pb) * XT / SI_DENOM;    
+  si_pll_check_lock("PLL");  
+  Serial.printf("[PLL] anchor=%u D=%llu vco=%llu Hz anchor_err=%llu mHz "    
+                "worst_spur~%ld Hz pll_spur~%ld Hz%s%s\n",      
+                anchor, (unsigned long long)best_d,      
+                (unsigned long long)(s_vco_mHz / 1000ULL),      
+                (unsigned long long)best_aerr, (long)best_score,      
+                best_pll_spur > 1e17 ? 0L : (long)best_pll_spur,      
+                best_pll_spur > 1e17 ? " pll_int" : "",      
+                s_vco_mHz < SI_PLL_MIN_HZ * 1000ULL ? " EXP" : "");      
   return true;  
 }      
 
@@ -479,35 +540,64 @@ bool si5351_carrier(uint8_t clk, uint64_t freq_mHz, bool on) {
     if (v < SI_PLL_MIN_HZ || v > 900000000ULL) return false;  
     best_vco = v * 1000ULL; divby4 = true;  
   } else {  
-    // Кандидаты: текущий VCO + f*D для чётных D=6..12 в диапазоне    
-    // (включая экспериментальный низ 400 МГц — больше целых делителей).    
-    // Скоринг: exact (p=0) приоритетно, затем max f/q.    
-    uint64_t cand[6]; uint8_t nc = 0;    
-    cand[nc++] = s_vco_mHz;    
+    // Кандидаты: текущий VCO + f*D для чётных D=6..12 в диапазоне  
+    // (включая экспериментальный низ 400 МГц — больше целых делителей).  
+    // Скоринг лексикографический:  
+    //   1) exact MS (p=0) — нет спуров делителя;  
+    //   2) целый PLL (pb=0) — нет спуров PLLA. Рваный тон при exact MS  
+    //      был именно от дробного PLLA (pb/0xFFFFF → модуляция в Гц);  
+    //   3) max отстройка спура PLL ~XT/q_pll, затем max f/q.  
+    uint64_t cand[12]; uint8_t nc = 0;  
+    cand[nc++] = s_vco_mHz;  
     for (uint64_t d = 6; d <= 12; d += 2) {    
       uint64_t v = freq_mHz * d;    
-      if (v >= SI_PLL_MIN_EXP_HZ * 1000ULL && v <= SI_PLL_MAX_HZ * 1000ULL)    
+      if (v >= SI_PLL_MIN_EXP_HZ * 1000ULL && v <= SI_PLL_WORK_MAX_HZ * 1000ULL)    
         cand[nc++] = v;    
+      // Ближайший кратный кварцу VCO — целый PLL (pb=0), спуров PLLA нет.    
+      // MS при этом дробный, но его спур f/q дальше и слабее PLL-ных.    
+      uint64_t vr = ((v + XT / 2) / XT) * XT;    
+      if (vr != v && vr >= SI_PLL_MIN_EXP_HZ * 1000ULL &&    
+          vr <= SI_PLL_WORK_MAX_HZ * 1000ULL)    
+        cand[nc++] = vr;    
     }    
-    bool best_exact = false;  
+    bool best_exact = false, best_pll_int = false;  
+    double best_pll_spur = -1;  
     for (uint8_t i = 0; i < nc; i++) {  
       uint64_t a, p, q;  
       if (!si_best_frac(cand[i], freq_mHz, 0, &a, &p, &q) || a < 6) continue;  
       bool ex = (p == 0);  
       double spur = (double)f_hz / (double)q;  
+      // Дробность PLLA для этого VCO: pb = (vco%XT)*0xFFFFF/XT.  
+      // Спур PLL ~ XT/q_pll, где q_pll — сокращённый знаменатель pb/0xFFFFF.  
+      uint64_t pb = ((cand[i] % XT) * SI_DENOM + XT / 2) / XT;  
+      if (pb >= SI_DENOM) pb = 0;                 // перенос → целый PLL  
+      bool pll_int = (pb == 0);  
+      uint64_t g = pb, h = SI_DENOM;  
+      while (h) { uint64_t t = g % h; g = h; h = t; }   // НОД  
+      uint64_t q_pll = g ? SI_DENOM / g : SI_DENOM;  
+      double pll_spur = pll_int ? 1e18 : (double)(SI_XTAL_HZ) / (double)q_pll;  
       if ((ex && !best_exact) ||  
-          (ex == best_exact && spur > best_spur)) {  
-        best_exact = ex; best_spur = spur;  
+          (ex == best_exact &&  
+           ((pll_int && !best_pll_int) ||  
+            (pll_int == best_pll_int &&  
+             (pll_spur > best_pll_spur ||  
+              (pll_spur == best_pll_spur && spur > best_spur)))))) {  
+        best_exact = ex; best_pll_int = pll_int;  
+        best_pll_spur = pll_spur; best_spur = spur;  
         best_vco = cand[i]; best_a = a; best_p = p; best_q = q;  
       }  
     }  
     if (!best_vco) return false;  
-    Serial.printf("[CARR] candidates: best vco=%llu Hz a=%llu p/q=%llu/%llu spur~%ld Hz%s%s\n",    
-                  (unsigned long long)(best_vco / 1000ULL),    
-                  (unsigned long long)best_a,    
-                  (unsigned long long)best_p, (unsigned long long)best_q,    
-                  (long)best_spur, best_exact ? " exact" : "",    
-                  best_vco < SI_PLL_MIN_HZ * 1000ULL ? " EXP" : "");    
+    Serial.printf("[CARR] candidates: best vco=%llu Hz a=%llu p/q=%llu/%llu "  
+                  "spur~%ld Hz pll_spur~%ld Hz%s%s%s\n",  
+                  (unsigned long long)(best_vco / 1000ULL),  
+                  (unsigned long long)best_a,  
+                  (unsigned long long)best_p, (unsigned long long)best_q,  
+                  (long)best_spur,  
+                  best_pll_int ? 0L : (long)best_pll_spur,  
+                  best_exact ? " exact" : "",  
+                  best_pll_int ? " pll_int" : "",  
+                  best_vco < SI_PLL_MIN_HZ * 1000ULL ? " EXP" : "");  
   }  
   
   // Retune PLLA, если выбранный VCO отличается от текущего  
@@ -518,10 +608,11 @@ bool si5351_carrier(uint8_t clk, uint64_t freq_mHz, bool on) {
     si_pack_div(pa, pb, SI_DENOM, s_pll_regs);  
     if (!si_write_burst(SI_REG_MSNA_P1, s_pll_regs, 8)) return false;  
     if (!si_write(SI_REG_PLL_RESET, 0xA0)) return false;  
-    delayMicroseconds(500);            // захват PLL после reset  
-    // Фактический VCO из записанных коэффициентов  
-    s_vco_mHz = (pa * SI_DENOM + pb) * XT / SI_DENOM;  
-    Serial.printf("[CARR] VCO retuned: %llu Hz (%s)\n",  
+    delayMicroseconds(500);            // захват PLL после reset    
+    // Фактический VCO из записанных коэффициентов    
+    s_vco_mHz = (pa * SI_DENOM + pb) * XT / SI_DENOM;    
+    si_pll_check_lock("CARR");  
+    Serial.printf("[CARR] VCO retuned: %llu Hz (%s)\n",    
                   (unsigned long long)(s_vco_mHz / 1000ULL),  
                   divby4 ? "D=4 DIVBY4" : "MS");  
   }  

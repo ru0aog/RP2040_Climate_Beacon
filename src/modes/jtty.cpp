@@ -59,33 +59,44 @@ static void jtty_start(uint64_t t0_us) {
 }  
   
 // ----------------------------------------------------------------------------  
-// Сервис: выдать все символы, чьи слоты наступили.  
-// Обычно 0 или 1 за вызов; при просадке loop — догоняем без накопления  
-// ошибки (следующий слот считается от t0, не от факта выдачи).  
-// ----------------------------------------------------------------------------  
-static bool jtty_service(void) {  
-  if (s_finished) return true;  
-  
-  uint64_t now = time_us_64();  
-  while (s_pos < s_total) {  
-    uint64_t t_slot = s_t0 + (uint64_t)s_pos * JTTY_SYMBOL_US;  
-    if (now < t_slot) break;                    // слот ещё не наступил  
-  
-    // Для Si5351: граница следующего слота — дедлайн переключения  
-    if (vfo_active_backend() == VFO_BACKEND_SI5351) {  
-      vfo_si5351_set_deadline(t_slot + JTTY_SYMBOL_US);  
-    }  
-  
-    if (!vfo_tone(s_tones[s_pos])) {  
-      diag_event(EV_TX_ABORT, TX_STOP_VFO_ERROR);  
-      return false;                             // → TX_ABORT  
-    }  
-    s_pos++;  
-  }  
-  
-  if (s_pos >= s_total) s_finished = true;  
-  return true;  
-}  
+// Сервис: выдать символ, чей слот наступил.    
+// Просроченные слоты ПРОПУСКАЕМ, а не догоняем: выдача нескольких тонов    
+// подряд за миллисекунды схлопывает символы — на слух это «рванина».    
+// Пропущенный символ для декодера — короткий фейд, лучше чем сжатый.    
+// ----------------------------------------------------------------------------    
+static bool jtty_service(void) {    
+  if (s_finished) return true;    
+    
+  uint64_t now = time_us_64();    
+    
+  // Пропуск слотов, которые уже ушли в прошлое (просадка loop).    
+  // Оставляем запас ~полсимвола: если до конца слота меньше —    
+  // переключение всё равно опоздает, тон выйдет укороченным.    
+  while (s_pos < s_total) {    
+    uint64_t t_slot = s_t0 + (uint64_t)s_pos * JTTY_SYMBOL_US;    
+    if (now < t_slot + JTTY_SYMBOL_US / 2) break;  // слот актуален    
+    s_pos++;                                       // слот просрочен — пропуск    
+  }    
+    
+  if (s_pos >= s_total) { s_finished = true; return true; }    
+    
+  uint64_t t_slot = s_t0 + (uint64_t)s_pos * JTTY_SYMBOL_US;    
+  if (now < t_slot) return true;                   // слот ещё не наступил    
+    
+  // Для Si5351: граница следующего слота — дедлайн переключения    
+  if (vfo_active_backend() == VFO_BACKEND_SI5351) {    
+    vfo_si5351_set_deadline(t_slot + JTTY_SYMBOL_US);    
+  }    
+    
+  if (!vfo_tone(s_tones[s_pos])) {    
+    diag_event(EV_TX_ABORT, TX_STOP_VFO_ERROR);    
+    return false;                                  // → TX_ABORT    
+  }    
+  s_pos++;    
+    
+  if (s_pos >= s_total) s_finished = true;    
+  return true;    
+}    
   
 static void jtty_abort(void) { s_finished = true; }  
 static bool jtty_is_finished(void) { return s_finished; }  

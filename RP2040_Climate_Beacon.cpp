@@ -292,33 +292,42 @@ void setup() {
   led_set(0, 0, 0);
 }  
 
-void loop() {  
-  TinyUSBDevice.task();         // стек USB — без него нет диска  
-  wd_report(WD_CH_MAIN_LOOP);  
-  core_sync_poll();  
-  beacon_process_requests();    // отложенные стоп/ошибки — первым делом  
-  fm_update();  
-  serial_cmd_poll();  
-  rtc_poll();  
-  vfo_poll();  
-  led_poll();  
-  climate_update();             // подзамеры — без этого st_measure() пуст  
-  
-  switch (rt.state) {  
-    case ST_IDLE:           st_idle();           break;  
-    case ST_MEASURE:        st_measure();        break;  
-    case ST_LOG_FLUSH:      st_log_flush();      break;  
-    case ST_CONFIG_UPDATE:  st_config_update();  break;  
-    case ST_TX_PREPARE:     st_tx_prepare();     break;  
-    case ST_TX_ACTIVE:      st_tx_active();      break;  
-    case ST_TX_STOP:        st_tx_stop();        break;  
-    case ST_SLEEP:          st_sleep();          break;  
-    case ST_ERROR_RECOVERY: st_error_recovery(); break;  
-    default:                beacon_set_state(ST_IDLE); break;  
-  }  
-  
-  wd_service();  
-}  
+void loop() {    
+  // TX — высший приоритет: символы JTTY 32 мс, просадка loop()    
+  // схлопывает символы (рванина). Обслуживаем до тяжёлых веток    
+  // и повторно в конце — окно между вызовами минимально.    
+  if (rt.state == ST_TX_ACTIVE) st_tx_active();    
+    
+  TinyUSBDevice.task();         // стек USB — без него нет диска    
+  wd_report(WD_CH_MAIN_LOOP);    
+  core_sync_poll();    
+  beacon_process_requests();    // отложенные стоп/ошибки — первым делом    
+  fm_update();    
+  serial_cmd_poll();    
+  rtc_poll();    
+  vfo_poll();    
+  led_poll();    
+  climate_update();             // подзамеры — без этого st_measure() пуст    
+    
+  switch (rt.state) {    
+    case ST_IDLE:           st_idle();           break;    
+    case ST_MEASURE:        st_measure();        break;    
+    case ST_LOG_FLUSH:      st_log_flush();      break;    
+    case ST_CONFIG_UPDATE:  st_config_update();  break;    
+    case ST_TX_PREPARE:     st_tx_prepare();     break;    
+    case ST_TX_ACTIVE:      st_tx_active();      break;    
+    case ST_TX_STOP:        st_tx_stop();        break;    
+    case ST_SLEEP:          st_sleep();          break;    
+    case ST_ERROR_RECOVERY: st_error_recovery(); break;    
+    default:                beacon_set_state(ST_IDLE); break;    
+  }    
+    
+  // Повторное обслуживание TX после тяжёлых веток: если они    
+  // съели часть слота — тон выдаётся в этом же цикле, а не в следующем    
+  if (rt.state == ST_TX_ACTIVE) st_tx_active();    
+    
+  wd_service();    
+}    
 
 // ============================================================================    
 // Core 1 — парковочный протокол для Flash-операций    

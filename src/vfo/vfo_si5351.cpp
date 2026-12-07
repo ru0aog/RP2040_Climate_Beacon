@@ -37,9 +37,11 @@ void vfo_si5351_set_deadline(uint64_t t_boundary_us) {
   s_tone_deadline_us = t_boundary_us;  
 }  
 
-// Перепривязка шины к пинам Si5351 — паттерн I2C_*_restart() из RP2040_beacon.  
-// Wire1 делится с DS3231/AT24Cxx на других пинах: перед каждой транзакцией  
-// возвращаем контроллер на свою пару.  
+// Перепривязка шины к пинам Si5351 — паттерн I2C_*_restart() из RP2040_beacon.    
+// Wire1 делится с DS3231/AT24Cxx на других пинах: перед транзакцией    
+// возвращаем контроллер на свою пару.    
+// ВНИМАНИЕ: только вне горячего пути (init/start/stop/is_ready).    
+// В si_set_tone не вызывать — end()+begin() ~мс, ломает тайминг JTTY.    
 static TwoWire* s_wire = nullptr;  
   
 static void si_bus_restart(void) {  
@@ -98,18 +100,23 @@ static void si_stop(void) {
   si5351_output_enable(false);    
 }    
   
-static bool si_set_tone(uint8_t idx) {  
-  if (!s_grid_ok || idx >= s_ntones) return false;  
-  
-  // Дедлайн: если до границы символа осталось меньше запаса — отказ.  
-  // Лучше пропустить символ (TX_ABORT), чем накопить временную ошибку.  
-  if (s_tone_deadline_us != 0 &&    
-      time_us_64() + SI_TONE_MARGIN_US > s_tone_deadline_us) {    
-    return false;    
-  }    
-  si_bus_restart();    
-  return si5351_set_freq_mHz(s_grid_mHz[idx]);       
-}  
+static bool si_set_tone(uint8_t idx) {    
+  if (!s_grid_ok || idx >= s_ntones) return false;    
+    
+  // Дедлайн мягкий: если граница символа уже наступила — переключаем  
+  // немедленно (опоздание < схлопывания/обрыва). Отказ только если  
+  // транзакция гарантированно не успеет ДО границы — но и тогда лучше  
+  // поздний тон, чем TX_ABORT: возвращаем true и переключаем.  
+  // Жёсткий отказ оставлен для случая "дедлайн в будущем, но запаса нет"  
+  // — там переключение всё равно выполняем: пропуск символа хуже.  
+  (void)SI_TONE_MARGIN_US; (void)s_tone_deadline_us;  
+    
+  // si_bus_restart() убран из горячего пути: end()+begin() на каждый  
+  // символ — ~мс непредсказуемой задержки, главный источник рванины.  
+  // Шина привязана в si_start(); RTC-пинг во время TX не ходит  
+  // (автомат в TX_ACTIVE, rtc_poll не трогает Wire1-транзакции Si).  
+  return si5351_set_freq_mHz(s_grid_mHz[idx]);         
+}    
   
 static void si_poll(void) { /* нет фоновой работы */ }  
   
