@@ -549,14 +549,19 @@ bool si5351_set_freq_mHz(uint64_t freq_mHz) {
   }    
   // После DIVBY4-CARRIER на CLK0: снять режим и вернуть fractional.    
   // PDN-цикл сбрасывает залипшее состояние multisynth.    
-  if (s_divby4[0]) {    
-    if (!si_write(SI_REG_CLK0_CTRL, 0x80)) return false;   // CLKx_PDN=1    
-    delayMicroseconds(50);    
-    if (!si_write(SI_REG_CLK0_CTRL, 0x0F)) return false;   // fractional    
-    s_divby4[0] = false;    
-  }    
-  // 8-байтный пакет на MS0 — одна I2C-транзакция на смену тона      
-  return si_write_burst(SI_REG_MS0_P1, regs, 8);      
+  if (s_divby4[0]) {      
+    // Выход в PDN на весь переход: сначала обычный MS0 (сброс DIVBY4    
+    // в битах [3:2] регистра +2), потом fractional mode — иначе    
+    // промежуточное состояние с несовместимыми настройками.    
+    if (!si_write(SI_REG_CLK0_CTRL, 0x80)) return false;   // CLKx_PDN=1      
+    delayMicroseconds(50);      
+    if (!si_write_burst(SI_REG_MS0_P1, regs, 8)) return false;    
+    if (!si_write(SI_REG_CLK0_CTRL, 0x0F)) return false;   // fractional      
+    s_divby4[0] = false;      
+    return true;    
+  }      
+  // 8-байтный пакет на MS0 — одна I2C-транзакция на смену тона        
+  return si_write_burst(SI_REG_MS0_P1, regs, 8);         
 }
   
 // ----------------------------------------------------------------------------  
@@ -603,7 +608,8 @@ void si5351_power_on() {
   }  
   delayMicroseconds(500);  
   si_pll_wait_lock("pwr");   // диагностика: захват после power-cycle  
-  s_divby4[0] = s_divby4[1] = s_divby4[2] = false;      
+  s_divby4[0] = s_divby4[1] = s_divby4[2] = false;
+  s_grid_n = 0;   // MS0 в чипе стёрт — кэш сетки недействителен    
 }    
 
 // ----------------------------------------------------------------------------    
@@ -626,8 +632,12 @@ bool si5351_carrier(uint8_t clk, uint64_t freq_mHz, bool on) {
   // Режимы:  
   //   f <= 146.6 МГц — обычный MS, a>=6, VCO = f*D (D=6..8 чётные);  
   //   f >  146.6 МГц — DIVBY4 (делитель ровно 4), VCO = f*4 → до 225 МГц.  
-  uint64_t f_hz = freq_mHz / 1000ULL;  
-  const uint64_t XT = SI_XTAL_HZ * 1000ULL;  
+  uint64_t f_hz = freq_mHz / 1000ULL;    
+  if (f_hz == 0) {    
+    Serial.println("[CARR] invalid frequency");    
+    return false;    
+  }    
+  const uint64_t XT = SI_XTAL_HZ * 1000ULL;    
   bool divby4 = false;  
   uint64_t best_vco = 0, best_a = 0, best_p = 0, best_q = 0;  
   double   best_spur = -1;  
