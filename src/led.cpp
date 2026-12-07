@@ -78,7 +78,8 @@ void led_poll(void) {
   else if (ph < 220)  e = 50;                                 // вспышка 20 мс  
   else if (ph < 500)  e = (uint8_t)(50 - ((ph - 220) * 50) / 280); // спад  
   else                e = 0;                                  // тишина  
-  
+
+
   uint8_t r, g, b;  
   if (rt.state == ST_TX_ACTIVE || rt.is_transmitting) {  
     r = e; g = 0; b = 0;              // TX — красный  
@@ -87,18 +88,39 @@ void led_poll(void) {
   } else {  
     r = 0; g = e; b = 0;              // норма — зелёный  
   }  
-  
+
+
+/*
+  uint8_t r, g, b;  
+  if (rt.state == ST_TX_ACTIVE || rt.is_transmitting) {  
+    r = 10; g = 0; b = 0;             // TX — постоянный слабый красный (без мигания)  
+  } else if (rt.state == ST_ERROR_RECOVERY) { 
+    r = 0; g = 0; b = e;              // ошибка — синий  
+  } else {  
+    r = 0; g = e; b = 0;              // норма — зелёный  
+  }  
+*/
+
   if (r != last_r || g != last_g || b != last_b) {    
     led_set(r, g, b);    
     last_r = r; last_g = g; last_b = b;    
   }    
   
-  // GP25: мигает в такт огибающей — живой loop() виден и на обычной Pico      
-  static bool last_on = false;      
-  bool on = (e > 0);      
-  if (on != last_on) {      
-    if (on) sio_hw->gpio_set = (1u << LED_PICO_PIN);      
-    else    sio_hw->gpio_clr = (1u << LED_PICO_PIN);      
-    last_on = on;      
-  }      
+
+  // LED-светодиод отключил т.к. мигание давало помеху на излучаемый сигнал, 
+  // возможно при разгоне до 400 МГц не хватает энергии питания.
+  // С RGB-светодиодом такой проблемы нет
+  /*
+  // GP25: мигает в такт огибающей — живой loop() виден и на обычной Pico
+  static bool last_on = false;
+  bool on = (e > 0);
+  if (on != last_on) {
+    if (on) sio_hw->gpio_set = (1u << LED_PICO_PIN);
+    else    sio_hw->gpio_clr = (1u << LED_PICO_PIN);
+    last_on = on;
+  }
+  */
+
+  //sio_hw->gpio_set = (1u << LED_PICO_PIN);
+
 }    
