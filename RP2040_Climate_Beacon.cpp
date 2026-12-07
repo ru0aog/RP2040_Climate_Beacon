@@ -33,7 +33,8 @@
 #include "src/vfo/vfo_iface.h"  
 #include "src/vfo/vfo.h"
 #include "src/vfo/tonegen.h"      // tg_poll — итерация DDS-дизера на Core 1 
-  
+#include "hardware/watchdog.h"   // watchdog_hw->scratch — маркер OCTEST  
+
 // ----------------------------------------------------------------------------  
 // Глобальные объекты  
 // ----------------------------------------------------------------------------  
@@ -278,9 +279,17 @@ static void st_error_recovery() {
 
 void setup() {  
   fm_msc_register();            // MSC-дескрипторы ПЕРВЫМИ — до энумерации  
-  Serial.begin(115200);
-  led_init();
-  led_set(0, 0, 100);
+  Serial.begin(115200);  
+  led_init();  
+  led_set(0, 0, 100);  
+  
+  // Маркер OCTEST: МГц ступени, на которой плата умерла (0 = не было)  
+  uint32_t octest_mhz = watchdog_hw->scratch[0];  
+  if (octest_mhz) {  
+    watchdog_hw->scratch[0] = 0;  
+    Serial.printf("[OCTEST] reboot marker: died at %lu MHz step\n",  
+                  (unsigned long)octest_mhz);  
+  }  
   uint32_t t0 = millis();  
   while (!Serial && (millis() - t0) < 2000) { TinyUSBDevice.task(); }  
   serial_cmd_init();  

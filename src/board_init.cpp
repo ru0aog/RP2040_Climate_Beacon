@@ -301,7 +301,7 @@ void __not_in_flash_func(board_run_dds_cal)(bool extreme) {
   const size_t vsel_table_size = sizeof(vsel_table) / sizeof(vsel_table[0]);  
   
   struct Candidate { uint32_t fbdiv, p1, p2, refdiv; uint64_t clk_sys_hz; };  
-  static Candidate cand[512];  
+  static Candidate cand[256];         // ~6 КБ — достаточно для сетки ступеней
   const int CAND_CAP = (int)(sizeof(cand) / sizeof(cand[0]));  
   bool cand_overflow = false;  
   int cand_count = 0;  
@@ -351,7 +351,7 @@ cand_done:
   }  
   
   bool max_ok = false;  
-  static uint32_t stress_buf[1024];   // 4 КБ SRAM для CRC-теста AHB  
+  static uint32_t stress_buf[256];    // 1 КБ — SRAM-CRC тест
   TgPllConfig ceiling_cfg = tg_pll_nominal;  
   
   Serial.printf("[OCTEST] Прогон %s. Ступеней: %d%s\n",  
@@ -374,11 +374,17 @@ cand_done:
       }  
   }  
   
-  // Паркуем Core 1 на весь прогон: tg_poll() там крутит дизер и пишет  
-  // в PIO — под скачущим clk_sys это лишний риск.  
-  bool c1_parked = core_sync_park_core1(500);  
-  if (!c1_parked)  
-      Serial.printf("[OCTEST] WARN: Core 1 не припарковался — продолжаем\n");  
+  // Паркуем Core 1 на весь прогон: tg_poll() там крутит дизер и пишет    
+  // в PIO — под скачущим clk_sys это лишний риск.    
+  bool c1_parked = core_sync_park_core1(500);    
+  if (!c1_parked)    
+      Serial.printf("[OCTEST] WARN: Core 1 не припарковался — продолжаем\n");    
+    
+  // Канальные дедлайны на время прогона: wd_service() в loop() не выполняется,    
+  // кормим железо напрямую watchdog_update() внутри цикла.    
+  wd_suspend(WD_CH_STATE);    
+  wd_suspend(WD_CH_TX);    
+  wd_suspend(WD_CH_FLASH);    
   
   // 4. ГОРЯЧИЙ ЦИКЛ СТРЕСС-ТЕСТА  
   for (int i = 0; i < cand_count; i++) {  
@@ -418,22 +424,23 @@ cand_done:
           crc ^= (uint32_t)acc_i;  
       }  
   
-      // Фаза 2: AHB-запись в SRAM  
-      t0 = millis();  
-      while (millis() - t0 < 40) {  
-          for (int w = 0; w < 1024; w++) stress_buf[w] = crc + (uint32_t)w;  
-          crc++;  
-      }  
-  
-      // Фаза 3: AHB-чтение с CRC-верификацией  
-      {  
-          bool sram_ok = true;  
-          t0 = millis();  
-          while (millis() - t0 < 40 && sram_ok) {  
-              for (int w = 0; w < 1024; w++) {  
-                  if (stress_buf[w] != crc - 1u + (uint32_t)w) { sram_ok = false; break; }  
-              }  
-          }  
+      // Фаза 2: AHB-запись в SRAM    
+      const int SB_N = (int)(sizeof(stress_buf) / sizeof(stress_buf[0]));    
+      t0 = millis();    
+      while (millis() - t0 < 40) {    
+          for (int w = 0; w < SB_N; w++) stress_buf[w] = crc + (uint32_t)w;    
+          crc++;    
+      }    
+    
+      // Фаза 3: AHB-чтение с CRC-верификацией    
+      {    
+          bool sram_ok = true;    
+          t0 = millis();    
+          while (millis() - t0 < 40 && sram_ok) {    
+              for (int w = 0; w < SB_N; w++) {    
+                  if (stress_buf[w] != crc - 1u + (uint32_t)w) { sram_ok = false; break; }    
+              }    
+          }    
           if (!sram_ok) {  
               Serial.printf("[OCTEST] FAIL (SRAM CRC) clk_sys=%lu MHz\n",  
                             (unsigned long)(step_cfg.clk_sys_hz / 1000000ULL));  
@@ -463,8 +470,9 @@ cand_done:
           }  
       }  
   
-      (void)crc;  
-      wd_report(WD_CH_MAIN_LOOP);   // прогон длинный — отчитываемся по ступеням  
+      (void)crc;    
+      watchdog_update();            // кормим железо напрямую — loop() не крутится    
+      wd_report(WD_CH_MAIN_LOOP);   // и отчёт по каналу для статистики    
   
       {  
           bool is_locked = (pll_sys_hw->cs & PLL_CS_LOCK_BITS) != 0;  
@@ -504,10 +512,13 @@ cand_done:
       }  
   }  
   
-octest_done:  
-  *scratch = 0xFFFFFFFFu;  
-  tonegen_set_clk_sys(tg_pll_nominal, VREG_VOLTAGE_DEFAULT);  
-  if (c1_parked) core_sync_unpark_core1();  
+octest_done:    
+  *scratch = 0xFFFFFFFFu;    
+  tonegen_set_clk_sys(tg_pll_nominal, VREG_VOLTAGE_DEFAULT);    
+  if (c1_parked) core_sync_unpark_core1();    
+  wd_resume(WD_CH_STATE);    
+  wd_resume(WD_CH_TX);    
+  wd_resume(WD_CH_FLASH);    
   
   if (max_ok) {  
       Serial.printf("[OCTEST] Потолок стабильности: %lu MHz\n",  

@@ -65,6 +65,7 @@ struct MetricBreakdown {
 // ============================================================================  
 static void detach_peripheral_clock();  
 static void __not_in_flash_func(tg_set_clk_sys)(const TgPllConfig& cfg, uint32_t vsel);  
+void __not_in_flash_func(tonegen_set_clk_sys)(const TgPllConfig& cfg, uint32_t vsel);  
 void __not_in_flash_func(tonegen_dither_reset)(void);  
 static TgToneParams calculate_raw_params_mhz(uint64_t clk_sys_hz, uint64_t mhz_target);  
 TgPllConfig tonegen_find_optimal_pll(unsigned int target_frequency_hz, uint64_t max_clk_limit);  
@@ -292,7 +293,7 @@ static void __not_in_flash_func(tg_set_clk_sys)(const TgPllConfig& cfg_in, uint3
 }  
 
 /** Публичная обёртка tg_set_clk_sys для OCTEST (board_init.cpp). */  
-void tonegen_set_clk_sys(const TgPllConfig& cfg, uint32_t vsel) {  
+void __not_in_flash_func(tonegen_set_clk_sys)(const TgPllConfig& cfg, uint32_t vsel) {  
     tg_set_clk_sys(cfg, vsel);  
 }  
 
@@ -355,9 +356,10 @@ void tonegen_clk_boost_enter(unsigned int target_freq_hz) {
     busy_wait_us(100);    
     if (tg_prog_loaded)    
         pio_sm_set_consecutive_pindirs(tg_pio, tg_sm, tg_pin, 1, false);    
-    cached_base_freq_hz = target_freq_hz;       
-  
-    // 4. Напряжение: профиль поиска с подстраховкой таблицей  
+    cached_base_freq_hz = target_freq_hz;         
+    tg_base_mhz = (uint64_t)target_freq_hz * 1000ULL;   // как в soft-ветке  
+    
+    // 4. Напряжение: профиль поиска с подстраховкой таблицей    
     uint32_t vsel = opt.vsel;  
     if (vsel == 0 || vsel < (uint32_t)VREG_VOLTAGE_1_10) {  
         vsel = (uint32_t)vsel_for(opt.clk_sys_hz);  

@@ -153,10 +153,10 @@ TgPllConfig tonegen_find_optimal_pll(unsigned int target_frequency_hz,
                                      uint64_t max_clk_limit = 0); // 0 = auto  
 void tonegen_clk_boost_arm(void);  
 void tonegen_clk_boost_enter(unsigned int target_freq_hz);  
-void tonegen_clk_boost_exit(void);
+void tonegen_clk_boost_exit(void);  
   
-/* Прямое перепрограммирование pll_sys (OCTEST/калибровка).  
- * НЕ вызывать во время TX — дёргает clk_sys через XOSC. */  
+/** Публичная обёртка tg_set_clk_sys для OCTEST (board_init.cpp).  
+ *  Перепрограммирует pll_sys + vreg, пересчёт BAUDR, мониторинг LOCK. */  
 void tonegen_set_clk_sys(const TgPllConfig& cfg, uint32_t vsel);  
 
 /** Одна итерация дизера — вызывать из loop1() на Core 1 каждый цикл. */    
