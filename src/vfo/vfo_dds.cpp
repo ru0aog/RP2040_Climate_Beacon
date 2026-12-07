@@ -49,24 +49,15 @@ static bool dds_init(void) {
     return false;  
   }  
   
-  // Потолок разгона — из аппаратного паспорта (OCTEST, −3%).  
-  // 0 = автотюн PLL сам подберёт clk_sys (матричный поиск).  
-  uint32_t clk_limit = 0;    
+  // Коррекция XOSC из аппаратного паспорта (OCTEST) — нужна и без boost.    
+  // Паспортный лимит clk_sys читается в prepare_grid (там он используется).    
   const HwPassport* pp = flash_store_passport();    
-  if (pp && pp->clk_sys_max_hz > 0) clk_limit = pp->clk_sys_max_hz;    
-  
-  // Лимиты разгона не применяем — boost отключён, автотюн ограничен    
-  // TG_CLK_SYS_NOMINAL_HZ (см. prepare_grid).    
-  // Коррекцию XOSC применяем — она нужна и без boost.    
-  if (pp && pp->xosc_corr_ppb != 0)      
-    tonegen_set_xosc_corr_ppb(pp->xosc_corr_ppb);      
-  
-  // Инициализация без сетки — реальные base/step придут в prepare_grid.  
-  // Здесь только резерв PIO/SM и статических ресурсов.  
-  // Полная инициализация — в prepare_grid под реальную сетку.    
-  // Здесь только проверка пина и лимитов: tonegen_init с сеткой-заглушкой    
-  // делал бы лишний reset Core 1 + PLL-скан до каждого prepare_grid.    
-  (void)clk_limit;    
+  if (pp && pp->xosc_corr_ppb != 0)    
+    tonegen_set_xosc_corr_ppb(pp->xosc_corr_ppb);    
+    
+  // Инициализация без сетки — реальные base/step придут в prepare_grid.    
+  // Здесь только проверка пина: tonegen_init с сеткой-заглушкой    
+  // делал бы лишний PLL-скан до каждого prepare_grid.    
   
   s_initialized = true;  
   return true;  
@@ -87,12 +78,14 @@ static bool dds_prepare_grid(uint64_t base_mHz, uint64_t step_mHz,
     return false;  
   }  
   
-  // Переинициализация tonegen под реальную сетку.  
-  // tonegen_init идемпотентен: пересобирает таблицу тюнинг-слов.  
-  // Boost отключён: автотюн PLL только в пределах номинального clk_sys.    
-  // Паспортный лимит понадобится при включении boost — пока не читаем.    
-  uint32_t clk_limit = TG_CLK_SYS_NOMINAL_HZ;    
-  s_clk_target_hz = 0;    
+  // Переинициализация tonegen под реальную сетку.    
+  // tonegen_init идемпотентен: пересобирает таблицу тюнинг-слов.    
+  // Лимит автотюна — паспортный потолок (OCTEST, −3%); без паспорта    
+  // tonegen возьмёт tg_effective_clk_max() сам (clk_limit=0).    
+  uint32_t clk_limit = 0;    
+  const HwPassport* pp = flash_store_passport();    
+  if (pp && pp->clk_sys_max_hz > 0) clk_limit = pp->clk_sys_max_hz;    
+  s_clk_target_hz = clk_limit;    
   
   double base_hz = (double)base_mHz / 1000.0;  
   double step_hz = (double)step_mHz / 1000.0;  
@@ -115,18 +108,22 @@ static bool dds_prepare_grid(uint64_t base_mHz, uint64_t step_mHz,
 // ----------------------------------------------------------------------------  
 // VfoEngine: start / stop  
 // ----------------------------------------------------------------------------  
-static bool dds_start(void) {  
-  if (!s_grid_ok) return false;  
-  
-  // Boost отключён: работаем на номинальном clk_sys (автотюн PLL    
-  // уже отработал внутри tonegen_init в prepare_grid).    
-  // TODO(boost): tonegen_clk_boost_enter(s_base_mHz/1000) + проверка    
-  // clock_get_hz(clk_sys) — включить отдельной задачей.    
+static bool dds_start(void) {    
+  if (!s_grid_ok) return false;    
+    
+  if (!s_boosted) {    
+    // Аргумент — целевая ВЧ-частота (тон 0), НЕ лимит clk_sys:    
+    // автотюн внутри подбирает оптимальный PLL под неё,    
+    // ограниченный tg_effective_clk_max() (паспорт/дефолт).    
+    // Софт-тюн: если текущий clk_sys не хуже — только пересчёт таблицы.    
+    tonegen_clk_boost_enter((unsigned int)(s_base_mHz / 1000ULL));    
+    s_boosted = true;    
+  }    
     
   tonegen_set_tone(0);      // несущая = тон 0    
   tonegen_key(true);        // пин ВЧ → выход    
   return true;    
-}  
+}    
   
 static void dds_stop(void) {  
   tonegen_key(false);       // пин ВЧ → Z-состояние, тишина гарантирована  
@@ -167,9 +164,9 @@ static uint64_t dds_actual_mHz(void) {
 // Снятие boost при полном уходе из TX-цикла (вызывает power.cpp через vfo)  
 // ----------------------------------------------------------------------------  
 void vfo_dds_release(void) {    
-  if (s_boosted) {              // недостижимо пока boost отключён —    
-    tonegen_key(false);         // оставлено для будущего включения    
-    tonegen_clk_boost_exit();    
+  if (s_boosted) {    
+    tonegen_key(false);    
+    tonegen_clk_boost_exit();   // clk_sys → номинал, VREG → default    
     s_boosted = false;    
   }    
 }    

@@ -290,7 +290,12 @@ static void __not_in_flash_func(tg_set_clk_sys)(const TgPllConfig& cfg_in, uint3
   
     current_clk_sys_hz = cfg.clk_sys_hz;  
 }  
-  
+
+/** Публичная обёртка tg_set_clk_sys для OCTEST (board_init.cpp). */  
+void tonegen_set_clk_sys(const TgPllConfig& cfg, uint32_t vsel) {  
+    tg_set_clk_sys(cfg, vsel);  
+}  
+
 // Помощник автоматического определения напряжения ядра под частоту шины  
 static vreg_voltage vsel_for(uint64_t clk_hz) {  
     if (clk_hz >= 250000000ULL)      return VREG_VOLTAGE_1_30;  

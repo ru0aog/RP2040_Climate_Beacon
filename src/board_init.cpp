@@ -5,16 +5,24 @@
 // (vfo_hardware.cpp RP2040_beacon / vfo_rp2040.cpp RP2040_radiomodem).  
 // ============================================================================  
   
-#include "board_init.h"
-#include "diagnostics.h"
-#include "beacon_state.h"
-#include "storage/config_parser.h"
-#include "storage/file_manager.h"
-#include "storage/flash_store.h"
-#include "pico/stdlib.h"
-#include "hardware/i2c.h"
-#include "watchdog.h"
-  
+#include "board_init.h"  
+#include "diagnostics.h"  
+#include "beacon_state.h"  
+#include "storage/config_parser.h"  
+#include "storage/file_manager.h"  
+#include "storage/flash_store.h"  
+#include "pico/stdlib.h"  
+#include "hardware/i2c.h"  
+#include "hardware/pll.h"  
+#include "hardware/vreg.h"  
+#include "hardware/divider.h"  
+#include "hardware/watchdog.h"  
+#include "hardware/structs/pll.h"  
+#include "hardware/structs/ssi.h"  
+#include "vfo/tonegen.h"  
+#include "trx/core_sync.h"  
+#include "watchdog.h"  
+
 extern HwConfig hw_cfg;  
 extern bool debug_flag;  
   
@@ -273,21 +281,243 @@ static void basic_verify() {
 // ----------------------------------------------------------------------------  
 // Калибровка разгона → паспорт  
 // ----------------------------------------------------------------------------  
-void board_run_dds_cal(bool extreme) {  
-  // Перенос vfo_find_max_stable_clock() из vfo_hardware.cpp RP2040_beacon:  
-  // кандидаты PLL, сортировка, децимация, композитный стресс-тест  
-  // (FPU + SRAM CRC + SIO-делитель), scratch-регистр watchdog.  
-  // DDS_CAL: потолок ~410 МГц; EXTREME: до 450 МГц, только по команде.  
-  uint32_t ceiling = extreme ? 450000000UL : 410000000UL;  
-  uint32_t proven  = 0;  
+// Перенос vfo_find_max_stable_clock() из vfo_hardware.cpp RP2040_beacon.  
+// __not_in_flash_func обязателен: tg_set_clk_sys роняет clk_sys на XOSC,  
+// код должен исполняться из RAM.  
+void __not_in_flash_func(board_run_dds_cal)(bool extreme) {  
+  const uint64_t CLK_START_HZ = TG_CLK_SYS_NOMINAL_HZ;  
+  const uint64_t CLK_CEIL_HZ  = extreme ? 450000000ULL : 410000000ULL;  
   
-  // ... здесь переносится тело vfo_find_max_stable_clock() с параметром  
-  //     CLK_CEIL_HZ = ceiling; результат — proven_hz ...  
+  // Scratch-регистр watchdog: при зависании после ребута читаем МГц ступени  
+  volatile uint32_t* scratch = &watchdog_hw->scratch[0];  
   
-  HwPassport p = *flash_store_passport();  
-  p.clk_sys_max_hz = proven ? (proven * 97 / 100) : 0;   // −3% запас  
-  p.pll_vco_max_hz = 0;   // заполняется из отчёта OCTEST  
-  flash_store_update_passport(&p);  
+  struct VselStep { uint64_t max_hz; vreg_voltage vsel; };  
+  const VselStep vsel_table[] = {  
+      { 150000000ULL, VREG_VOLTAGE_1_15 },  
+      { 200000000ULL, VREG_VOLTAGE_1_20 },  
+      { 250000000ULL, VREG_VOLTAGE_1_25 },  
+      { 450000000ULL, VREG_VOLTAGE_1_30 },  
+  };  
+  const size_t vsel_table_size = sizeof(vsel_table) / sizeof(vsel_table[0]);  
+  
+  struct Candidate { uint32_t fbdiv, p1, p2, refdiv; uint64_t clk_sys_hz; };  
+  static Candidate cand[512];  
+  const int CAND_CAP = (int)(sizeof(cand) / sizeof(cand[0]));  
+  bool cand_overflow = false;  
+  int cand_count = 0;  
+  
+  // 1. СБОР КАНДИДАТОВ  
+  uint32_t refdiv = 1; {  
+      uint64_t f_ref = tg_calibrated_xosc_hz() / refdiv;  
+      for (uint32_t fbdiv = 30; fbdiv <= 320; fbdiv++) {  
+          uint64_t vco_hz = (uint64_t)fbdiv * f_ref;  
+          if (vco_hz < 750000000ULL) continue;            // даташит: VCO ≥ 750 МГц  
+          if (vco_hz > tg_effective_pll_max()) continue;  // паспортный потолок VCO  
+          for (uint32_t p1 = 2; p1 <= 7; p1++) {  
+              for (uint32_t p2 = 1; p2 <= 7; p2++) {  
+                  if (p1 < p2) continue;                  // ВЧ-правило p1 >= p2  
+                  uint64_t cs = vco_hz / ((uint64_t)p1 * p2);  
+                  if (cs <= CLK_START_HZ || cs > CLK_CEIL_HZ) continue;  
+                  if (cand_count >= CAND_CAP) { cand_overflow = true; goto cand_done; }  
+                  cand[cand_count++] = { fbdiv, p1, p2, refdiv, cs };  
+              }  
+          }  
+      }  
+  }  
+cand_done:  
+  
+  // 2. СОРТИРОВКА снизу вверх по clk_sys_hz  
+  for (int a = 0; a < cand_count - 1; a++) {  
+      for (int b = a + 1; b < cand_count; b++) {  
+          if (cand[b].clk_sys_hz < cand[a].clk_sys_hz) {  
+              Candidate t = cand[a]; cand[a] = cand[b]; cand[b] = t;  
+          }  
+      }  
+  }  
+  
+  // 3. Дедупликация: при равной частоте — вариант с большим fbdiv/refdiv  
+  {  
+      int w_pos = 0;  
+      for (int r = 0; r < cand_count; r++) {  
+          if (w_pos > 0 && cand[r].clk_sys_hz == cand[w_pos - 1].clk_sys_hz) {  
+              uint64_t vco_cur   = (uint64_t)cand[r].fbdiv / cand[r].refdiv;  
+              uint64_t vco_saved = (uint64_t)cand[w_pos - 1].fbdiv / cand[w_pos - 1].refdiv;  
+              if (vco_cur > vco_saved) cand[w_pos - 1] = cand[r];  
+          } else {  
+              cand[w_pos++] = cand[r];  
+          }  
+      }  
+      cand_count = w_pos;  
+  }  
+  
+  bool max_ok = false;  
+  static uint32_t stress_buf[1024];   // 4 КБ SRAM для CRC-теста AHB  
+  TgPllConfig ceiling_cfg = tg_pll_nominal;  
+  
+  Serial.printf("[OCTEST] Прогон %s. Ступеней: %d%s\n",  
+                extreme ? "EXTREME" : "DDS_CAL",  
+                cand_count, cand_overflow ? " [OVERFLOW]" : "");  
+  Serial.printf("[OCTEST] USB может кратковременно отваливаться — это норма\n");  
+  Serial.flush();  
+  delay(200);  
+  
+  // Децимация сетки: не более ~80 ступеней, последний кандидат — всегда  
+  {  
+      const int MAX_STEPS = 80;  
+      if (cand_count > MAX_STEPS) {  
+          int stride = (cand_count + MAX_STEPS - 1) / MAX_STEPS;  
+          int w = 0;  
+          for (int i = 0; i < cand_count; i += stride) cand[w++] = cand[i];  
+          if (cand[w - 1].clk_sys_hz != cand[cand_count - 1].clk_sys_hz)  
+              cand[w++] = cand[cand_count - 1];  
+          cand_count = w;  
+      }  
+  }  
+  
+  // Паркуем Core 1 на весь прогон: tg_poll() там крутит дизер и пишет  
+  // в PIO — под скачущим clk_sys это лишний риск.  
+  bool c1_parked = core_sync_park_core1(500);  
+  if (!c1_parked)  
+      Serial.printf("[OCTEST] WARN: Core 1 не припарковался — продолжаем\n");  
+  
+  // 4. ГОРЯЧИЙ ЦИКЛ СТРЕСС-ТЕСТА  
+  for (int i = 0; i < cand_count; i++) {  
+  
+      vreg_voltage vsel = VREG_VOLTAGE_1_30;  
+      for (size_t k = 0; k < vsel_table_size; k++) {  
+          if (cand[i].clk_sys_hz <= vsel_table[k].max_hz) {  
+              vsel = vsel_table[k].vsel;  
+              break;  
+          }  
+      }  
+  
+      TgPllConfig step_cfg = {  
+          cand[i].fbdiv, cand[i].p1, cand[i].p2,  
+          cand[i].clk_sys_hz, (uint32_t)vsel, true, cand[i].refdiv  
+      };  
+  
+      *scratch = (uint32_t)(cand[i].clk_sys_hz / 1000000ULL);  
+  
+      tonegen_set_clk_sys(step_cfg, (uint32_t)vsel);  
+  
+      // --- Композитный тест ядра ---  
+      volatile uint32_t crc = 0xDEADBEEF;  
+      uint32_t t0;  
+  
+      // Фаза 1: арифметика + FPU  
+      {  
+          volatile float acc_f = 1.000001f;  
+          volatile uint32_t acc_i = 2654435761u;  
+          t0 = millis();  
+          while (millis() - t0 < 80) {  
+              for (int n = 0; n < 1000; n++) {  
+                  acc_f = acc_f * acc_f + 0.5f;  
+                  acc_i = acc_i * 1664525u + 1013904223u;  
+              }  
+          }  
+          crc ^= (uint32_t)acc_i;  
+      }  
+  
+      // Фаза 2: AHB-запись в SRAM  
+      t0 = millis();  
+      while (millis() - t0 < 40) {  
+          for (int w = 0; w < 1024; w++) stress_buf[w] = crc + (uint32_t)w;  
+          crc++;  
+      }  
+  
+      // Фаза 3: AHB-чтение с CRC-верификацией  
+      {  
+          bool sram_ok = true;  
+          t0 = millis();  
+          while (millis() - t0 < 40 && sram_ok) {  
+              for (int w = 0; w < 1024; w++) {  
+                  if (stress_buf[w] != crc - 1u + (uint32_t)w) { sram_ok = false; break; }  
+              }  
+          }  
+          if (!sram_ok) {  
+              Serial.printf("[OCTEST] FAIL (SRAM CRC) clk_sys=%lu MHz\n",  
+                            (unsigned long)(step_cfg.clk_sys_hz / 1000000ULL));  
+              goto octest_done;  
+          }  
+      }  
+  
+      // Фаза 4: аппаратный делитель SIO  
+      {  
+          bool div_ok = true;  
+          uint32_t num = crc | 1u;  
+          t0 = millis();  
+          while (millis() - t0 < 40 && div_ok) {  
+              for (int n = 0; n < 2000; n++) {  
+                  num = num * 1664525u + 1013904223u;  
+                  uint32_t den = (num >> 16) | 1u;  
+                  uint32_t q = hw_divider_u32_quotient(num, den);  
+                  uint32_t r = hw_divider_u32_remainder(num, den);  
+                  if (q * den + r != num || r >= den) { div_ok = false; break; }  
+                  crc ^= q ^ (r << 16);  
+              }  
+          }  
+          if (!div_ok) {  
+              Serial.printf("[OCTEST] FAIL (SIO DIV) clk_sys=%lu MHz\n",  
+                            (unsigned long)(step_cfg.clk_sys_hz / 1000000ULL));  
+              goto octest_done;  
+          }  
+      }  
+  
+      (void)crc;  
+      wd_report(WD_CH_MAIN_LOOP);   // прогон длинный — отчитываемся по ступеням  
+  
+      {  
+          bool is_locked = (pll_sys_hw->cs & PLL_CS_LOCK_BITS) != 0;  
+          uint32_t vco_mhz = (uint32_t)(((uint64_t)step_cfg.fbdiv *  
+                                        tg_calibrated_xosc_hz()) /  
+                                       (1000000ULL * step_cfg.refdiv));  
+          Serial.printf("[OCTEST] OK clk_sys=%lu MHz refdiv=%lu fbdiv=%lu "  
+                        "p1=%lu p2=%lu VCO=%lu MHz LOCK=%s VSEL=%u BAUDR=%u\n",  
+                        (unsigned long)(step_cfg.clk_sys_hz / 1000000ULL),  
+                        (unsigned long)step_cfg.refdiv,  
+                        (unsigned long)step_cfg.fbdiv,  
+                        (unsigned long)step_cfg.p1,  
+                        (unsigned long)step_cfg.p2,  
+                        (unsigned long)vco_mhz,  
+                        is_locked ? "YES" : "LOST!",  
+                        (unsigned)vsel,  
+                        (unsigned)ssi_hw->baudr);  
+          Serial.flush();  
+      }  
+  
+      ceiling_cfg = step_cfg;  
+      max_ok = true;  
+  
+      // Промежуточная запись потолка во Flash — только на номинале:  
+      // откат -> сохранение -> возврат на ступень. При зависании паспорт  
+      // уже содержит последний доказанный результат.  
+      {  
+          uint32_t proven_hz = (uint32_t)((step_cfg.clk_sys_hz * 97ULL) / 100ULL);  
+          tonegen_set_clk_sys(tg_pll_nominal, VREG_VOLTAGE_DEFAULT);  
+          HwPassport p = *flash_store_passport();  
+          p.clk_sys_max_hz = proven_hz;  
+          flash_store_update_passport(&p);  
+          Serial.printf("[OCTEST] flash: clk_sys_max=%lu Hz\n",  
+                        (unsigned long)proven_hz);  
+          Serial.flush();  
+          tonegen_set_clk_sys(step_cfg, (uint32_t)vsel);  
+      }  
+  }  
+  
+octest_done:  
+  *scratch = 0xFFFFFFFFu;  
+  tonegen_set_clk_sys(tg_pll_nominal, VREG_VOLTAGE_DEFAULT);  
+  if (c1_parked) core_sync_unpark_core1();  
+  
+  if (max_ok) {  
+      Serial.printf("[OCTEST] Потолок стабильности: %lu MHz\n",  
+                    (unsigned long)(ceiling_cfg.clk_sys_hz / 1000000ULL));  
+      // Поднимаем лимиты tonegen сразу — boost заработает без ребута  
+      tonegen_set_clock_limits((uint32_t)(ceiling_cfg.clk_sys_hz * 97ULL / 100ULL), 0);  
+  } else {  
+      Serial.printf("[OCTEST] Ни одной ступени выше номинала не прошло\n");  
+  }  
+  Serial.flush();  
   diag_event(EV_SELFTEST_OK, extreme ? 12 : 11);  
 }  
   
