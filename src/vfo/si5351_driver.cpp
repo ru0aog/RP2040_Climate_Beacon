@@ -428,16 +428,17 @@ static bool si5351_tune_pll(const uint64_t* freqs_mHz, uint8_t n,
                 (unsigned long long)(best_vco / 1000ULL));  
   for (uint8_t i = 0; i < 8; i++) Serial.printf(" %02X", s_pll_regs[i]);  
   Serial.println();  
-  if (!si_write_burst(SI_REG_MSNA_P1, s_pll_regs, 8)) return false;  
-  if (!si_write(SI_REG_PLL_RESET, 0xA0)) return false;  
-  delayMicroseconds(500);  
-  si_pll_wait_lock("tune");  
-  si_dump_regs("PLLA", SI_REG_MSNA_P1, 8);  
-    
-  // s_vco_mHz — ФАКТИЧЕСКИЙ VCO из записанных коэффициентов,    
-  // а не целевой: иначе MS-расчёты идут от несуществующей частоты    
-  s_vco_mHz = (pa * SI_DENOM + pb) * XT / SI_DENOM;    
-  si_pll_check_lock("PLL");  
+  if (!si_write_burst(SI_REG_MSNA_P1, s_pll_regs, 8)) return false;    
+  if (!si_write(SI_REG_PLL_RESET, 0xA0)) return false;    
+  delayMicroseconds(500);    
+  if (!si_pll_wait_lock("tune")) return false;  // нет захвата — сетку не строим    
+  si_dump_regs("PLLA", SI_REG_MSNA_P1, 8);    
+      
+  // s_vco_mHz — ФАКТИЧЕСКИЙ VCO из записанных коэффициентов,      
+  // а не целевой: иначе MS-расчёты идут от несуществующей частоты      
+  s_vco_mHz = (pa * SI_DENOM + pb) * XT / SI_DENOM;      
+  s_grid_n = 0;   // VCO сменился — кэш сетки от старого VCO невалиден    
+  si_pll_check_lock("PLL");    
   Serial.printf("[PLL] anchor=%u D=%llu vco=%llu Hz anchor_err=%llu mHz "    
                 "worst_spur~%ld Hz pll_spur~%ld Hz%s%s\n",      
                 anchor, (unsigned long long)best_d,      
@@ -668,28 +669,38 @@ bool si5351_carrier(uint8_t clk, uint64_t freq_mHz, bool on) {
                   (unsigned long long)SI_DENOM);  
     for (uint8_t i = 0; i < 8; i++) Serial.printf(" %02X", s_pll_regs[i]);  
     Serial.println();  
-    if (!si_write_burst(SI_REG_MSNA_P1, s_pll_regs, 8)) return false;  
-    if (!si_write(SI_REG_PLL_RESET, 0xA0)) return false;  
-    delayMicroseconds(500);            // захват PLL после reset  
-    si_pll_wait_lock("carr");  
-    si_dump_regs("PLLA", SI_REG_MSNA_P1, 8);  
-    // Фактический VCO из записанных коэффициентов  
-    s_vco_mHz = (pa * SI_DENOM + pb) * XT / SI_DENOM;  
-    Serial.printf("[CARR] VCO retuned: %llu Hz (%s)\n",  
-                  (unsigned long long)(s_vco_mHz / 1000ULL),  
-                  divby4 ? "D=4 DIVBY4" : "MS");  
-  }  
-  
-  uint8_t regs8[8];  
-  if (divby4) {  
-    // DIVBY4: P1=0 (a=4), P2=0, P3=1 + биты [3:2]=11 в MSx+2  
-    memset(regs8, 0, 8);  
-    regs8[1] = 0x01;                    // P3 = 1 (младший байт)  
-    regs8[2] = 0x0C;                    // MSx_DIVBY4  
-  } else {  
-    si_pack_div(best_a, best_p, best_q, regs8);  // коэффициенты уже выбраны  
-    regs8[2] &= ~0x0C;                 // снять DIVBY4, если был ранее  
-  }  
+    if (!si_write_burst(SI_REG_MSNA_P1, s_pll_regs, 8)) return false;    
+    if (!si_write(SI_REG_PLL_RESET, 0xA0)) return false;    
+    delayMicroseconds(500);            // захват PLL после reset    
+    if (!si_pll_wait_lock("carr")) return false;  // нет захвата — выход не включаем    
+    si_dump_regs("PLLA", SI_REG_MSNA_P1, 8);    
+    // Фактический VCO из записанных коэффициентов    
+    s_vco_mHz = (pa * SI_DENOM + pb) * XT / SI_DENOM;    
+    s_grid_n = 0;   // VCO сменился — кэш сетки от старого VCO невалиден    
+    Serial.printf("[CARR] VCO retuned: %llu Hz (%s)\n",    
+                  (unsigned long long)(s_vco_mHz / 1000ULL),    
+                  divby4 ? "D=4 DIVBY4" : "MS");    
+  }    
+    
+  uint8_t regs8[8];    
+  if (divby4) {    
+    // DIVBY4: P1=0 (a=4), P2=0, P3=1 + биты [3:2]=11 в MSx+2    
+    memset(regs8, 0, 8);    
+    regs8[1] = 0x01;                    // P3 = 1 (младший байт)    
+    regs8[2] = 0x0C;                    // MSx_DIVBY4    
+  } else {    
+    // MS считаем от ФАКТИЧЕСКОГО VCO (s_vco_mHz), а не от целевого    
+    // кандидата: pb округлялся, фактический VCO отличается на ~единицы    
+    // Гц — делитель из cand[i] давал бы систематический сдвиг частоты.    
+    uint64_t a2, p2, q2;    
+    if (!si_best_frac(s_vco_mHz, freq_mHz, 0, &a2, &p2, &q2) || a2 < 6) {    
+      // Фактический VCO не делится точно — ближайшая дробь в 1 Гц    
+      if (!si_best_frac(s_vco_mHz, freq_mHz, 1000, &a2, &p2, &q2) || a2 < 6)    
+        return false;    
+    }    
+    si_pack_div(a2, p2, q2, regs8);    
+    regs8[2] &= ~0x0C;                  // снять DIVBY4, если был ранее    
+  }    
       
   // Пишем MSx (база 42 + 8*clk)        
   if (!si_write_burst(SI_REG_MS0_P1 + 8 * clk, regs8, 8)) return false;        
