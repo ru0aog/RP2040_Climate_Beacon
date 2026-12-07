@@ -32,7 +32,10 @@ extern HwConfig hw_cfg;
 #define SI_PLL_MAX_HZ     880000000ULL  // абсолютный предел (DIVBY4 до 220 МГц)  
 #define SI_PLL_WORK_MAX_HZ 880000000ULL // рабочий потолок автотюна
 #define SI_REG_SYS_STATUS   0           // бит 5 = LOL_A (loss of lock PLLA)  
-#define SI_DENOM          0xFFFFFULL    // фиксированный знаменатель дроби  
+#define SI_DENOM          0xFFFFFULL    // фиксированный знаменатель дроби    
+#define SI_SPUR_MIN_HZ    8000ULL       // мин. отстройка спура f/q, Гц.  
+                                      // Ниже — спур в полосе приёмника.  
+                                      // Подобрать по измерению (5..10 кГц).  
   
 // Текущий VCO в мГц — меняется автотюном в prepare_grid    
 static uint64_t s_vco_mHz = SI_PLL_MID_HZ * 1000ULL;    
@@ -56,7 +59,10 @@ static bool     s_grid_pll = false;     // сетка в режиме PLL-per-to
                                         // MS0 фиксирован целым s_grid_div  
 static uint16_t s_grid_div = 0;         // целый делитель MS0 в PLL-per-tone (до 900)  
 static uint8_t  s_grid_rdiv = 0;        // R-divider MS0 (0..7 → ÷2^r), integer-MS на НЧ    
-static uint64_t s_grid_vco_mHz[SI_GRID_MAX];  // фактический VCO тона (PLL-per-tone)    
+static uint64_t s_grid_vco_mHz[SI_GRID_MAX];  // фактический VCO тона (PLL-per-tone)      
+static uint64_t s_tune_min_off = ~0ULL;       // min_off лучшего кандидата tune_pll:  
+                                            // ~0 — дробных MS нет (идеально),  
+                                            // <2 кГц — спур в полосе приёмника  
   
 // ----------------------------------------------------------------------------  
 // Низкий уровень I2C  
@@ -224,13 +230,28 @@ static bool si_best_frac(uint64_t vco, uint64_t f, uint64_t tol,
       if (lhs <= tol * den) { t_best = t; hi = t - 1; }  // точность есть — ищем меньший q  
       else                  { lo = t + 1; }              // мало точности — q больше     
     }      
-    if (t_best) {  
-      uint64_t p = pm2 + t_best * pm1;  
-      uint64_t q = qm2 + t_best * qm1;  
-      if (p == q) { p = 0; q = 1; ++a; }   // p/q=1 → a+1, иначе спур f/q=f  
-      *pa = a; *pp = p; *pq = q;  
-      return true;  
-    }      
+    if (t_best) {    
+      // t_best — минимальный t в допуске (минимальный q). Но спур ~f/q:  
+      // больший q = слабее спур, пока отстройка f/q >= SI_SPUR_MIN_HZ.  
+      // Берём максимальный t с q <= f_hz/SI_SPUR_MIN_HZ (и <= QMAX).  
+      // Если такого нет — fallback на t_best (допуск важнее отстройки).  
+      uint64_t t = t_best;  
+      uint64_t f_hz = f / 1000ULL;  
+      if (qm1 && f_hz >= SI_SPUR_MIN_HZ) {  
+        uint64_t q_cap = f_hz / SI_SPUR_MIN_HZ;  
+        if (q_cap > QMAX) q_cap = QMAX;  
+        if (q_cap > qm2) {  
+          uint64_t t_cap = (q_cap - qm2) / qm1;  
+          if (t_cap > ak) t_cap = ak;  
+          if (t_cap > t) t = t_cap;  
+        }  
+      }  
+      uint64_t p = pm2 + t * pm1;    
+      uint64_t q = qm2 + t * qm1;    
+      if (p == q) { p = 0; q = 1; ++a; }   // p/q=1 → a+1, иначе спур f/q=f    
+      *pa = a; *pp = p; *pq = q;    
+      return true;    
+    }        
     uint64_t pk = pm2 + ak * pm1;    
     uint64_t qk = qm2 + ak * qm1;    
     pm2 = pm1; qm2 = qm1; pm1 = pk; qm1 = qk;    
@@ -372,10 +393,11 @@ static bool si5351_tune_pll(const uint64_t* freqs_mHz, uint8_t n,
   s_grid_tol_mHz = tol_mHz;                     // prepare_grid считает тоны по нему          
   const uint64_t XT = SI_XTAL_HZ * 1000ULL;     // кварц в мГц          
         
-  uint64_t best_vco = 0, best_d = 0;      
-  uint64_t best_aerr = ~0ULL;          // ошибка якоря, мГц — первичный ключ      
-  double   best_score = -1;      
-  double   best_pll_spur = -1;         // отстройка спура PLLA, Гц      
+  uint64_t best_vco = 0, best_d = 0;        
+  uint64_t best_aerr = ~0ULL;          // ошибка якоря, мГц — первичный ключ        
+  double   best_pll_spur = -1;         // отстройка спура PLLA, Гц        
+  bool     best_pass = false;          // кандидат прошёл SPUR_MIN  
+  uint64_t best_min_q = 0, best_min_off = 0;  // худшие q и f/q по дробным MS  
           
   for (uint64_t d = 6; d <= 900; d += 2) {   // a>=6 — ниже дробный MS нестабилен  
     uint64_t vco_t = f0 * d;                    // целевой VCO, мГц            
@@ -426,34 +448,42 @@ static bool si5351_tune_pll(const uint64_t* freqs_mHz, uint8_t n,
       }    
       if (aerr > TOL) continue;    
           
-      // Остальные тоны: худшая отстройка спура min(f_i / q_i)          
-      // score = min(f_i/q_i) по ВСЕМ тонам, включая якорь: иначе кандидат  
-      // с дробным якорем и спуром в звуковом диапазоне выигрывал у  
-      // кандидата с чистым якорем (якорь был вне скоринга).  
-      double score = 0;  
-      bool ok = true;  
-      for (uint8_t i = 0; i < n; i++) {  
-        uint64_t a, p, q;  
-        if (!si_best_frac(vco, freqs_mHz[i], TOL, &a, &p, &q) ||  
-            (p != 0 && a < 8) || a < 4) {  
-          ok = false; break;  
-        }  
-        double spur = (p == 0) ? 1e18  
-                      : (double)(freqs_mHz[i] / 1000ULL) / (double)q;  
-        if (score == 0 || spur < score) score = spur;  
-      }  
-      if (!ok) continue;        
-          
-      // Лексикографически: ошибка якоря → спур PLL → спур MS.    
-      // Спур PLL в звуковом диапазоне слышен на ВСЕХ тонах —    
-      // важнее отстройки спура отдельного тона.    
-      if (aerr < best_aerr ||    
-          (aerr == best_aerr &&    
-           (pll_spur > best_pll_spur ||    
-            (pll_spur == best_pll_spur && score > best_score)))) {    
-        best_aerr = aerr; best_pll_spur = pll_spur; best_score = score;    
-        best_vco = vco; best_d = d;    
+      // Скоринг спуров — только по ДРОБНЫМ MS (p!=0): у целого делителя  
+      // дробного спура нет, учитывать его как q=1 обнулило бы метрики.  
+      // min_q — худший (наименьший) знаменатель, min_off — худшая  
+      // отстройка f/q. Кандидат "qualified", если min_off >= SI_SPUR_MIN_HZ  
+      // (или дробных тонов нет вовсе). Если qualified-кандидатов нет —  
+      // резерв: тот же порядок ключей среди остальных (сетка не отказывает).  
+      uint64_t min_q = ~0ULL, min_off = ~0ULL;  
+      bool ok = true;    
+      for (uint8_t i = 0; i < n; i++) {    
+        uint64_t a, p, q;    
+        if (!si_best_frac(vco, freqs_mHz[i], TOL, &a, &p, &q) ||    
+            (p != 0 && a < 8) || a < 4) {    
+          ok = false; break;    
+        }    
+        if (p == 0) continue;                       // целый MS — вне скоринга  
+        uint64_t off = (freqs_mHz[i] / 1000ULL) / q;  
+        if (q < min_q)   min_q = q;  
+        if (off < min_off) min_off = off;  
       }    
+      if (!ok) continue;          
+      bool pass = (min_q == ~0ULL) || (min_off >= SI_SPUR_MIN_HZ);  
+            
+      // Лексикографически: qualified → ошибка якоря → спур PLL →  
+      // max min_q (слабее спур) → max min_off (дальше спур).  
+      if ((pass && !best_pass) ||  
+          (pass == best_pass &&  
+           (aerr < best_aerr ||      
+            (aerr == best_aerr &&      
+             (pll_spur > best_pll_spur ||      
+              (pll_spur == best_pll_spur &&  
+               (min_q > best_min_q ||  
+                (min_q == best_min_q && min_off > best_min_off)))))))) {      
+        best_pass = pass; best_aerr = aerr; best_pll_spur = pll_spur;  
+        best_min_q = min_q; best_min_off = min_off;  
+        best_vco = vco; best_d = d;      
+      }      
     }    
   }        
   if (!best_vco) {    
@@ -487,18 +517,22 @@ static bool si5351_tune_pll(const uint64_t* freqs_mHz, uint8_t n,
       
   // s_vco_mHz — ФАКТИЧЕСКИЙ VCO из записанных коэффициентов,      
   // а не целевой: иначе MS-расчёты идут от несуществующей частоты      
-  s_vco_mHz = (pa * SI_DENOM + pb) * XT / SI_DENOM;        
-  s_grid_n = 0;      // VCO сменился — кэш сетки от старого VCO невалиден  
-  s_grid_pll = false; // и режим PLL-per-tone тоже: MS0 мог быть перезаписан  
-  si_pll_check_lock("PLL");      
-  Serial.printf("[PLL] anchor=%u D=%llu vco=%llu Hz anchor_err=%llu mHz "    
-                "worst_spur~%ld Hz pll_spur~%ld Hz%s%s\n",      
-                anchor, (unsigned long long)best_d,      
-                (unsigned long long)(s_vco_mHz / 1000ULL),      
-                (unsigned long long)best_aerr, (long)best_score,      
-                best_pll_spur > 1e17 ? 0L : (long)best_pll_spur,      
-                best_pll_spur > 1e17 ? " pll_int" : "",      
-                s_vco_mHz < SI_PLL_MIN_HZ * 1000ULL ? " EXP" : "");      
+  s_vco_mHz = (pa * SI_DENOM + pb) * XT / SI_DENOM;          
+  s_grid_n = 0;      // VCO сменился — кэш сетки от старого VCO невалиден    
+  s_grid_pll = false; // и режим PLL-per-tone тоже: MS0 мог быть перезаписан    
+  s_tune_min_off = best_min_off;   // для fallback-решения в prepare_grid    
+  si_pll_check_lock("PLL");        
+  Serial.printf("[PLL] anchor=%u D=%llu vco=%llu Hz anchor_err=%llu mHz "      
+                "min_q=%llu min_off=%llu Hz pll_spur~%ld Hz%s%s%s\n",        
+                anchor, (unsigned long long)best_d,        
+                (unsigned long long)(s_vco_mHz / 1000ULL),        
+                (unsigned long long)best_aerr,  
+                best_min_q == ~0ULL ? 0ULL : best_min_q,  
+                best_min_off == ~0ULL ? 0ULL : best_min_off,  
+                best_pll_spur > 1e17 ? 0L : (long)best_pll_spur,        
+                best_pll_spur > 1e17 ? " pll_int" : "",        
+                best_pass ? "" : " NOQUAL",  
+                s_vco_mHz < SI_PLL_MIN_HZ * 1000ULL ? " EXP" : "");        
   return true;  
 }      
 
@@ -654,17 +688,31 @@ bool si5351_prepare_grid(const uint64_t* freqs_mHz, uint8_t n) {
     Serial.println("[PLL-T] integer-MS failed, fallback to tune_pll");    
     s_grid_pll = false;    
   }    
-  // Проход 1: допуск 0.5 Гц. Проход 2: 5 Гц — на УКВ ошибка округления          
-  // PLLA (~±0.6 Гц на тон) не давала ни одному кандидату пройти.        
-  if (!si5351_tune_pll(freqs_mHz, n, 500)) {        
-    Serial.println("[PLL] pass1 tol=500 failed, retry tol=5000");      
-    if (!si5351_tune_pll(freqs_mHz, n, 5000)) {  
-      // Обычная сетка невозможна (дробный MS при a<8 — шум, измерено).  
-      // PLL-per-tone: MS0 = целый d, на каждый тон перестраиваем PLLA  
-      // (VCO = f_tone * d, дробный PLL — spur ~23 Гц, но не шум).  
-      return si5351_prepare_grid_pll(freqs_mHz, n);  
-    }  
-  }      
+  // Проход 1: допуск 0.5 Гц. Проход 2: 5 Гц — на УКВ ошибка округления            
+  // PLLA (~±0.6 Гц на тон) не давала ни одному кандидату пройти.          
+  if (!si5351_tune_pll(freqs_mHz, n, 500)) {          
+    Serial.println("[PLL] pass1 tol=500 failed, retry tol=5000");        
+    if (!si5351_tune_pll(freqs_mHz, n, 5000)) {    
+      // Обычная сетка невозможна (дробный MS при a<8 — шум, измерено).    
+      // PLL-per-tone: MS0 = целый d, на каждый тон перестраиваем PLLA    
+      // (VCO = f_tone * d, дробный PLL — spur ~23 Гц, но не шум).    
+      return si5351_prepare_grid_pll(freqs_mHz, n);    
+    }    
+  }        
+  // Сетка собрана, но лучший кандидат NOQUAL с БЛИЗКИМИ спурами    
+  // (min_off < 2 кГц — в полосе приёмника, как 443 Гц на 50 МГц):    
+  // integer-MS режим чище — целый делитель без спуров, цена лишь    
+  // pll_spur десятков Гц. ~0 = дробных MS нет — fallback не нужен.    
+  // Если prepare_grid_pll не вышел — остаёмся на NOQUAL-сетке:    
+  // близкий слабый спур лучше, чем отказ передачи.    
+  if (s_tune_min_off != ~0ULL && s_tune_min_off < 2000ULL) {    
+    Serial.printf("[GRID] min_off=%llu Hz < 2 kHz — пробуем integer-MS\n",    
+                  (unsigned long long)s_tune_min_off);    
+    if (si5351_prepare_grid_pll(freqs_mHz, n)) return true;    
+    Serial.println("[GRID] integer-MS failed — остаёмся на NOQUAL-сетке");    
+    // tune_pll уже записал PLLA и s_vco_mHz — MS-сетка ниже соберётся    
+    // от фактического VCO, рассинхрона нет.    
+  }    
   // Во временный массив: при ошибке на i-м тоне кэш не остаётся  
   // частично заполненным под новый VCO  
   uint8_t tmp_regs[SI_GRID_MAX][8];    
