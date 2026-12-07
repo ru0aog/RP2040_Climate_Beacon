@@ -28,8 +28,9 @@ static uint8_t from_bcd(uint8_t v) { return ((v >> 4) * 10) + (v & 0x0F); }
 // ----------------------------------------------------------------------------    
 static void rtc_bus_restart();   // forward decl — определение ниже    
   
-static bool rtc_read_reg(uint8_t reg, uint8_t* val) {        
-  rtc_bus_restart();   // Wire1 делят RTC и Si5351 — вернуть пины RTC      
+static bool rtc_read_reg(uint8_t reg, uint8_t* val) {          
+  if (beacon_i2c_busy()) return false;   // шина у Si5351 — не трогаем  
+  rtc_bus_restart();   // Wire1 делят RTC и Si5351 — вернуть пины RTC        
   s_wire->beginTransmission(s_addr);      
   s_wire->write(reg);    
   if (s_wire->endTransmission() != 0) return false;    
@@ -38,8 +39,9 @@ static bool rtc_read_reg(uint8_t reg, uint8_t* val) {
   return true;    
 }    
     
-static bool rtc_write_reg(uint8_t reg, uint8_t val) {      
-  rtc_bus_restart();    
+static bool rtc_write_reg(uint8_t reg, uint8_t val) {        
+  if (beacon_i2c_busy()) return false;  
+  rtc_bus_restart();      
   s_wire->beginTransmission(s_addr);      
   s_wire->write(reg);    
   s_wire->write(val);    
@@ -58,8 +60,9 @@ static void rtc_bus_restart() {
   s_wire->setClock(100000);  
 }  
   
-static bool rtc_ping() {  
-  rtc_bus_restart();  
+static bool rtc_ping() {    
+  if (beacon_i2c_busy()) return false;  
+  rtc_bus_restart();    
   s_wire->beginTransmission(s_addr);  
   return s_wire->endTransmission() == 0;  
 }  
@@ -209,11 +212,12 @@ bool rtc_get_datetime(uint16_t* year, uint8_t* mon, uint8_t* day,
     return true;  
   }  
   
-  if (!s_wire || !s_st.responding) return false;    
-    
-  rtc_bus_restart();    
-  s_wire->beginTransmission(s_addr);      
-  s_wire->write(0x00);      
+  if (!s_wire || !s_st.responding) return false;      
+  if (beacon_i2c_busy()) return false;   // шина у Si5351  
+      
+  rtc_bus_restart();      
+  s_wire->beginTransmission(s_addr);        
+  s_wire->write(0x00);        
   if (s_wire->endTransmission() != 0) return false;    
   if (s_wire->requestFrom(s_addr, (uint8_t)7) != 7) return false;    
   
@@ -244,12 +248,13 @@ bool rtc_set_datetime(uint16_t year, uint8_t mon, uint8_t day,
     return ok;  
   }  
   
-  if (!s_wire || !s_st.responding) return false;    
-    
-  rtc_bus_restart();    
-  s_wire->beginTransmission(s_addr);      
-  s_wire->write(0x00);      
-  s_wire->write(to_bcd(sec) & 0x7F);   // CH=0 — осциллятор разрешён    
+  if (!s_wire || !s_st.responding) return false;      
+  if (beacon_i2c_busy()) return false;   // шина у Si5351  
+      
+  rtc_bus_restart();      
+  s_wire->beginTransmission(s_addr);        
+  s_wire->write(0x00);        
+  s_wire->write(to_bcd(sec) & 0x7F);   // CH=0 — осциллятор разрешён      
   s_wire->write(to_bcd(min));  
   s_wire->write(to_bcd(hour) & 0x3F);  // 24-часовой режим  
   s_wire->write(wday & 0x07);  
@@ -276,9 +281,10 @@ bool rtc_set_datetime(uint16_t year, uint8_t mon, uint8_t day,
 
 // Сброс флага OSF (бит 7 регистра 0x0F) у DS3231 — после установки времени.  
 // У DS1307 регистра статуса нет — вызов безвреден/игнорируется.  
-bool rtc_clear_osf(void) {  
-  if (s_st.type != RTC_DS3231 || !s_wire) return false;  
-  rtc_bus_restart();  
+bool rtc_clear_osf(void) {    
+  if (s_st.type != RTC_DS3231 || !s_wire) return false;    
+  if (beacon_i2c_busy()) return false;  
+  rtc_bus_restart();    
   return rtc_write_reg(0x0F, 0x00);  
 }  
   
@@ -295,12 +301,13 @@ RtcType rtc_type()            { return s_st.type; }
 // ----------------------------------------------------------------------------  
 // Периодический контроль живости RTC  
 // ----------------------------------------------------------------------------  
-void rtc_poll() {  
-  uint32_t now = millis();  
-  if ((uint32_t)(now - s_last_poll_ms) < RTC_POLL_INTERVAL_MS) return;  
-  s_last_poll_ms = now;  
-  
-  if (s_st.type == RTC_INTERNAL) return;   // внутренний не опрашиваем  
+void rtc_poll() {    
+  uint32_t now = millis();    
+  if ((uint32_t)(now - s_last_poll_ms) < RTC_POLL_INTERVAL_MS) return;    
+  s_last_poll_ms = now;    
+    
+  if (s_st.type == RTC_INTERNAL) return;   // внутренний не опрашиваем    
+  if (beacon_i2c_busy()) return;           // шина у Si5351 — пинг после TX    
   
   if (!rtc_ping()) {  
     if (s_st.responding) {  

@@ -1,8 +1,9 @@
 // ============================================================================  
 // vfo_si5351.cpp — бэкенд Si5351 под контракт VfoEngine (спецификация V2.3)  
 // Особенности:  
-//  - смена тона = I2C-транзакция → внутренний дедлайн: если до границы  
-//    символа осталось меньше SI_TONE_MARGIN_US — отказ (false → TX_ABORT);  
+//  - смена тона = I2C-транзакция ~250 мкс; дедлайн мягкий — опоздавший    
+//    тон переключается немедленно (пропуск символа хуже опоздания);    
+//  - на время посылки Wire1 захвачена (beacon_i2c_busy): чужой I2C молчит;    
 //  - фазовая непрерывность не гарантируется (для JTTY не критично);  
 //  - разгон clk_sys и Core 1 не используются.  
 // ============================================================================  
@@ -86,18 +87,20 @@ static bool si_prepare_grid(uint64_t base_mHz, uint64_t step_mHz, uint8_t ntones
   return true;  
 }  
   
-static bool si_start(void) {    
-  if (!s_grid_ok) return false;    
-  si_bus_restart();    
-  if (!si5351_set_freq_mHz(s_grid_mHz[0])) return false;      
-  si5351_output_enable(true);  
-  return true;  
-}  
+static bool si_start(void) {      
+  if (!s_grid_ok) return false;      
+  si_bus_restart();      
+  if (!si5351_set_freq_mHz(s_grid_mHz[0])) return false;        
+  si5351_output_enable(true);    
+  // Wire1 захвачена: флаг beacon_i2c_busy поднимет автомат при входе в TX_ACTIVE  
+  return true;    
+}    
   
-static void si_stop(void) {    
-  si_bus_restart();   // output_enable — тоже I2C-транзакция;    
-                      // RTC-пинг мог перепривязать Wire1 на GP14/15    
+static void si_stop(void) {      
+  si_bus_restart();   // output_enable — тоже I2C-транзакция;      
+                      // RTC-пинг мог перепривязать Wire1 на GP14/15      
   si5351_output_enable(false);    
+  // флаг beacon_i2c_busy снимет автомат при выходе из TX_ACTIVE  
 }    
   
 static bool si_set_tone(uint8_t idx) {    
@@ -111,10 +114,11 @@ static bool si_set_tone(uint8_t idx) {
   // — там переключение всё равно выполняем: пропуск символа хуже.  
   (void)SI_TONE_MARGIN_US; (void)s_tone_deadline_us;  
     
-  // si_bus_restart() убран из горячего пути: end()+begin() на каждый  
-  // символ — ~мс непредсказуемой задержки, главный источник рванины.  
-  // Шина привязана в si_start(); RTC-пинг во время TX не ходит  
-  // (автомат в TX_ACTIVE, rtc_poll не трогает Wire1-транзакции Si).  
+  // si_bus_restart() убран из горячего пути: end()+begin() на каждый    
+  // символ — ~мс непредсказуемой задержки, главный источник рванины.    
+  // Шина привязана в si_start() и защищена флагом beacon_i2c_busy:    
+  // rtc_poll/датчики/fm_update пропускают обращения к Wire1, пока    
+  // идёт посылка — перепривязки на чужие пины не случится.    
   return si5351_set_freq_mHz(s_grid_mHz[idx]);         
 }    
   

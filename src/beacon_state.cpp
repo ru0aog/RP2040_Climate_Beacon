@@ -6,12 +6,20 @@
 #include "diagnostics.h"  
 #include "watchdog.h"
 
-// Единственный экземпляр runtime-состояния  
-BeaconRuntime rt;  
-  
-// Флаги запросов (выставляются из callback'ов, обрабатываются автоматом)  
-static volatile uint8_t s_tx_stop_req    = 0;   // TxStopReason, 0 = нет запроса  
-static volatile uint8_t s_error_req      = 0;   // ErrorSource, 0 = нет запроса  
+// Единственный экземпляр runtime-состояния    
+BeaconRuntime rt;    
+    
+// Флаги запросов (выставляются из callback'ов, обрабатываются автоматом)    
+static volatile uint8_t s_tx_stop_req    = 0;   // TxStopReason, 0 = нет запроса    
+static volatile uint8_t s_error_req      = 0;   // ErrorSource, 0 = нет запроса    
+    
+// «Шина занята»: Wire1 принадлежит Si5351 на всё время TX_ACTIVE.    
+// RTC-пинг, датчики и fm_update обязаны пропускать обращения к Wire1,    
+// пока флаг поднят — иначе перепривязка пинов ломает транзакции тонов    
+// (TX_ABORT arg=2 через ~20–30 с посылки).    
+static volatile bool s_i2c_busy = false;    
+    
+bool beacon_i2c_busy(void) { return s_i2c_busy; }    
   
 // ----------------------------------------------------------------------------  
 // Имена состояний  
@@ -51,12 +59,15 @@ void beacon_set_state(BeaconState s) {
   // реальной неисправности. Зависшая передача ловится WD_CH_TX    
   // (дедлайн 500 мс — jtty_service обязан отчитываться каждый символ).    
   // Во всех остальных состояниях канал активен: застревание >120 с = ресет.    
-  if (s == ST_IDLE || s == ST_SLEEP || s == ST_TX_ACTIVE) {    
-    wd_suspend(WD_CH_STATE);    
-  } else {    
-    wd_report(WD_CH_STATE);   // переход = прогресс автомата  
-  }  
-}      
+  if (s == ST_IDLE || s == ST_SLEEP || s == ST_TX_ACTIVE) {      
+    wd_suspend(WD_CH_STATE);      
+  } else {      
+    wd_report(WD_CH_STATE);   // переход = прогресс автомата    
+  }    
+    
+  // Wire1 принадлежит Si5351 ровно на время посылки    
+  s_i2c_busy = (s == ST_TX_ACTIVE);    
+}        
   
 uint32_t beacon_state_elapsed_ms() {  
   return millis() - rt.state_entered_ms;   // wrap-safe: беззнаковая разность  

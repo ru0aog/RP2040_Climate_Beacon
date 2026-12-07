@@ -117,4 +117,4 @@ inline bool beacon_can_sleep()      { return !rt.is_transmitting
 
 void beacon_init(void);                  // инициализация автомата  
 void beacon_process_requests(void);      // отложенные стоп/ошибки из loop()  
-
+bool beacon_i2c_busy(void);   // Wire1 занята Si5351 (TX_ACTIVE) — чужой I2C молчит    
