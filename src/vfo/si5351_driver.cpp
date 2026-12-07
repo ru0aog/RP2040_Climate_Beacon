@@ -445,11 +445,14 @@ bool si5351_prepare_grid(const uint64_t* freqs_mHz, uint8_t n) {
 // ----------------------------------------------------------------------------  
 // Установка частоты: кэш сетки → быстрый пакет; иначе расчёт на месте  
 // ----------------------------------------------------------------------------  
-bool si5351_set_freq_mHz(uint64_t freq_mHz) {    
-  if (!s_present) return false;    
-  si_bus_claim();    
-    
-  const uint8_t* regs = nullptr;    
+bool si5351_set_freq_mHz(uint64_t freq_mHz) {      
+  if (!s_present) return false;      
+  // si_bus_claim() здесь НЕ вызываем: end()+begin() ~мс на каждый тон    
+  // ломает тайминг JTTY (слот 32 мс) — рваный сигнал. Шина привязана    
+  // один раз в prepare_grid перед посылкой; если RTC перепривяжет    
+  // её посреди TX — транзакция вернёт false → TX_ABORT (редкий случай).    
+      
+  const uint8_t* regs = nullptr;      
   uint8_t tmp[8];  
   for (uint8_t i = 0; i < s_grid_n; i++) {  
     if (s_grid_mHz[i] == freq_mHz) { regs = s_grid_regs[i]; break; }  
