@@ -20,8 +20,9 @@
 #include "hardware/structs/pll.h"  
 #include "hardware/structs/ssi.h"  
 #include "vfo/tonegen.h"  
-#include "trx/core_sync.h"  
-#include "watchdog.h"  
+#include "trx/core_sync.h"
+#include "led.h"                    // led_set/led_off — вспышка на ступени
+#include "watchdog.h"
 
 extern HwConfig hw_cfg;  
 extern bool debug_flag;  
@@ -544,7 +545,16 @@ cand_done:
       // уже содержит последний доказанный результат.  
       {  
           uint32_t proven_hz = (uint32_t)((step_cfg.clk_sys_hz * 97ULL) / 100ULL);  
-          tonegen_set_clk_sys(tg_pll_nominal, VREG_VOLTAGE_DEFAULT);  
+          tonegen_set_clk_sys(tg_pll_nominal, VREG_VOLTAGE_DEFAULT);
+          // Вспышка красным на пройденной ступени — только на номинале:  
+          // тайминги WS2812 bit-bang рассчитаны на ~133 МГц, на разгоне  
+          // светодиод получит мусор. GP25 мигает вместе с RGB.  
+          led_set(50, 0, 0);  
+          sio_hw->gpio_set = (1u << 25);  
+          delay(30);  
+          led_off();  
+          sio_hw->gpio_clr = (1u << 25);
+          //
           HwPassport p = *flash_store_passport();    
           p.clk_sys_max_hz = proven_hz;    
           flash_store_update_passport(&p);    
@@ -581,7 +591,147 @@ octest_done:
   Serial.flush();  
   diag_event(EV_SELFTEST_OK, extreme ? 12 : 11);  
 }  
+
+// Запись одного поля паспорта; 0 = поле не трогаем  
+static void persist_clock_limits(uint32_t clk_sys_max_hz, uint32_t pll_vco_max_hz) {  
+  HwPassport p = *flash_store_passport();  
+  if (clk_sys_max_hz) p.clk_sys_max_hz  = clk_sys_max_hz;  
+  if (pll_vco_max_hz) p.pll_vco_max_hz  = pll_vco_max_hz;  
+  flash_store_update_passport(&p);  
+  flash_store_commit();  
+}  
+
+// ----------------------------------------------------------------------------  
+// СВЧ-штурм PLL: поиск потолка VCO (порт vfo_test_pll_extreme_shurm)  
+// postdiv зажат на 7x7=49 — ядро остаётся <150 МГц, VCO штурмует предел.  
+// Результат: HwPassport.pll_vco_max_hz = последний доказанный VCO -3%.  
+// ----------------------------------------------------------------------------  
+static void __not_in_flash_func(board_run_vco_storm)(void) {  
+  // Питание на максимум, периферия от clk_sys  
+  vreg_set_voltage(VREG_VOLTAGE_1_30);  
+  busy_wait_us(2000);  
+  clock_configure(clk_peri, 0,  
+                  CLOCKS_CLK_PERI_CTRL_AUXSRC_VALUE_CLKSRC_PLL_USB,  
+                  48 * MHZ, 48 * MHZ);  
+  busy_wait_us(2000);  
   
+  Serial.printf("\n=========== VCO-STORM: штурм PLL за барьер ===========\r\n");  
+  Serial.printf("[VCO] Опора XOSC, postdiv=7x7, ядро <150 МГц\r\n");  
+  Serial.flush();  
+  busy_wait_us(10000);  
+  
+  // Парковка Core 1 и сторожевые каналы — как в OCTEST  
+  bool c1_parked = core_sync_park_core1(500);  
+  wd_suspend(WD_CH_STATE);  
+  wd_suspend(WD_CH_TX);  
+  wd_suspend(WD_CH_FLASH);  
+  
+  volatile uint32_t* scratch = &watchdog_hw->scratch[0];  
+  
+  const uint32_t rosc_hz = 12000000UL;   // XOSC 12 МГц (или xosc_khz()*1000)  
+  const uint32_t target_p1 = 7, target_p2 = 7;  
+  static volatile uint32_t storm_ram[512];  
+  
+  for (uint32_t fb = 90; fb <= 320; fb++) {  
+    uint64_t vco_hz = (uint64_t)fb * rosc_hz;  
+    uint32_t clk_sys_hz = (uint32_t)(vco_hz / (target_p1 * target_p2));  
+  
+    // Ядро за пределами безопасных 150 МГц — стоп  
+    if (clk_sys_hz > 150000000u) {  
+      Serial.printf("[VCO] Стоп: clk_sys=%lu МГц — предел ядра\r\n",  
+                    (unsigned long)(clk_sys_hz / 1000000u));  
+      break;  
+    }  
+  
+    uint32_t ssi_baud = (clk_sys_hz + 48000000u - 1) / 48000000u;  
+    ssi_baud = (ssi_baud + 1u) & ~1u;  
+    if (ssi_baud < 2u) ssi_baud = 2u;  
+    if (ssi_baud > 34u) ssi_baud = 34u;  
+  
+    *scratch = fb;   // маркер ступени (fbdiv, не МГц!)  
+  
+    bool sram_failed = false;  
+    uint32_t ints = save_and_disable_interrupts();  
+  
+    pll_sys_hw->fbdiv_int = fb;  
+    pll_sys_hw->prim = (target_p1 << PLL_PRIM_POSTDIV1_LSB) |  
+                       (target_p2 << PLL_PRIM_POSTDIV2_LSB);  
+    ssi_hw->ssienr = 0; ssi_hw->baudr = ssi_baud; ssi_hw->ssienr = 1;  
+  
+    volatile uint32_t timeout = 30000;  
+    while (!(pll_sys_hw->cs & PLL_CS_LOCK_BITS) && --timeout);  
+  
+    clock_configure(clk_sys,  
+                    CLOCKS_CLK_SYS_CTRL_SRC_VALUE_CLKSRC_CLK_SYS_AUX,  
+                    CLOCKS_CLK_SYS_CTRL_AUXSRC_VALUE_CLKSRC_PLL_SYS,  
+                    clk_sys_hz, clk_sys_hz);  
+  
+    // Стресс ОЗУ  
+    uint32_t pattern = 0x55AA55AAUL ^ fb;  
+    for (int w = 0; w < 512; w++) storm_ram[w] = pattern + w;  
+    for (int w = 0; w < 512; w++)  
+      if (storm_ram[w] != (uint32_t)(pattern + w)) { sram_failed = true; break; }  
+  
+    watchdog_update();  
+    restore_interrupts(ints);  
+  
+    bool is_locked = (pll_sys_hw->cs & PLL_CS_LOCK_BITS) != 0;  
+    Serial.printf("[VCO] FB=%3lu VCO=%4lu MHz core=%3lu MHz LOCK=%s RAM=%s\r\n",  
+                  (unsigned long)fb,  
+                  (unsigned long)(vco_hz / 1000000ULL),  
+                  (unsigned long)(clk_sys_hz / 1000000u),  
+                  is_locked ? "YES" : "LOST",  
+                  sram_failed ? "FAIL" : "OK");  
+    Serial.flush();  
+  
+    if (!is_locked || sram_failed) {  
+      Serial.printf("[VCO] Срыв петли на VCO=%lu МГц\r\n",  
+                    (unsigned long)(vco_hz / 1000000ULL));  
+      break;  
+    }  
+  
+    // Фиксация шага: откат на номинал → запись flash → возврат на ступень  
+    uint32_t proven_vco = (uint32_t)((vco_hz * 97ULL) / 100ULL);  
+    tonegen_set_clk_sys(tg_pll_nominal, VREG_VOLTAGE_DEFAULT);  
+    persist_clock_limits(0, proven_vco);   // 0 = не трогаем clk_sys_max  
+    Serial.printf("[VCO] flash: pll_vco_max=%lu Hz\r\n",  
+                  (unsigned long)proven_vco);  
+    Serial.flush();  
+          // Вспышка красным на пройденной ступени — только на номинале:  
+          // тайминги WS2812 bit-bang рассчитаны на ~133 МГц, на разгоне  
+          // светодиод получит мусор. GP25 мигает вместе с RGB.  
+          led_set(0, 0, 50);  
+          sio_hw->gpio_set = (1u << 25);  
+          delay(30);  
+          led_off();  
+          sio_hw->gpio_clr = (1u << 25);
+          //
+    vreg_set_voltage(VREG_VOLTAGE_1_30);  
+    busy_wait_us(500);  
+    uint32_t ints2 = save_and_disable_interrupts();  
+    pll_sys_hw->fbdiv_int = fb;  
+    pll_sys_hw->prim = (target_p1 << PLL_PRIM_POSTDIV1_LSB) |  
+                       (target_p2 << PLL_PRIM_POSTDIV2_LSB);  
+    ssi_hw->ssienr = 0; ssi_hw->baudr = ssi_baud; ssi_hw->ssienr = 1;  
+    volatile uint32_t t2 = 30000;  
+    while (!(pll_sys_hw->cs & PLL_CS_LOCK_BITS) && --t2);  
+    clock_configure(clk_sys,  
+                    CLOCKS_CLK_SYS_CTRL_SRC_VALUE_CLKSRC_CLK_SYS_AUX,  
+                    CLOCKS_CLK_SYS_CTRL_AUXSRC_VALUE_CLKSRC_PLL_SYS,  
+                    clk_sys_hz, clk_sys_hz);  
+    restore_interrupts(ints2);  
+  }  
+  
+  // Выход — как octest_done  
+  *scratch = 0;  
+  tonegen_set_clk_sys(tg_pll_nominal, VREG_VOLTAGE_DEFAULT);  
+  if (c1_parked) core_sync_unpark_core1();  
+  wd_report(WD_CH_STATE);  wd_resume(WD_CH_STATE);  
+  // WD_CH_TX и WD_CH_FLASH остаются suspended — взводятся своими операциями  
+  Serial.println("[VCO] Тест завершён, номинал восстановлен");  
+  Serial.flush();  
+}  
+
 // ----------------------------------------------------------------------------  
 bool board_first_start_pending() {  
   // Кнопка USR при старте (пин из hw_cfg или фиксированный) — удержана LOW  
@@ -612,10 +762,11 @@ void board_init(BoardInitMode mode) {
       break;  
     case BI_DDS_CAL:  
       load_devices_tbl();  
-      basic_verify();  
+      basic_verify();
+      board_run_vco_storm();
       board_run_dds_cal(false);  
       break;  
-    case BI_EXTREME:  
+    case BI_EXTREME:
       board_run_dds_cal(true);   // только по явной Serial-команде  
       break;  
   }  
