@@ -13,7 +13,7 @@ BeaconRuntime rt;
 static volatile uint8_t s_tx_stop_req    = 0;   // TxStopReason, 0 = нет запроса    
 static volatile uint8_t s_error_req      = 0;   // ErrorSource, 0 = нет запроса    
     
-// «Шина занята»: Wire1 принадлежит Si5351 на всё время TX_ACTIVE.    
+// «Шина занята»: Wire1 принадлежит Si5351 на время TX_PREPARE + TX_ACTIVE.      
 // RTC-пинг, датчики и fm_update обязаны пропускать обращения к Wire1,    
 // пока флаг поднят — иначе перепривязка пинов ломает транзакции тонов    
 // (TX_ABORT arg=2 через ~20–30 с посылки).    
@@ -65,8 +65,10 @@ void beacon_set_state(BeaconState s) {
     wd_report(WD_CH_STATE);   // переход = прогресс автомата    
   }    
     
-  // Wire1 принадлежит Si5351 ровно на время посылки    
-  s_i2c_busy = (s == ST_TX_ACTIVE);    
+  // Wire1 принадлежит Si5351 с момента подготовки сетки до конца посылки:  
+  // prepare_grid/si_start пишут по I2C уже в TX_PREPARE — без флага  
+  // rtc_poll мог бы перепривязать шину между claim и первой транзакцией.  
+  s_i2c_busy = (s == ST_TX_PREPARE || s == ST_TX_ACTIVE);      
 }        
   
 uint32_t beacon_state_elapsed_ms() {  

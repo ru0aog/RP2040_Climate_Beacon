@@ -259,11 +259,16 @@ static bool aht20_read(SensorData* d) {
   return true;  
 }  
   
-bool sensors_measure(SensorData* out) {  
-  if (!out || s_found == 0) return false;  
-  
-  out->valid = false;  
-  out->temp_c = NAN; out->press_hpa = NAN; out->humid_pct = NAN;  
+bool sensors_measure(SensorData* out) {    
+  if (!out || s_found == 0) return false;    
+    
+  // Wire1 занята Si5351 (TX_ACTIVE): sensors_bus_restart() увёл бы шину    
+  // с пинов синтезатора → обрыв посылки. Замер пропускаем молча —    
+  // климат не критичен на время передачи.    
+  if (beacon_i2c_busy()) return false;    
+    
+  out->valid = false;    
+  out->temp_c = NAN; out->press_hpa = NAN; out->humid_pct = NAN;    
   
   // Питание включаем всегда, если пин задан; ВЫключаем — только на выделенной шине  
   bool need_power = (hw_cfg.pin_pwr_bm >= 0);      
