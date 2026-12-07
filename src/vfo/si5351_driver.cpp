@@ -1,8 +1,12 @@
 // ============================================================================  
-// si5351_driver.cpp — регистровый уровень Si5351A  
-// Логика перенесена из si5351_driver.cpp проекта RP2040_beacon:  
-// дробный multisynth (a + b/c, c = 0xFFFFF), быстрый пакет регистров  
-// 26..33 на CLK0, R-div = 1 для КВ-диапазона.  
+// si5351_driver.cpp — регистровый уровень Si5351A    
+// Три режима сетки JTTY (автовыбор в prepare_grid):    
+//   <=30 МГц:    integer-MS — целый чётный делитель MS0 (+R-div на НЧ),    
+//                тоны через PLLA без reset (refs/UR5FFR).    
+//   30–110 МГц:  статичный PLL + динамический дробный MS (a>=8).    
+//   110–146.6:   PLL-per-tone — целый MS0 (d=6), тоны через PLLA без reset.    
+// Переключение PLLA без PLL_RESET: скачки VCO малы, петля дотягивает    
+// плавно — узкий чирп ~200 мкс вместо транзиента relock.    
 // ============================================================================  
   
 #include "si5351_driver.h"  
@@ -50,8 +54,9 @@ static uint64_t s_grid_tol_mHz = 500;   // допуск прохода, выбр
 static bool     s_grid_pll = false;     // сетка в режиме PLL-per-tone:  
                                         // s_grid_regs = коэффициенты PLLA,  
                                         // MS0 фиксирован целым s_grid_div  
-static uint8_t  s_grid_div = 0;         // целый делитель MS0 в PLL-per-tone    
-static uint64_t s_grid_vco_mHz[SI_GRID_MAX];  // фактический VCO тона (PLL-per-tone)  
+static uint16_t s_grid_div = 0;         // целый делитель MS0 в PLL-per-tone (до 900)  
+static uint8_t  s_grid_rdiv = 0;        // R-divider MS0 (0..7 → ÷2^r), integer-MS на НЧ    
+static uint64_t s_grid_vco_mHz[SI_GRID_MAX];  // фактический VCO тона (PLL-per-tone)    
   
 // ----------------------------------------------------------------------------  
 // Низкий уровень I2C  
@@ -503,28 +508,60 @@ static bool si5351_tune_pll(const uint64_t* freqs_mHz, uint8_t n,
 // (VCO_i = f_i * d). Переключение тона = 8 байт PLLA + PLLA_RESET + захват  
 // (<1 мс измерено — в слот 32 мс влезает). Цена: дробный PLL, spur ~23 Гц.  
 // ----------------------------------------------------------------------------  
-static bool si5351_prepare_grid_pll(const uint64_t* freqs_mHz, uint8_t n) {  
-  // Делитель: минимальный чётный d>=6, чтобы VCO всех тонов был в диапазоне.  
-  // Чётный — можно было бы MSx_INT, но сетка держит 0x0F (без метания режима).  
-  uint8_t d = 0;  
-  for (uint8_t cand = 6; cand <= 12; cand += 2) {  
-    bool ok = true;  
-    for (uint8_t i = 0; i < n; i++) {  
-      uint64_t v = freqs_mHz[i] * cand;   // мГц  
-      if (v < SI_PLL_MIN_EXP_HZ * 1000ULL ||  
-          v > SI_PLL_WORK_MAX_HZ * 1000ULL) { ok = false; break; }  
-    }  
-    if (ok) { d = cand; break; }  
-  }  
-  if (!d) {  
-    Serial.println("[PLL-T] FAIL: нет целого делителя — VCO вне диапазона");  
-    return false;  
-  }  
+static bool si5351_prepare_grid_pll(const uint64_t* freqs_mHz, uint8_t n) {    
+  // Делитель MS0: чётный целый, VCO всех тонов в диапазоне PLL.    
+  // Два класса сеток:    
+  //   УКВ (>110 МГц): минимальный d=6 — единственный вариант, VCO~870 МГц.    
+  //   КВ (<=30 МГц): d ~ 600 МГц/f (десятки) — как в refs/UR5FFR: целый    
+  //   MS без спуров делителя, дробный PLLA на тон.    
+  //   f < ~660 кГц: d>900 не влезает в MS — R-divider ÷2^r (r=1..7),    
+  //   тогда MS-делитель a = d/2^r, эффективный делитель a*2^r.    
+  uint16_t d = 0;    
+  uint8_t  rdiv = 0;    
+  const uint64_t PLL_LO = SI_PLL_MIN_EXP_HZ * 1000ULL;    
+  const uint64_t PLL_HI = SI_PLL_WORK_MAX_HZ * 1000ULL;    
+    
+  // Проверка: все тоны при делителе d дают VCO в диапазоне    
+  #define PLLT_VCO_OK(dd) ({ bool _ok = true; \
+    for (uint8_t _i = 0; _i < n; _i++) { \
+      uint64_t _v = freqs_mHz[_i] * (dd); \
+      if (_v < PLL_LO || _v > PLL_HI) { _ok = false; break; } } _ok; })    
+    
+  // Целевой d: VCO верхнего тона ~600 МГц, округление до чётного    
+  uint64_t f_max = freqs_mHz[n - 1];    
+  uint64_t d0 = (SI_PLL_MID_HZ * 1000ULL + f_max / 2) / f_max;    
+  d0 = (d0 + 1) & ~1ULL;                       // до чётного вверх    
+  if (d0 < 6) d0 = 6;    
+  if (d0 <= 900 && PLLT_VCO_OK(d0)) {    
+    d = (uint16_t)d0;    
+  } else {    
+    // Сканирование: первый чётный d, при котором все тоны в диапазоне    
+    for (uint32_t cand = 6; cand <= 900; cand += 2) {    
+      if (PLLT_VCO_OK(cand)) { d = (uint16_t)cand; break; }    
+    }    
+  }    
+  // Не влезло в MS (a<=900) — R-divider: эффективный делитель a*2^r.    
+  // Берём a чётным ~600 МГц/(f*2^r), r минимальный.    
+  if (!d) {    
+    for (uint8_t r = 1; r <= 7 && !d; r++) {    
+      uint64_t d_eff0 = (SI_PLL_MID_HZ * 1000ULL + f_max / 2) / f_max;    
+      uint64_t a0 = (d_eff0 >> r) & ~1ULL;     // чётный MS-делитель    
+      if (a0 < 4) a0 = 4;    
+      for (uint64_t a = a0; a <= 900; a += 2) {    
+        if (PLLT_VCO_OK(a << r)) { d = (uint16_t)a; rdiv = r; break; }    
+      }    
+    }    
+  }    
+  if (!d) {    
+    Serial.println("[PLL-T] FAIL: нет целого делителя — VCO вне диапазона");    
+    return false;    
+  }    
+  uint32_t d_eff = (uint32_t)d << rdiv;        // полный делитель MS0    
   
-  const uint64_t XT = SI_XTAL_HZ * 1000ULL;  
-  uint8_t tmp[SI_GRID_MAX][8];  
-  for (uint8_t i = 0; i < n; i++) {  
-    uint64_t vt = freqs_mHz[i] * d;                    // целевой VCO, мГц  
+  const uint64_t XT = SI_XTAL_HZ * 1000ULL;    
+  uint8_t tmp[SI_GRID_MAX][8];    
+  for (uint8_t i = 0; i < n; i++) {    
+    uint64_t vt = freqs_mHz[i] * d_eff;                // целевой VCO, мГц    
     uint64_t pa = vt / XT;  
     uint64_t pb = ((vt % XT) * SI_DENOM + XT / 2) / XT;  
     if (pb >= SI_DENOM) { ++pa; pb = 0; }  
@@ -538,18 +575,20 @@ static bool si5351_prepare_grid_pll(const uint64_t* freqs_mHz, uint8_t n) {
     // Фактическая частота тона: XT*(pa+pb/c)/d — для контроля ошибки  
     uint64_t vco = (pa * SI_DENOM + pb) * XT / SI_DENOM;    
     s_grid_vco_mHz[i] = vco;            // фактический VCO тона — для тени    
-    uint64_t fa = vco / d;    
-    long err = (long)(fa > freqs_mHz[i] ? fa - freqs_mHz[i]  
-                                        : freqs_mHz[i] - fa);  
-    Serial.printf("[PLL-T] tone%u f=%llu Hz d=%u PLLA a=%llu b=%llu err=%ld mHz\n",  
-                  i, (unsigned long long)(freqs_mHz[i] / 1000ULL), d,  
-                  (unsigned long long)pa, (unsigned long long)pb, err);  
-  }  
-  
-  // MS0 = целый d — пишем один раз на всю посылку  
-  uint8_t ms[8];  
-  si_pack_div(d, 0, 1, ms);  
-  ms[2] &= ~0x0C;                       // снять DIVBY4  
+    uint64_t fa = vco / d_eff;      
+    long err = (long)(fa > freqs_mHz[i] ? fa - freqs_mHz[i]    
+                                        : freqs_mHz[i] - fa);    
+    Serial.printf("[PLL-T] tone%u f=%llu Hz d=%lu%s PLLA a=%llu b=%llu err=%ld mHz\n",    
+                  i, (unsigned long long)(freqs_mHz[i] / 1000ULL),    
+                  (unsigned long)d_eff, rdiv ? " (R)" : "",    
+                  (unsigned long long)pa, (unsigned long long)pb, err);    
+  }    
+    
+  // MS0 = целый d (+ R-divider в битах [6:4] регистра 44) — на всю посылку    
+  uint8_t ms[8];    
+  si_pack_div(d, 0, 1, ms);    
+  ms[2] &= ~0x0C;                       // снять DIVBY4    
+  ms[2] |= (rdiv & 0x07) << 4;          // R-divider ÷2^r (0 при rdiv=0)    
   if (!si_write_burst(SI_REG_MS0_P1, ms, 8)) return false;  
   // CLK0_CTRL: fractional (0x0F) — без MSx_INT, чтобы не метать режим  
   if (s_clk_ctrl[0] != 0x0F || s_divby4[0]) {  
@@ -560,16 +599,32 @@ static bool si5351_prepare_grid_pll(const uint64_t* freqs_mHz, uint8_t n) {
     s_divby4[0] = false;  
   }  
   
-  memcpy(s_grid_regs, tmp, sizeof(tmp));  
-  s_grid_n = n;  
-  s_grid_pll = true;  
-  s_grid_div = d;  
-  Serial.printf("[PLL-T] grid: n=%u d=%u — переключение через PLLA\n", n, d);  
-  return true;  
-}  
+  // Первичная установка PLLA на VCO первого тона — С reset: скачок от  
+  // прежнего VCO может быть большим (875→592 МГц), без reset петля  
+  // не дотянет. Дальнейшие тоны — без reset (скачки ~200 кГц).  
+  if (!si_write_burst(SI_REG_MSNA_P1, tmp[0], 8)) return false;  
+  if (!si_write(SI_REG_PLL_RESET, 0xA0)) return false;  
+  delayMicroseconds(500);  
+  if (!si_pll_wait_lock("pll-t")) return false;  
+  memcpy(s_pll_regs, tmp[0], 8);  
+  s_vco_mHz = s_grid_vco_mHz[0];  
+  
+  memcpy(s_grid_regs, tmp, sizeof(tmp));      
+  s_grid_n = n;      
+  s_grid_pll = true;      
+  s_grid_div = d;      
+  s_grid_rdiv = rdiv;    
+  Serial.printf("[PLL-T] grid: n=%u d=%lu rdiv=%u — переключение через PLLA\n",    
+                n, (unsigned long)d_eff, rdiv);    
+  return true;    
+}    
 
-bool si5351_prepare_grid(const uint64_t* freqs_mHz, uint8_t n) {        
-  if (n > SI_GRID_MAX || n == 0 || !s_present) return false;        
+bool si5351_prepare_grid(const uint64_t* freqs_mHz, uint8_t n) {          
+  if (n > SI_GRID_MAX || n == 0 || !s_present) return false;          
+  if (rt.state == ST_TX_ACTIVE) {    
+    Serial.println("[GRID] FAIL: TX active — сначала TXSTOP");    
+    return false;    
+  }    
   // Sanity: freqs_mHz должны быть в мГц. <4 кГц — вероятно, пришли Гц.    
   for (uint8_t i = 0; i < n; i++)    
     if (freqs_mHz[i] < 4000000ULL) {    
@@ -586,13 +641,22 @@ bool si5351_prepare_grid(const uint64_t* freqs_mHz, uint8_t n) {
                     (unsigned long long)(SI_PLL_MAX_HZ / 6));    
       return false;    
     }    
-  si_bus_claim();    
-  s_grid_n = 0;   // кэш невалиден сразу: при отказе ниже set_freq не    
-                  // возьмёт тоны, рассчитанные под прежний VCO    
-  s_grid_pll = false;  
-  // Проход 1: допуск 0.5 Гц. Проход 2: 5 Гц — на УКВ ошибка округления        
-  // PLLA (~±0.6 Гц на тон) не давала ни одному кандидату пройти.      
-  if (!si5351_tune_pll(freqs_mHz, n, 500)) {      
+  si_bus_claim();      
+  s_grid_n = 0;   // кэш невалиден сразу: при отказе ниже set_freq не      
+                  // возьмёт тоны, рассчитанные под прежний VCO      
+  s_grid_pll = false;    
+  s_grid_rdiv = 0;    
+  // КВ (<=30 МГц): предпочтителен integer-MS режим (refs/UR5FFR) —    
+  // целый делитель MS0 без спуров, тоны через PLLA. Не вышло —    
+  // классический путь tune_pll с дробным MS (a>=8).    
+  if (freqs_mHz[n - 1] <= 30000000000ULL) {          // 30 МГц в мГц    
+    if (si5351_prepare_grid_pll(freqs_mHz, n)) return true;    
+    Serial.println("[PLL-T] integer-MS failed, fallback to tune_pll");    
+    s_grid_pll = false;    
+  }    
+  // Проход 1: допуск 0.5 Гц. Проход 2: 5 Гц — на УКВ ошибка округления          
+  // PLLA (~±0.6 Гц на тон) не давала ни одному кандидату пройти.        
+  if (!si5351_tune_pll(freqs_mHz, n, 500)) {        
     Serial.println("[PLL] pass1 tol=500 failed, retry tol=5000");      
     if (!si5351_tune_pll(freqs_mHz, n, 5000)) {  
       // Обычная сетка невозможна (дробный MS при a<8 — шум, измерено).  
@@ -654,11 +718,19 @@ bool si5351_set_freq_mHz(uint64_t freq_mHz) {
     s_vco_mHz = s_grid_vco_mHz[idx];  
     return true;  
   }  
-  if (!regs) {    
-    if (!si5351_calc_multisynth(freq_mHz, tmp)) return false;    
-    tmp[2] &= ~0x0C;                   // снять DIVBY4 после CARRIER >146 МГц    
-    regs = tmp;    
-  }    
+  if (!regs) {      
+    // В TX промах кэша = сетка стёрта из-под автомата (CARRIER/power_on  
+    // во время посылки). Пересчёт на месте под текущий VCO дал бы тон  
+    // не той сетки — честный отказ с диагностикой вместо мусора в эфире.  
+    if (rt.state == ST_TX_ACTIVE) {    
+      Serial.printf("[MS] FAIL: tone %llu Hz вне сетки (кэш стёрт в TX)\n",    
+                    (unsigned long long)(freq_mHz / 1000ULL));    
+      return false;    
+    }    
+    if (!si5351_calc_multisynth(freq_mHz, tmp)) return false;      
+    tmp[2] &= ~0x0C;                   // снять DIVBY4 после CARRIER >146 МГц      
+    regs = tmp;      
+  }      
   // После DIVBY4-CARRIER на CLK0: снять режим и вернуть fractional.    
   // PDN-цикл сбрасывает залипшее состояние multisynth.    
   if (s_divby4[0]) {      
@@ -745,9 +817,17 @@ void si5351_power_on() {
 // Тестовая несущая на CLK0..CLK2 (команда CARRIER)    
 // Регистры Si5351A: OEB=3, CLKx_CTRL=16+clk, MSx база=42+8*clk    
 // ----------------------------------------------------------------------------    
-bool si5351_carrier(uint8_t clk, uint64_t freq_mHz, bool on) {        
-  if (clk > 2 || !s_present || !s_wire) return false;        
-  si_bus_claim();      
+bool si5351_carrier(uint8_t clk, uint64_t freq_mHz, bool on) {          
+  if (clk > 2 || !s_present || !s_wire) return false;          
+  // CARRIER перестраивает PLLA и стирает кэш сетки (s_grid_n=0,  
+  // s_grid_pll=false). При активном JTTY автомат продолжает слать  
+  // set_freq со старыми тонами → каждый вызов FAIL → цикл TX_ABORT  
+  // вплоть до watchdog. Отказ — дешевле, чем рассинхрон.  
+  if (rt.state == ST_TX_ACTIVE) {    
+    Serial.println("[CARR] FAIL: TX active — сначала TXSTOP");    
+    return false;    
+  }    
+  si_bus_claim();        
         
   // OEB не читаем из чипа — requestFrom на разделённой шине виснет; по тени      
   if (!on) {             
