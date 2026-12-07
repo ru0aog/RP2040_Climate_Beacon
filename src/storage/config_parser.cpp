@@ -226,7 +226,7 @@ void fm_default_tx_txt(uint8_t* buf, uint32_t* out_len) {
     "; МОДА: JTTY | RTTY | RSID(код в ПАРАМ, напр. 39=RTTY-45)\r\n"    
     "[CALL]=N0CALL\r\n"    
     "[QTH]=XX00XX\r\n"    
-    "[TASK_00]=JTTY,DAILY,00:00,23:59,60,14097000\r\n");    
+    "[TASK_00]=JTTY,DAILY,00:00,23:59,60,3600000\r\n");
 }  
   
 void fm_default_readme_txt(uint8_t* buf, uint32_t* out_len) {  

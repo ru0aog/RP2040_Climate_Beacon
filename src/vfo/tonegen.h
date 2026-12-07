@@ -155,3 +155,5 @@ void tonegen_clk_boost_arm(void);
 void tonegen_clk_boost_enter(unsigned int target_freq_hz);  
 void tonegen_clk_boost_exit(void);
 
+/** Одна итерация дизера — вызывать из loop1() на Core 1 каждый цикл. */    
+void tg_poll(void);    

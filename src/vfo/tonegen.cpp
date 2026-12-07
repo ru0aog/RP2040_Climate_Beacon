@@ -69,7 +69,7 @@ void __not_in_flash_func(tonegen_dither_reset)(void);
 static TgToneParams calculate_raw_params_mhz(uint64_t clk_sys_hz, uint64_t mhz_target);  
 TgPllConfig tonegen_find_optimal_pll(unsigned int target_frequency_hz, uint64_t max_clk_limit);  
 static uint64_t tg_pll_metric_verbose(uint64_t clk_sys_hz, uint64_t target_mhz, MetricBreakdown *b, TgToneParams *out = nullptr);  
-static void __not_in_flash_func(tg_core1_entry)();  
+// tg_poll объявлен в tonegen.h — вызывается из loop1() на Core 1    
 static float frac_spur_level_db(uint16_t pio_int, uint8_t pio_frac);  
 static uint64_t frac_spur_min_off_hz(uint16_t pio_int, uint8_t pio_frac,  
                                      uint64_t clk_sys_hz);  
@@ -412,10 +412,10 @@ void tonegen_clk_boost_enter(unsigned int target_freq_hz) {
         return;  
     }  
   
-    // 3. Остановка Core 1 — PLL-переключение рвёт тактирование  
-    multicore_reset_core1();  
-    busy_wait_us(100);  
-    cached_base_freq_hz = target_freq_hz;  
+    // 3. Стоп-флаг дизера — PLL-переключение рвёт тактирование    
+    tg_running = false;    
+    busy_wait_us(100);    
+    cached_base_freq_hz = target_freq_hz;    
   
     // 4. Напряжение: профиль поиска с подстраховкой таблицей  
     uint32_t vsel = opt.vsel;  
@@ -433,10 +433,10 @@ void tonegen_clk_boost_enter(unsigned int target_freq_hz) {
   
     tg_pll_overclock = opt;       // активный профиль сеанса  
   
-    if (tg_engine == TONEGEN_ENGINE_DITHER) {  
-        multicore_launch_core1(tg_core1_entry);  
-        tg_running = true;  
-    }  
+    if (tg_engine == TONEGEN_ENGINE_DITHER) {    
+        tone_changed = true;    
+        tg_running = true;    
+    }    
   
     uint32_t vco_print_mhz = (uint32_t)(((uint64_t)opt.fbdiv * tg_calibrated_xosc_hz()) / (1000000ULL * opt.refdiv));  
   
@@ -508,105 +508,92 @@ static inline __attribute__((always_inline)) uint32_t __not_in_flash_func(tg_xor
     return x;  
 }  
   
-/**  
- * @brief Точка входа второго ядра (Core 1): бесконечный горячий цикл дизеринга.  
- *        Полный перенос vfo_core1_entry: MASH-1 / MASH-1-1 по маске,  
- *        TPDF FRAC-дизер, RPDF на целую часть шага.  
- */  
-static void __not_in_flash_func(tg_core1_entry)() {  
-    // Локальные резидентные копии параметров тона  
-    int32_t  l_step  = 0;  
-    int32_t  l_int   = 8;  
-    int32_t  l_frac  = 0;  
-    uint32_t l_dmask = 0;  
-  
-    // Состояние накопителей  
-    uint32_t loc_acc1 = 0;  
-    uint32_t loc_acc2 = 0;  
-    uint32_t loc_m2_carry_prev = 0;  
-    uint32_t loc_rand_state = xorshift_state;  
-  
-    // Прямой указатель на регистр SM PIO  
-    volatile uint32_t *clkdiv_reg = &tg_pio->sm[tg_sm].clkdiv;  
-  
-    const uint32_t poll_mask = (1u << 6) - 1u;  
-    uint32_t poll_cnt = 0;  
-  
-    while (true) {    
-        // Разряженный опрос флага обмена данными (внутри лога)    
-        if ((poll_cnt & poll_mask) == 0u) {    
-            // Парковка Core 1: loop1() не выполняется, пока крутится дизер,    
-            // поэтому протокол обслуживаем здесь. Внутри: stop-hook,    
-            // IRQ off, core1_parked, спин до снятия req, start-hook.    
-            // На время парковки clkdiv не обновляется — PIO держит    
-            // последний тюнинг, несущая остаётся стабильной.    
-            core_sync_core1_poll();    
-            if (__builtin_expect(tone_changed, 0)) {    
-                uint32_t save = spin_lock_blocking(tg_spin_lock);  
-                l_step  = (int32_t)dds_step;  
-                l_int   = (int32_t)target_pio_int;  
-                l_frac  = (int32_t)target_pio_frac8;  
-                l_dmask = tg_frac_dither_mask;  
-                if (dither_reset_pending) {  
-                    // Полный сброс: только при инициализации/перестройке  
-                    loc_acc1 = 0;  
-                    loc_acc2 = 0;  
-                    loc_m2_carry_prev = 0;  
-                    loc_rand_state = xorshift_state;  
-                    dither_reset_pending = false;  
-                }  
-                // При обычной смене тона аккумуляторы сохраняются — фаза не прыгает.  
-                tone_changed = false;  
-                spin_unlock(tg_spin_lock, save);  
-            }  
-        }  
-        poll_cnt++;  
-  
-        // === 1. ГПСЧ XORSHIFT32 ===  
-        loc_rand_state ^= loc_rand_state << 13;  
-        loc_rand_state ^= loc_rand_state >> 17;  
-        loc_rand_state ^= loc_rand_state << 5;  
-  
-        // === 2. ДИЗЕРИНГ ЦЕЛОЙ ЧАСТИ ШАГА (4 бита RPDF) ===  
-        int32_t r_bits = (int32_t)(loc_rand_state & 0x0Fu);  
-        int32_t step = l_step + ((r_bits << 1) - 15);  
-  
-        int32_t total_correction = 0;  
-  
-        // === 3. АВТОНОМНОЕ ПЕРЕКЛЮЧЕНИЕ ПОРЯДКА MASH ===  
-        if (l_dmask == 0u) {  
-            // ВЧ-РЕЖИМ: Однокаскадный жёсткий MASH-1 (0 или +1)  
-            uint32_t old_acc = loc_acc1;  
-            loc_acc1 += (uint32_t)step;  
-            total_correction = (loc_acc1 < old_acc);  
-        } else {  
-            // НЧ-РЕЖИМ: Каскадный прецизионный MASH-1-1  
-            uint32_t carry1 = __builtin_add_overflow(loc_acc1, (uint32_t)step, &loc_acc1) ? 1u : 0u;  
-            uint32_t carry2 = __builtin_add_overflow(loc_acc2, loc_acc1, &loc_acc2) ? 1u : 0u;  
-  
-            total_correction = (int32_t)carry1 + (int32_t)carry2 - (int32_t)loc_m2_carry_prev;  
-            loc_m2_carry_prev = carry2;  
-        }  
-  
-        // === 4. СБОРКА ТЕКУЩЕЙ ФРАКЦИИ ===  
-        int32_t current_frac = l_frac + total_correction;  
-        int32_t current_int  = l_int;  
-  
-        // === 5. МАТЕМАТИЧЕСКИЙ ТРЕУГОЛЬНЫЙ TPDF ФРАК-ДИЗЕР ===  
-        if (l_dmask != 0u) {  
-            uint32_t r1 = (loc_rand_state >> 8)  & l_dmask;  
-            uint32_t r2 = (loc_rand_state >> 16) & l_dmask;  
-            current_frac += (int32_t)(r1 + r2) - (int32_t)l_dmask;  
-        }  
-  
-        // Выравнивание знака и переноса фракции (current_frac >> 8)  
-        current_int  += (current_frac >> 8);  
-        current_frac &= 0xFF;  
-  
-        // Финальная запись конфигурационного слова в регистр clkdiv PIO  
-        *clkdiv_reg = ((uint32_t)current_int << 16) | ((uint32_t)current_frac << 8);  
-    }  
-}  
+/**    
+ * @brief Одна итерация дизер-конвейера — вызывается из loop1() на Core 1    
+ *        рядом с core_sync_core1_poll() (паттерн soft_tx_poll radiomodem).    
+ *        Состояние — static: накопители MASH и ГПСЧ живут между вызовами.    
+ *        Парковку обслуживает loop1(), здесь её нет.    
+ */    
+void __not_in_flash_func(tg_poll)(void) {    
+    if (!tg_running) return;    
+    
+    // Резидентные копии параметров тона и состояние накопителей    
+    static int32_t  l_step  = 0;    
+    static int32_t  l_int   = 8;    
+    static int32_t  l_frac  = 0;    
+    static uint32_t l_dmask = 0;    
+    static uint32_t loc_acc1 = 0;    
+    static uint32_t loc_acc2 = 0;    
+    static uint32_t loc_m2_carry_prev = 0;    
+    static uint32_t loc_rand_state = TG_RAND_SEED_INIT;    
+    static volatile uint32_t *clkdiv_reg = nullptr;    
+    static uint32_t poll_cnt = 0;    
+    
+    if (clkdiv_reg == nullptr) {    
+        clkdiv_reg = &tg_pio->sm[tg_sm].clkdiv;    
+        loc_rand_state = xorshift_state;    
+    }    
+    
+    // Разряженный опрос флага обмена данными    
+    if ((poll_cnt & ((1u << 6) - 1u)) == 0u) {    
+        if (__builtin_expect(tone_changed, 0)) {    
+            uint32_t save = spin_lock_blocking(tg_spin_lock);    
+            l_step  = (int32_t)dds_step;    
+            l_int   = (int32_t)target_pio_int;    
+            l_frac  = (int32_t)target_pio_frac8;    
+            l_dmask = tg_frac_dither_mask;    
+            if (dither_reset_pending) {    
+                loc_acc1 = 0;    
+                loc_acc2 = 0;    
+                loc_m2_carry_prev = 0;    
+                loc_rand_state = xorshift_state;    
+                dither_reset_pending = false;    
+            }    
+            tone_changed = false;    
+            spin_unlock(tg_spin_lock, save);    
+        }    
+    }    
+    poll_cnt++;    
+    
+    // === 1. ГПСЧ XORSHIFT32 ===    
+    loc_rand_state ^= loc_rand_state << 13;    
+    loc_rand_state ^= loc_rand_state >> 17;    
+    loc_rand_state ^= loc_rand_state << 5;    
+    
+    // === 2. ДИЗЕРИНГ ЦЕЛОЙ ЧАСТИ ШАГА (4 бита RPDF) ===    
+    int32_t r_bits = (int32_t)(loc_rand_state & 0x0Fu);    
+    int32_t step = l_step + ((r_bits << 1) - 15);    
+    
+    int32_t total_correction = 0;    
+    
+    // === 3. АВТОНОМНОЕ ПЕРЕКЛЮЧЕНИЕ ПОРЯДКА MASH ===    
+    if (l_dmask == 0u) {    
+        uint32_t old_acc = loc_acc1;    
+        loc_acc1 += (uint32_t)step;    
+        total_correction = (loc_acc1 < old_acc);    
+    } else {    
+        uint32_t carry1 = __builtin_add_overflow(loc_acc1, (uint32_t)step, &loc_acc1) ? 1u : 0u;    
+        uint32_t carry2 = __builtin_add_overflow(loc_acc2, loc_acc1, &loc_acc2) ? 1u : 0u;    
+        total_correction = (int32_t)carry1 + (int32_t)carry2 - (int32_t)loc_m2_carry_prev;    
+        loc_m2_carry_prev = carry2;    
+    }    
+    
+    // === 4. СБОРКА ТЕКУЩЕЙ ФРАКЦИИ ===    
+    int32_t current_frac = l_frac + total_correction;    
+    int32_t current_int  = l_int;    
+    
+    // === 5. TPDF FRAC-ДИЗЕР ===    
+    if (l_dmask != 0u) {    
+        uint32_t r1 = (loc_rand_state >> 8)  & l_dmask;    
+        uint32_t r2 = (loc_rand_state >> 16) & l_dmask;    
+        current_frac += (int32_t)(r1 + r2) - (int32_t)l_dmask;    
+    }    
+    
+    current_int  += (current_frac >> 8);    
+    current_frac &= 0xFF;    
+    
+    *clkdiv_reg = ((uint32_t)current_int << 16) | ((uint32_t)current_frac << 8);    
+}    
   
 // Минимальное КОЛЬЦЕВОЕ расстояние dds_step до якорей k/8 (единицы 2^-32).  
 // Якоря: k * 2^29, k = 0..7. Максимум результата = 2^28.  
@@ -1153,16 +1140,14 @@ bool tonegen_init(uint8_t pin, uint32_t base_hz, double step_hz,
     tg_ntones = ntones;  
     tg_engine = engine;  
   
-    cached_base_freq_hz = base_hz;  
-    cached_step_hz      = step_hz;  
-  
-    // Жёсткий перезапуск изолированного ядра перед изменением таблиц тонов  
-    if (tg_running) {  
-        multicore_reset_core1();  
-        tg_running = false;  
-    }  
-  
-    // Глушим выход ДО передёргивания PLL: работающий SM во время  
+    cached_base_freq_hz = base_hz;    
+    cached_step_hz      = step_hz;    
+    
+    // Ядро не трогаем: дизер крутится в loop1() через tg_poll(),    
+    // смену таблицы он подхватит по флагу tone_changed.    
+    tg_running = false;   // стоп-флаг на время перестройки    
+    
+    // Глушим выход ДО передёргивания PLL: работающий SM во время    
     // перезахвата PLL выплюнул бы меандр на съезжающей частоте.  
     if (tg_prog_loaded) {  
         pio_sm_set_enabled(tg_pio, tg_sm, false);  
@@ -1177,40 +1162,33 @@ bool tonegen_init(uint8_t pin, uint32_t base_hz, double step_hz,
         tg_spin_lock = spin_lock_init(lock_id);  
     }  
   
-    // Верхний лимит автотюна: аргумент вызова или паспорт  
-    uint64_t limit = (clk_limit_hz != 0) ? (uint64_t)clk_limit_hz  
-                                         : tg_effective_clk_max();  
-    if (limit > TG_CLK_SYS_MAX_HZ) limit = TG_CLK_SYS_MAX_HZ;  
-  
-    TgPllConfig target_pll;  
-  
-    // ========================================================================  
-    // АРХИТЕКТУРНЫЙ АРБИТРАЖ ЧАСТОТЫ ШИНЫ  
-    // Честный сквозной автотюн при каждом старте (без эффекта памяти)  
-    // ========================================================================  
-    if (tg_clk_boosted) {  
-        // Если активирован BOOST — матричный поиск ЛУЧШЕЙ частоты PLL  
-        // строго под целевую частоту в пределах стабильного потолка  
-        target_pll = tonegen_find_optimal_pll(base_hz, limit);  
-        tg_pll_overclock = target_pll;  
-    } else {  
-        // Буст спит — штатный автотюн в пределах переданного лимита  
-        target_pll = tonegen_find_optimal_pll(base_hz,  
-                                              (clk_limit_hz != 0) ? limit  
-                                                                  : TG_CLK_SYS_NOMINAL_HZ);  
-    }  
-  
-    // Безопасное рантайм-напряжение ядра (VREG)  
-    uint32_t selected_vsel = target_pll.vsel;  
-    if (selected_vsel == 0 || selected_vsel < (uint32_t)VREG_VOLTAGE_1_10) {  
-        selected_vsel = (target_pll.clk_sys_hz > TG_CLK_SYS_NOMINAL_HZ)  
-                        ? (uint32_t)vsel_for(target_pll.clk_sys_hz)  
-                        : (uint32_t)VREG_VOLTAGE_DEFAULT;  
-    }  
-  
-    // Физически прошиваем делители в регистры PLL RP2040  
-    // (обновит и физическую частоту, и current_clk_sys_hz!)  
-    tg_set_clk_sys(target_pll, selected_vsel);  
+    TgPllConfig target_pll = tg_pll_nominal;   // для диагностики ниже    
+    
+    // ========================================================================    
+    // АРХИТЕКТУРНЫЙ АРБИТРАЖ ЧАСТОТЫ ШИНЫ    
+    // ========================================================================    
+    if (tg_clk_boosted) {    
+        // BOOST: матричный поиск лучшей частоты PLL под целевую сетку    
+        uint64_t limit = (clk_limit_hz != 0) ? (uint64_t)clk_limit_hz    
+                                             : tg_effective_clk_max();    
+        if (limit > TG_CLK_SYS_MAX_HZ) limit = TG_CLK_SYS_MAX_HZ;    
+    
+        target_pll = tonegen_find_optimal_pll(base_hz, limit);    
+        tg_pll_overclock = target_pll;    
+    
+        uint32_t selected_vsel = target_pll.vsel;    
+        if (selected_vsel == 0 || selected_vsel < (uint32_t)VREG_VOLTAGE_1_10) {    
+            selected_vsel = (target_pll.clk_sys_hz > TG_CLK_SYS_NOMINAL_HZ)    
+                            ? (uint32_t)vsel_for(target_pll.clk_sys_hz)    
+                            : (uint32_t)VREG_VOLTAGE_DEFAULT;    
+        }    
+        tg_set_clk_sys(target_pll, selected_vsel);    
+    } else {    
+        // Без boost: clk_sys НЕ трогаем — перепрограммирование pll_sys    
+        // роняет USB-CDC (clk_usb зависит от общего домена) и даёт рестарт.    
+        // Таблица тонов считается от фактической частоты шины.    
+        current_clk_sys_hz = clock_get_hz(clk_sys);    
+    }    
   
     if (tg_clk_boosted) {  
         tg_pll_overclock = target_pll;  
@@ -1276,17 +1254,48 @@ bool tonegen_init(uint8_t pin, uint32_t base_hz, double step_hz,
     Serial.printf("-------------------------------\n");  
 #endif  
   
-    // Безопасный атомарный пуск высокоскоростного дизер-конвейера на Core 1  
-    if (tg_engine == TONEGEN_ENGINE_DITHER) {  
-        tone_changed = true;  
-        multicore_launch_core1(tg_core1_entry);  
-        tg_running = true;  
-    } else {  
-        // SIMPLE: одно ядро — пишем clkdiv напрямую  
-        uint32_t save = spin_lock_blocking(tg_spin_lock);  
-        uint32_t div_q8 = (tg_tones[0].pio_int << 8) | tg_tones[0].pio_frac;  
-        spin_unlock(tg_spin_lock, save);  
-        tg_pio->sm[tg_sm].clkdiv = div_q8 << 8;  
+    // Пуск дизер-конвейера: loop1() на Core 1 крутит tg_poll()      
+    if (tg_engine == TONEGEN_ENGINE_DITHER) {      
+        tone_changed = true;      
+        tg_running = true;      
+    } else {      
+        // SIMPLE: одно ядро — пишем clkdiv напрямую    
+        uint32_t save = spin_lock_blocking(tg_spin_lock);    
+        uint32_t div_q8 = (tg_tones[0].pio_int << 8) | tg_tones[0].pio_frac;    
+        spin_unlock(tg_spin_lock, save);    
+        tg_pio->sm[tg_sm].clkdiv = div_q8 << 8;    
+    }    
+    
+    // ---- Диагностика подобранной конфигурации ----  
+    // newlib-nano: %f и %llu не печатаются — только целые.  
+    Serial.printf("[TG] init: pin=%u ntones=%u engine=%u clk_sys=%lu Hz%s\n",  
+                  tg_pin, tg_ntones, (unsigned)tg_engine,  
+                  (unsigned long)current_clk_sys_hz,  
+                  tg_clk_boosted ? " (boost)" : " (nominal)");  
+    if (tg_clk_boosted) {  
+        uint32_t vco_hz = (uint32_t)((uint64_t)target_pll.fbdiv  
+                          * tg_calibrated_xosc_hz() / target_pll.refdiv);  
+        Serial.printf("[TG] pll: refdiv=%lu fbdiv=%lu p1=%lu p2=%lu vco=%lu Hz\n",  
+                      (unsigned long)target_pll.refdiv,  
+                      (unsigned long)target_pll.fbdiv,  
+                      (unsigned long)target_pll.p1,  
+                      (unsigned long)target_pll.p2,  
+                      (unsigned long)vco_hz);  
+    }  
+    Serial.printf("[TG] base=%lu Hz step=%lu.%02lu Hz dither_mask=0x%02lX\n",  
+                  (unsigned long)cached_base_freq_hz,  
+                  (unsigned long)cached_step_hz,  
+                  (unsigned long)(cached_step_hz * 100.0) % 100UL,  
+                  (unsigned long)tg_frac_dither_mask);  
+    for (uint8_t i = 0; i < tg_ntones; i++) {  
+        double f = tonegen_actual_hz(i);  
+        Serial.printf("[TG] tone%u: pio_int=%u pio_frac=%u dds_step=0x%08lX -> %lu.%03lu Hz\n",  
+                      i,  
+                      (unsigned)tg_tones[i].pio_int,  
+                      (unsigned)tg_tones[i].pio_frac,  
+                      (unsigned long)tg_tones[i].dds_step,  
+                      (unsigned long)f,  
+                      (unsigned long)((f - (double)(unsigned long)f) * 1000.0));  
     }  
     return true;  
 }  
@@ -1385,11 +1394,8 @@ double tonegen_actual_hz(uint8_t tone_index) {
 }  
   
 /** @brief Освобождение PIO SM и ядра 1. */  
-void tonegen_deinit(void) {  
-    if (tg_running) {  
-        multicore_reset_core1();  
-        tg_running = false;  
-    }  
+void tonegen_deinit(void) {    
+    tg_running = false;   // tg_poll() в loop1() выйдет по флагу    
     if (tg_prog_loaded) {  
         pio_sm_set_enabled(tg_pio, tg_sm, false);  
         pio_sm_set_consecutive_pindirs(tg_pio, tg_sm, tg_pin, 1, false);  
