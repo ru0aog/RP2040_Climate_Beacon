@@ -459,8 +459,11 @@ static inline __attribute__((always_inline)) uint32_t __not_in_flash_func(tg_xor
  *        Парковку обслуживает loop1(), здесь её нет.    
  */    
 void __not_in_flash_func(tg_poll)(void) {    
-    if (!tg_running) return;    
-    
+    if (!tg_running) {  
+        sleep_ms(1);   // IDLE: ядро 1 спит, не гоняет шину — помехи 10–30 МГц  
+        return;  
+    } 
+   
     // Резидентные копии параметров тона и состояние накопителей    
     static int32_t  l_step  = 0;    
     static int32_t  l_int   = 8;    
