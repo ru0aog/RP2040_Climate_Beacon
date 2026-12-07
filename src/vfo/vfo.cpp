@@ -113,11 +113,14 @@ bool vfo_fallback() {
   if (alt == VFO_BACKEND_SI5351 && device_SI[0] != 1) alt = VFO_BACKEND_DDS;  
   if (alt == s_active) return false;  
   
-  if (s_eng) s_eng->stop();  
-  s_keyed = false;  
-  s_eng = nullptr;  
-  s_active = VFO_BACKEND_NONE;  
-  rt.vfo_ready = false;  
+  if (s_eng) s_eng->stop();    
+  // Уходим с DDS — снять boost clk_sys (no-op, если бэкенд не DDS    
+  // или boost не поднимался)    
+  if (s_active == VFO_BACKEND_DDS) vfo_dds_release();    
+  s_keyed = false;    
+  s_eng = nullptr;    
+  s_active = VFO_BACKEND_NONE;    
+  rt.vfo_ready = false;    
   
   if (try_backend(alt)) {  
     diag_event(EV_VFO_SWITCH, alt);  

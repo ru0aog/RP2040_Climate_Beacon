@@ -174,10 +174,6 @@ static void __not_in_flash_func(tg_set_clk_sys)(const TgPllConfig& cfg_in, uint3
   
     // p1=1 недокументированно делит пополам на VCO < ~2.8 ГГц — отклоняем  
     if (cfg.p1 < 2) {  
-#if TG_PLL_DEBUG  
-        Serial.printf("[PLL] REJECT: p1=%lu forbidden — fallback nominal\n",  
-                    (unsigned long)cfg.p1);  
-#endif  
         cfg = tg_pll_nominal;  
     }  
   
@@ -201,13 +197,6 @@ static void __not_in_flash_func(tg_set_clk_sys)(const TgPllConfig& cfg_in, uint3
     // целочисленное деление pll_init даст ровно cfg.fbdiv.  
     uint64_t ref_hz = ((uint64_t)tg_calibrated_xosc_hz() + cfg.refdiv - 1u) / cfg.refdiv;  
     uint32_t vco_nominal_hz = (uint32_t)(ref_hz * (uint64_t)cfg.fbdiv);  
-  
-#if PLL_RUNTIME_DEBUG  
-    Serial.printf("[PLL] pre: CS=0x%08lX refdiv_hw=%lu XOSC=%lu kHz\n",  
-                  (unsigned long)pll_sys_hw->cs,  
-                  (unsigned long)(pll_sys_hw->cs & PLL_CS_REFDIV_BITS),  
-                  (unsigned long)frequency_count_khz(CLOCKS_FC0_SRC_VALUE_XOSC_CLKSRC));  
-#endif  
   
     uint32_t cs_pre  = pll_sys_hw->cs;  
   
@@ -238,16 +227,6 @@ static void __not_in_flash_func(tg_set_clk_sys)(const TgPllConfig& cfg_in, uint3
   
     restore_interrupts(ints_status);  
   
-#if PLL_RUNTIME_DEBUG  
-    Serial.printf("[PLL] pre: CS=0x%08lX refdiv_hw=%lu\n",  
-                  (unsigned long)cs_pre,  
-                  (unsigned long)(cs_pre & PLL_CS_REFDIV_BITS));  
-    busy_wait_us(20);  
-    uint32_t post_khz = frequency_count_khz(CLOCKS_FC0_SRC_VALUE_CLK_SYS);  
-    Serial.printf("[PLL] post-switch clk=%u kHz (expect=%u kHz)\n",  
-                  (unsigned)post_khz, (unsigned)(cfg.clk_sys_hz / 1000u));  
-#endif  
-  
     // --- Самопроверка: при промахе повторяем ВЕСЬ цикл переключения ---  
     bool locked_ok = false;  
     uint32_t meas_khz = 0;  
@@ -261,10 +240,6 @@ static void __not_in_flash_func(tg_set_clk_sys)(const TgPllConfig& cfg_in, uint3
             locked_ok = true;  
             break;  
         }  
-#if PLL_RUNTIME_DEBUG  
-        Serial.printf("[PLL] MISMATCH: meas=%u kHz expect=%u kHz — retry %d\n",  
-                      (unsigned)meas_khz, (unsigned)expect_khz, attempt);  
-#endif  
         // полный ре-секвенс: назад на XOSC, переинициализация PLL, вперёд  
         uint32_t ints2 = save_and_disable_interrupts();  
         clock_configure(clk_sys,  
@@ -274,14 +249,6 @@ static void __not_in_flash_func(tg_set_clk_sys)(const TgPllConfig& cfg_in, uint3
         pll_init(pll_sys, cfg.refdiv, vco_nominal_hz, cfg.p1, cfg.p2);  
         timeout = 20000;  
         while (!(pll_sys_hw->cs & PLL_CS_LOCK_BITS) && --timeout);  
-#if TG_PLL_DEBUG  
-        Serial.printf("[PLL] retry-dbg: LOCK=%d CS=0x%08lX FB=%lu PRIM=0x%08lX meas=%u kHz\n",  
-                      (int)(pll_sys_hw->cs & PLL_CS_LOCK_BITS ? 1 : 0),  
-                      (unsigned long)pll_sys_hw->cs,  
-                      (unsigned long)pll_sys_hw->fbdiv_int,  
-                      (unsigned long)pll_sys_hw->prim,  
-                      (unsigned)meas_khz);  
-#endif  
         clock_configure(clk_sys,  
                         CLOCKS_CLK_SYS_CTRL_SRC_VALUE_CLKSRC_CLK_SYS_AUX,  
                         CLOCKS_CLK_SYS_CTRL_AUXSRC_VALUE_CLKSRC_PLL_SYS,  
@@ -289,19 +256,10 @@ static void __not_in_flash_func(tg_set_clk_sys)(const TgPllConfig& cfg_in, uint3
         restore_interrupts(ints2);  
     }  
     uint32_t meas_khz_final = meas_khz;  
-#if PLL_RUNTIME_DEBUG  
-    if (!locked_ok) {  
-        Serial.printf("[PLL] FALLBACK reason: pll_locked=%d last_meas=%u expect=%u kHz\n",  
-                      (int)pll_locked, (unsigned)meas_khz_final, (unsigned)expect_khz);  
-    }  
-#endif  
   
     if (!locked_ok) {  
         // 3 промаха подряд — безопасный откат на номинал,  
         // чтобы таблица тонов не считалась от несуществующей частоты  
-#if PLL_RUNTIME_DEBUG  
-        Serial.printf("[PLL] FAIL x3 — fallback to nominal\n");  
-#endif  
         clock_configure(clk_sys,  
                         CLOCKS_CLK_SYS_CTRL_SRC_VALUE_CLKSRC_CLK_SYS_AUX,  
                         CLOCKS_CLK_SYS_CTRL_AUXSRC_VALUE_XOSC_CLKSRC,  
@@ -325,30 +283,10 @@ static void __not_in_flash_func(tg_set_clk_sys)(const TgPllConfig& cfg_in, uint3
   
     current_clk_sys_hz = meas_khz * 1000u;   // реальность, а не желаемое cfg.clk_sys_hz  
   
-#if PLL_RUNTIME_DEBUG  
-    Serial.printf("[PLL] sys_ctrl=0x%08lX selected=0x%02lX\n",  
-                  (unsigned long)clocks_hw->clk[clk_sys].ctrl,  
-                  (unsigned long)clocks_hw->clk[clk_sys].selected);  
-    if (!pll_locked) {  
-        Serial.printf("[PLL] !!! NO LOCK: fbdiv=%lu target=%lu Hz — выход НЕДОСТОВЕРЕН\n",  
-                    (unsigned long)cfg.fbdiv, (unsigned long)target_clk_hz);  
-    }  
-    uint32_t real_clk = frequency_count_khz(CLOCKS_FC0_SRC_VALUE_CLK_SYS) * 1000u;  
-    Serial.printf("[PLL] measured clk_sys=%lu Hz (target %lu)\n",  
-                (unsigned long)real_clk, (unsigned long)target_clk_hz);  
-#endif  
-  
     if (!is_overclocking) {  
         busy_wait_us(100);  
         vreg_set_voltage((vreg_voltage)vsel);  
     }  
-#if PLL_RUNTIME_DEBUG  
-    Serial.printf("[PLL] CS=0x%08lX (refdiv=%lu)  FB=%lu  PRIM=0x%08lX\n",  
-              (unsigned long)pll_sys_hw->cs,  
-              (unsigned long)(pll_sys_hw->cs & PLL_CS_REFDIV_BITS),  
-              (unsigned long)pll_sys_hw->fbdiv_int,  
-              (unsigned long)pll_sys_hw->prim);  
-#endif  
   
     current_clk_sys_hz = cfg.clk_sys_hz;  
 }  
@@ -403,19 +341,16 @@ void tonegen_clk_boost_enter(unsigned int target_freq_hz) {
         // Микропауза: Core 1 гарантированно увидит флаг и применит шаг  
         // БЕЗ перезапуска ядра.  
         busy_wait_us(10);  
-  
-#if BOOST_DEBUG  
-        Serial.printf("[BOOST  ] SKIP-RETUNE (SOFT TUNE) clk=%lu kHz  target=%lu Hz\n",  
-                      (unsigned long)(current_clk_sys_hz / 1000ULL),  
-                      (unsigned long)target_freq_hz);  
-#endif  
         return;  
     }  
   
-    // 3. Стоп-флаг дизера — PLL-переключение рвёт тактирование    
-    tg_running = false;    
+    // 3. Стоп-флаг дизера + пин в Z — PLL-переключение рвёт тактирование,    
+    // SM на последнем clkdiv выдал бы меандр на съезжающей частоте.    
+    tg_running = false;      
     busy_wait_us(100);    
-    cached_base_freq_hz = target_freq_hz;    
+    if (tg_prog_loaded)    
+        pio_sm_set_consecutive_pindirs(tg_pio, tg_sm, tg_pin, 1, false);    
+    cached_base_freq_hz = target_freq_hz;       
   
     // 4. Напряжение: профиль поиска с подстраховкой таблицей  
     uint32_t vsel = opt.vsel;  
@@ -459,24 +394,24 @@ void tonegen_clk_boost_enter(unsigned int target_freq_hz) {
  * @brief Выход из boost: возврат на tg_pll_nominal и штатное напряжение.  
  * Понижение VREG выполняется ПОСЛЕ снижения частоты (логика в tg_set_clk_sys).  
  */  
-void tonegen_clk_boost_exit(void) {  
-    if (!tg_clk_boosted) return;  
-  
-    tg_set_clk_sys(tg_pll_nominal, VREG_VOLTAGE_DEFAULT);  
-    tg_rebuild_tone_table((uint64_t)cached_base_freq_hz * 1000ULL,  
-                          (uint64_t)(cached_step_hz * 1000.0));  
-  
-    // Пересчёт таблицы тонов обратно под номинальную clk_sys  
-    uint32_t save = spin_lock_blocking(tg_spin_lock);  
-    uint64_t base_mhz = (uint64_t)cached_base_freq_hz * 1000ULL;  
-    uint64_t step_mhz = (uint64_t)(cached_step_hz * 1000.0);  
-    for (int i = 0; i < TONEGEN_MAX_TONES; i++) {  
-        tg_tones[i] = calculate_raw_params_mhz(current_clk_sys_hz,  
-                                               base_mhz + (uint64_t)i * step_mhz);  
-    }  
-    current_active_tone = TG_TONE_NONE;  
-    tone_changed = true;  
-    spin_unlock(tg_spin_lock, save);  
+void tonegen_clk_boost_exit(void) {    
+    if (!tg_clk_boosted) return;    
+    
+    // Глушим дизер и выход на время переключения PLL —    
+    // tg_poll не должен писать clkdiv на провалившейся clk_sys.    
+    tg_running = false;    
+    busy_wait_us(100);    
+    if (tg_prog_loaded)    
+        pio_sm_set_consecutive_pindirs(tg_pio, tg_sm, tg_pin, 1, false);    
+    
+    tg_set_clk_sys(tg_pll_nominal, VREG_VOLTAGE_DEFAULT);    
+    
+    // Пересчёт таблицы под номинальную clk_sys (внутри: current_active_tone=NONE)    
+    tg_rebuild_tone_table((uint64_t)cached_base_freq_hz * 1000ULL,    
+                          (uint64_t)(cached_step_hz * 1000.0));    
+    tonegen_set_tone(0);    
+    tone_changed = true;    
+    if (tg_engine == TONEGEN_ENGINE_DITHER) tg_running = true;    
   
     uint64_t vco_mhz = (tg_calibrated_xosc_hz() * (uint64_t)tg_pll_nominal.fbdiv)  
                        / ((uint64_t)tg_pll_nominal.refdiv * 1000000ULL);  
@@ -1162,51 +1097,25 @@ bool tonegen_init(uint8_t pin, uint32_t base_hz, double step_hz,
         tg_spin_lock = spin_lock_init(lock_id);  
     }  
   
-    TgPllConfig target_pll = tg_pll_nominal;   // для диагностики ниже    
+    TgPllConfig target_pll = tg_pll_nominal;   // для диагностики ниже      
+      
+    // ========================================================================      
+    // АРХИТЕКТУРНЫЙ АРБИТРАЖ ЧАСТОТЫ ШИНЫ      
+    // ========================================================================      
+    if (tg_clk_boosted) {      
+        // Boost: полный автотюн + переключение clk_sys      
+        uint64_t limit = (clk_limit_hz != 0) ? (uint64_t)clk_limit_hz      
+                                             : tg_effective_clk_max();      
+        if (limit > TG_CLK_SYS_MAX_HZ) limit = TG_CLK_SYS_MAX_HZ;      
+        target_pll = tonegen_find_optimal_pll(base_hz, limit);      
+        tg_set_clk_sys(target_pll, target_pll.vsel);      
+        tg_pll_overclock = target_pll;      
+    } else {      
+        // Номинал: PLL не трогаем, берём фактическую clk_sys      
+        current_clk_sys_hz = clock_get_hz(clk_sys);      
+    }      
     
-    // ========================================================================    
-    // АРХИТЕКТУРНЫЙ АРБИТРАЖ ЧАСТОТЫ ШИНЫ    
-    // ========================================================================    
-    if (tg_clk_boosted) {    
-        // BOOST: матричный поиск лучшей частоты PLL под целевую сетку    
-        uint64_t limit = (clk_limit_hz != 0) ? (uint64_t)clk_limit_hz    
-                                             : tg_effective_clk_max();    
-        if (limit > TG_CLK_SYS_MAX_HZ) limit = TG_CLK_SYS_MAX_HZ;    
-    
-        target_pll = tonegen_find_optimal_pll(base_hz, limit);    
-        tg_pll_overclock = target_pll;    
-    
-        uint32_t selected_vsel = target_pll.vsel;    
-        if (selected_vsel == 0 || selected_vsel < (uint32_t)VREG_VOLTAGE_1_10) {    
-            selected_vsel = (target_pll.clk_sys_hz > TG_CLK_SYS_NOMINAL_HZ)    
-                            ? (uint32_t)vsel_for(target_pll.clk_sys_hz)    
-                            : (uint32_t)VREG_VOLTAGE_DEFAULT;    
-        }    
-        tg_set_clk_sys(target_pll, selected_vsel);    
-    } else {    
-        // Без boost: clk_sys НЕ трогаем — перепрограммирование pll_sys    
-        // роняет USB-CDC (clk_usb зависит от общего домена) и даёт рестарт.    
-        // Таблица тонов считается от фактической частоты шины.    
-        current_clk_sys_hz = clock_get_hz(clk_sys);    
-    }    
-  
-    if (tg_clk_boosted) {  
-        tg_pll_overclock = target_pll;  
-#if BOOST_DEBUG  
-        Serial.printf("[BOOST  ] ON   clk_sys=%7.3f MHz  refdiv=%lu  fbdiv=%3lu  p1=%lu  p2=%lu  VCO=%4lu MHz  VSEL=%4u mV  FLASH=%6.3f MHz (BAUDR=%u)\n",  
-                      (double)current_clk_sys_hz / 1000000.0,  
-                      (unsigned long)target_pll.refdiv,  
-                      (unsigned long)target_pll.fbdiv,  
-                      (unsigned long)target_pll.p1,  
-                      (unsigned long)target_pll.p2,  
-                      (unsigned long)(target_pll.fbdiv * (uint32_t)(tg_calibrated_xosc_hz() / 1000000ULL)),  
-                      (unsigned)vsel_to_mv(selected_vsel),  
-                      (double)current_clk_sys_hz / 1000000.0 / (double)ssi_hw->baudr,  
-                      (unsigned)ssi_hw->baudr);  
-#endif  
-    }  
-  
-    // Конфигурация и запуск конечного автомата (State Machine) PIO  
+    // Конфигурация и запуск конечного автомата (State Machine) PIO    
     if (!tg_prog_loaded) {  
         tg_offset = pio_add_program(tg_pio, &tg_square_program);  
         tg_prog_loaded = true;  
