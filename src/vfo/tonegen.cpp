@@ -17,7 +17,8 @@
  * ============================================================================  
  */  
   
-#include "tonegen.h"  
+#include "tonegen.h"
+#include "../trx/core_sync.h"   // core_sync_core1_poll — парковка из дизер-цикла
   
 #include "hardware/pio.h"  
 #include "hardware/clocks.h"  
@@ -531,10 +532,16 @@ static void __not_in_flash_func(tg_core1_entry)() {
     const uint32_t poll_mask = (1u << 6) - 1u;  
     uint32_t poll_cnt = 0;  
   
-    while (true) {  
-        // Разряженный опрос флага обмена данными (внутри лога)  
-        if ((poll_cnt & poll_mask) == 0u) {  
-            if (__builtin_expect(tone_changed, 0)) {  
+    while (true) {    
+        // Разряженный опрос флага обмена данными (внутри лога)    
+        if ((poll_cnt & poll_mask) == 0u) {    
+            // Парковка Core 1: loop1() не выполняется, пока крутится дизер,    
+            // поэтому протокол обслуживаем здесь. Внутри: stop-hook,    
+            // IRQ off, core1_parked, спин до снятия req, start-hook.    
+            // На время парковки clkdiv не обновляется — PIO держит    
+            // последний тюнинг, несущая остаётся стабильной.    
+            core_sync_core1_poll();    
+            if (__builtin_expect(tone_changed, 0)) {    
                 uint32_t save = spin_lock_blocking(tg_spin_lock);  
                 l_step  = (int32_t)dds_step;  
                 l_int   = (int32_t)target_pio_int;  
