@@ -11,11 +11,12 @@ extern bool debug_flag;   // определён в RP2040_Climate_Beacon.ino
 // ----------------------------------------------------------------------------  
 // Состояние каналов  
 // ----------------------------------------------------------------------------  
-struct WdChanState {  
-  uint32_t last_report_ms;   // millis() последнего отчёта  
-  uint32_t deadline_ms;      // макс. интервал между отчётами; 0 = не контролируется  
-  bool     suspended;        // временно не контролируется  
-};  
+struct WdChanState {    
+  uint32_t last_report_ms;   // millis() последнего отчёта    
+  uint32_t deadline_ms;      // макс. интервал между отчётами; 0 = не контролируется    
+  bool     suspended;        // временно не контролируется    
+  bool     reported;         // сообщение о зависании уже выведено    
+};    
   
 static WdChanState s_ch[WD_CH_COUNT];  
 static uint32_t    s_timeout_ms = 0;  
@@ -54,10 +55,11 @@ void wd_init(uint32_t timeout_ms) {
   s_armed = true;  
 }  
   
-void wd_report(WdChannel ch) {  
-  if (ch >= WD_CH_COUNT) return;  
-  s_ch[ch].last_report_ms = millis();  
-}  
+void wd_report(WdChannel ch) {    
+  if (ch >= WD_CH_COUNT) return;    
+  s_ch[ch].last_report_ms = millis();    
+  s_ch[ch].reported = false;   // канал ожил — следующее зависание снова напечатается    
+}    
   
 void wd_set_deadline(WdChannel ch, uint32_t deadline_ms) {  
   if (ch < WD_CH_COUNT) s_ch[ch].deadline_ms = deadline_ms;  
@@ -67,12 +69,13 @@ void wd_suspend(WdChannel ch) {
   if (ch < WD_CH_COUNT) s_ch[ch].suspended = true;  
 }  
   
-void wd_resume(WdChannel ch) {  
-  if (ch < WD_CH_COUNT) {  
-    s_ch[ch].suspended = false;  
-    s_ch[ch].last_report_ms = millis();  // честный старт окна  
-  }  
-}  
+void wd_resume(WdChannel ch) {    
+  if (ch < WD_CH_COUNT) {    
+    s_ch[ch].suspended = false;    
+    s_ch[ch].last_report_ms = millis();  // честный старт окна    
+    s_ch[ch].reported = false;    
+  }    
+}    
   
 // ----------------------------------------------------------------------------  
 // Кормление: только если все активные каналы в пределах дедлайнов.  
@@ -84,16 +87,17 @@ void wd_service() {
   uint32_t now = millis();  
   for (uint8_t i = 0; i < WD_CH_COUNT; i++) {  
     if (s_ch[i].suspended || s_ch[i].deadline_ms == 0) continue;  
-    if ((uint32_t)(now - s_ch[i].last_report_ms) > s_ch[i].deadline_ms) {  
-      // Канал завис — НЕ кормим. Диагностика в UART ещё возможна  
-      // до срабатывания watchdog (остаток таймаута).  
-      if (debug_flag) {  
-        Serial.printf("[WD] Канал %u завис (%lu мс > %lu мс) — сброс\n",  
-                      i, (unsigned long)(now - s_ch[i].last_report_ms),  
-                      (unsigned long)s_ch[i].deadline_ms);  
-      }  
-      return;  
-    }  
+    if ((uint32_t)(now - s_ch[i].last_report_ms) > s_ch[i].deadline_ms) {    
+      // Канал завис — НЕ кормим. Печать один раз на канал —    
+      // до срабатывания watchdog остаются миллисекунды, лог не забиваем.    
+      if (debug_flag && !s_ch[i].reported) {    
+        s_ch[i].reported = true;    
+        Serial.printf("[WD] Канал %u завис (%lu мс > %lu мс) — сброс\n",    
+                      i, (unsigned long)(now - s_ch[i].last_report_ms),    
+                      (unsigned long)s_ch[i].deadline_ms);    
+      }    
+      return;    
+    }    
   }  
   watchdog_update();  
 }  

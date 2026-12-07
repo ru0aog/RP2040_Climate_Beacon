@@ -2,7 +2,7 @@
 // serial_cmd.cpp — командный интерфейс по USB CDC  
 // Команды (регистр не важен, Enter = '\n' или '\r'):  
 //   HELP          — список команд  
-//   STATUS        — состояние автомата, RTC, VFO, датчиков  
+//   STATS         — состояние автомата, RTC, VFO, датчиков, паспорт OCTEST
 //   SCAN          — принудительный I2C-скан (board_init BI_FULL_SCAN)  
 //   DEVICES       — дамп DEVICES.TBL    
 //   DEVTABLE      — таблица устройств (слоты, пины, адреса)    
@@ -64,7 +64,7 @@ static uint8_t s_len = 0;
 // ----------------------------------------------------------------------------  
 static void cmd_help() {
   Serial.println(F("--- Команды ---"));
-  Serial.println(F("HELP STATUS SCAN DEVICES DEVTABLE FMTEST FMTABLE LOGDUMP"));
+  Serial.println(F("HELP STATS SCAN DEVICES DEVTABLE FMTEST FMTABLE LOGDUMP"));
   Serial.println(F("CLIMATE SCHED CAL EXTREME TXTEST REBOOT WIPEDEV"));
   Serial.println(F("SETTIME YYYY-MM-DD HH:MM:SS DOW — установка RTC (1=Пн..7=Вс)"));
   Serial.println(F("TIME — текущее время RTC"));
@@ -76,14 +76,25 @@ static void cmd_help() {
   Serial.println(F("TXTEST [freq_hz] — одна посылка (по умолч. 14.097 МГц)"));  
 }  
   
-static void cmd_status() {    
-  Serial.printf("state=%d usb=%d rtc_valid=%d vfo=%d backend=%d sensors=%d tx=%d\r\n",    
-    (int)rt.state, (int)rt.usb_connected, (int)rt.rtc_time_valid,    
-    (int)rt.vfo_ready, (int)rt.active_backend,    
-    (int)rt.sensors_ready, (int)rt.is_transmitting);    
-  Serial.printf("uptime=%lu ms  heap_free~%u\r\n",  
-    (unsigned long)millis(), (unsigned)rp2040.getFreeHeap());  
-}  
+static void cmd_status() {      
+  Serial.printf("state=%d usb=%d rtc_valid=%d vfo=%d backend=%d sensors=%d tx=%d\r\n",      
+    (int)rt.state, (int)rt.usb_connected, (int)rt.rtc_time_valid,      
+    (int)rt.vfo_ready, (int)rt.active_backend,      
+    (int)rt.sensors_ready, (int)rt.is_transmitting);      
+  Serial.printf("uptime=%lu ms  heap_free~%u\r\n",    
+    (unsigned long)millis(), (unsigned)rp2040.getFreeHeap());    
+  
+  // Аппаратный паспорт: результаты OCTEST (потолок разгона)  
+  const HwPassport* pp = flash_store_passport();  
+  if (pp) {  
+    Serial.printf("Passport: clk_sys_max=%lu Hz pll_vco_max=%lu Hz xosc_corr=%ld ppb wd_resets=%lu boots=%lu\r\n",  
+      (unsigned long)pp->clk_sys_max_hz,  
+      (unsigned long)pp->pll_vco_max_hz,  
+      (long)pp->xosc_corr_ppb,  
+      (unsigned long)pp->watchdog_resets,  
+      (unsigned long)pp->boot_count);  
+  }  
+}    
   
 static void cmd_fmtable() {  
   static const char* names[FM_FILE_COUNT] =    
@@ -355,7 +366,7 @@ static void serial_cmd_exec(char* cmd) {
   if (!*cmd) return;  
   
   if      (!strcmp(cmd, "HELP"))    cmd_help();  
-  else if (!strcmp(cmd, "STATUS"))  cmd_status();  
+  else if (!strcmp(cmd, "STATS"))  cmd_status();  
   else if (!strcmp(cmd, "SCAN"))    { board_init(BI_FULL_SCAN); cmd_devtable(); }    
   else if (!strcmp(cmd, "DEVTABLE")) cmd_devtable();    
   else if (!strcmp(cmd, "DEVICES")) cmd_devices();  

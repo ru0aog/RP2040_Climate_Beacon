@@ -55,13 +55,12 @@ static bool dds_init(void) {
   if (pp && pp->xosc_corr_ppb != 0)      
     tonegen_set_xosc_corr_ppb(pp->xosc_corr_ppb);      
     
-  // Ручной потолок разгона clk_sys (вариант A — без OCTEST).      
-  // Паспортный лимит приоритетнее: если OCTEST пройден — берём его.      
-  // Без вольтмода выше ~200 МГц стабильность не гарантирована.      
-  uint32_t clk_limit = 320000000UL;                    // ручной потолок      
-  if (pp && pp->clk_sys_max_hz > 0)      
-    clk_limit = pp->clk_sys_max_hz;                    // доказанный OCTEST      
-  tonegen_set_clock_limits(clk_limit, 0);              // VCO-лимит не трогаем      
+  // Ручной потолок разгона clk_sys (вариант A — без OCTEST).
+  // Паспортный лимит приоритетнее: если OCTEST пройден — берём его.
+  uint32_t clk_limit = 390000000UL;                    // ручной потолок
+  if (pp && pp->clk_sys_max_hz > 0)
+    clk_limit = pp->clk_sys_max_hz;                    // доказанный OCTEST
+  tonegen_set_clock_limits(clk_limit, 0);              // VCO-лимит не трогаем
     
   // Инициализация без сетки — реальные base/step придут в prepare_grid.    
   // Здесь только проверка пина: tonegen_init с сеткой-заглушкой    

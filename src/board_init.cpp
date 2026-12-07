@@ -291,12 +291,14 @@ void __not_in_flash_func(board_run_dds_cal)(bool extreme) {
   // Scratch-регистр watchdog: при зависании после ребута читаем МГц ступени  
   volatile uint32_t* scratch = &watchdog_hw->scratch[0];  
   
-  struct VselStep { uint64_t max_hz; vreg_voltage vsel; };  
+  // Значения выше VREG_VOLTAGE_1_30 — прямая запись в поле VSEL регистра    
+  // (SDK-enum заканчивается на 1.30 В; 0xD=1.35В, 0xE=1.40В, 0xF=1.45В).  
+  struct VselStep { uint64_t max_hz; uint32_t vsel; };    
   const VselStep vsel_table[] = {  
       { 150000000ULL, VREG_VOLTAGE_1_15 },  
       { 200000000ULL, VREG_VOLTAGE_1_20 },  
       { 250000000ULL, VREG_VOLTAGE_1_25 },  
-      { 450000000ULL, VREG_VOLTAGE_1_30 },  
+      { 450000000ULL, VREG_VOLTAGE_1_30 },   // 0x0F — аппаратный максимум VREG  
   };  
   const size_t vsel_table_size = sizeof(vsel_table) / sizeof(vsel_table[0]);  
   
@@ -389,13 +391,13 @@ cand_done:
   // 4. ГОРЯЧИЙ ЦИКЛ СТРЕСС-ТЕСТА  
   for (int i = 0; i < cand_count; i++) {  
   
-      vreg_voltage vsel = VREG_VOLTAGE_1_30;  
-      for (size_t k = 0; k < vsel_table_size; k++) {  
-          if (cand[i].clk_sys_hz <= vsel_table[k].max_hz) {  
-              vsel = vsel_table[k].vsel;  
-              break;  
-          }  
-      }  
+      uint32_t vsel = VREG_VOLTAGE_1_30;    
+      for (size_t k = 0; k < vsel_table_size; k++) {    
+          if (cand[i].clk_sys_hz <= vsel_table[k].max_hz) {    
+              vsel = vsel_table[k].vsel;    
+              break;    
+          }    
+      }    
   
       TgPllConfig step_cfg = {  
           cand[i].fbdiv, cand[i].p1, cand[i].p2,  
@@ -502,9 +504,10 @@ cand_done:
       {  
           uint32_t proven_hz = (uint32_t)((step_cfg.clk_sys_hz * 97ULL) / 100ULL);  
           tonegen_set_clk_sys(tg_pll_nominal, VREG_VOLTAGE_DEFAULT);  
-          HwPassport p = *flash_store_passport();  
-          p.clk_sys_max_hz = proven_hz;  
-          flash_store_update_passport(&p);  
+          HwPassport p = *flash_store_passport();    
+          p.clk_sys_max_hz = proven_hz;    
+          flash_store_update_passport(&p);    
+          flash_store_commit();   // немедленная запись: до ребута коммит из loop() не дойдёт    
           Serial.printf("[OCTEST] flash: clk_sys_max=%lu Hz\n",  
                         (unsigned long)proven_hz);  
           Serial.flush();  
@@ -512,13 +515,19 @@ cand_done:
       }  
   }  
   
-octest_done:    
-  *scratch = 0xFFFFFFFFu;    
-  tonegen_set_clk_sys(tg_pll_nominal, VREG_VOLTAGE_DEFAULT);    
-  if (c1_parked) core_sync_unpark_core1();    
-  wd_resume(WD_CH_STATE);    
-  wd_resume(WD_CH_TX);    
-  wd_resume(WD_CH_FLASH);    
+octest_done:          
+  *scratch = 0;   // маркер снят: 0 = чистый выход, setup() не напечатает ложный "died at"  
+  tonegen_set_clk_sys(tg_pll_nominal, VREG_VOLTAGE_DEFAULT);        
+  if (c1_parked) core_sync_unpark_core1();        
+  // Отчёт ПЕРЕД взводом: wd_resume не трогает last_report_ms,        
+  // без отчёта канал стартует с дедлайном, протухшим на время прогона        
+  // (именно так умерли WD_CH_TX, затем WD_CH_FLASH после EXTREME).        
+  wd_report(WD_CH_STATE);        
+  wd_report(WD_CH_FLASH);        
+  wd_resume(WD_CH_STATE);        
+  wd_resume(WD_CH_FLASH);        
+  // WD_CH_TX НЕ взводим: канал отчитывается только внутри передачи,        
+  // сам взведётся при старте TX.              
   
   if (max_ok) {  
       Serial.printf("[OCTEST] Потолок стабильности: %lu MHz\n",  

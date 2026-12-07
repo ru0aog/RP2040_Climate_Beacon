@@ -297,13 +297,15 @@ void __not_in_flash_func(tonegen_set_clk_sys)(const TgPllConfig& cfg, uint32_t v
     tg_set_clk_sys(cfg, vsel);  
 }  
 
+
 // Помощник автоматического определения напряжения ядра под частоту шины  
 static vreg_voltage vsel_for(uint64_t clk_hz) {  
-    if (clk_hz >= 250000000ULL)      return VREG_VOLTAGE_1_30;  
-    else if (clk_hz >= 200000000ULL) return VREG_VOLTAGE_1_25;  
-    else if (clk_hz > 133000000ULL)  return VREG_VOLTAGE_1_15;  
+    if (clk_hz >= 350000000ULL)      return VREG_VOLTAGE_1_30;  
+    else if (clk_hz >= 250000000ULL) return VREG_VOLTAGE_1_25;  
+    else if (clk_hz >= 200000000ULL) return VREG_VOLTAGE_1_20;
+    else if (clk_hz > 150000000ULL)  return VREG_VOLTAGE_1_15;  
     return VREG_VOLTAGE_DEFAULT;  
-}  
+}
   
 static uint16_t vsel_to_mv(uint32_t vsel) {  
     // vreg_voltage: VREG_VOLTAGE_0_80 == 5, шаг 50 мВ, максимум 1_30 == 1300 мВ  
@@ -982,14 +984,6 @@ TgPllConfig tonegen_find_optimal_pll(unsigned int target_frequency_hz, uint64_t 
                 }  
             }  
         }  
-  
-#if TG_PLL_DEBUG  
-        if (best_fb_clk > 0)  
-            Serial.printf("[PLLDBG] SCAN EMPTY — fallback to passport max clk=%.3f MHz\n",  
-                          best_fb_clk / 1e6);  
-        else  
-            Serial.printf("[PLLDBG] SCAN EMPTY — fallback to nominal 133 MHz\n");  
-#endif  
         return (best_fb_clk > 0) ? fb_pll : best_pll;  
     }  
   
