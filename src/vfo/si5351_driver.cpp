@@ -26,8 +26,7 @@ extern HwConfig hw_cfg;
 #define SI_PLL_MIN_HZ     600000000ULL  // штатный минимум по даташиту    
 #define SI_PLL_MIN_EXP_HZ 400000000ULL  // экспериментальный низ (GSSx11: 400–600)    
 #define SI_PLL_MAX_HZ     880000000ULL  // абсолютный предел (DIVBY4 до 220 МГц)  
-#define SI_PLL_WORK_MAX_HZ 880000000ULL // рабочий потолок автотюна: 875 МГц  
-                                        // давал LOL — шумный горб вместо несущей  
+#define SI_PLL_WORK_MAX_HZ 880000000ULL // рабочий потолок автотюна
 #define SI_REG_SYS_STATUS   0           // бит 5 = LOL_A (loss of lock PLLA)  
 #define SI_DENOM          0xFFFFFULL    // фиксированный знаменатель дроби  
   
@@ -58,23 +57,63 @@ static bool si_write(uint8_t reg, uint8_t val) {
   return s_wire->endTransmission() == 0;  
 }  
   
-static bool si_write_burst(uint8_t reg, const uint8_t* data, uint8_t len) {    
-  s_wire->beginTransmission(SI5351_I2C_ADDR);    
-  s_wire->write(reg);    
-  s_wire->write(data, len);    
-  return s_wire->endTransmission() == 0;    
-}    
+static bool si_write_burst(uint8_t reg, const uint8_t* data, uint8_t len) {  
+  s_wire->beginTransmission(SI5351_I2C_ADDR);  
+  s_wire->write(reg);  
+  s_wire->write(data, len);  
+  return s_wire->endTransmission() == 0;  
+}  
   
+// Чтение регистра: безопасно, пока шина захвачена (beacon_i2c_busy).  
+// Вне TX чужие устройства могли перепривязать пины — вызывать после si_bus_claim.  
 static bool si_read(uint8_t reg, uint8_t* val) {  
   s_wire->beginTransmission(SI5351_I2C_ADDR);  
   s_wire->write(reg);  
-  if (s_wire->endTransmission(false) != 0) return false;  // repeated start  
+  if (s_wire->endTransmission(false) != 0) return false;   // repeated start  
   if (s_wire->requestFrom(SI5351_I2C_ADDR, (uint8_t)1) != 1) return false;  
   *val = s_wire->read();  
   return true;  
 }  
   
-// Диагностика захвата PLLA после reset: LOL_A=1 — петля не удерживает  
+// Дамп len регистров подряд начиная с base — hex-строкой  
+static void si_dump_regs(const char* tag, uint8_t base, uint8_t len) {  
+  Serial.printf("[DUMP] %s regs %u..%u:", tag, base, base + len - 1);  
+  for (uint8_t i = 0; i < len; i++) {  
+    uint8_t v;  
+    if (si_read(base + i, &v)) Serial.printf(" %02X", v);  
+    else                     Serial.printf(" ??");  
+  }  
+  Serial.println();  
+}  
+  
+// SYS_STATUS (reg 0): SYS_INT=7 LOL_B=6 LOL_A=5 LOS_XTAL=4 LOS_CLKIN=3 REVID=1:0  
+static void si_print_status(const char* tag) {  
+  uint8_t st;  
+  if (!si_read(0, &st)) { Serial.printf("[SI] %s: status read FAIL\n", tag); return; }  
+  Serial.printf("[SI] %s: status=0x%02X int=%u lol_b=%u lol_a=%u los_xtal=%u los_clkin=%u rev=%u\n",  
+                tag, st,  
+                (st >> 7) & 1, (st >> 6) & 1, (st >> 5) & 1,  
+                (st >> 4) & 1, (st >> 3) & 1, st & 3);  
+}  
+  
+// Ожидание захвата PLLA: опрос LOL_A до ~20 мс.  
+// LOL_A=1 сразу после reset — норма; важно, что он снимается.  
+static bool si_pll_wait_lock(const char* tag) {  
+  for (uint8_t i = 0; i < 40; i++) {  
+    uint8_t st;  
+    if (!si_read(0, &st)) { Serial.printf("[PLL] %s: status read FAIL\n", tag); return false; }  
+    if (!(st & 0x20)) {   // LOL_A = 0 — захвачен  
+      Serial.printf("[PLL] %s: LOCKED after %u polls (status=0x%02X)\n", tag, i + 1, st);  
+      return true;  
+    }  
+    delayMicroseconds(500);  
+  }  
+  Serial.printf("[PLL] %s: LOL_A=1 — НЕТ ЗАХВАТА за 20 ms\n", tag);    
+  si_print_status(tag);    
+  return false;    
+}    
+    
+// Диагностика захвата PLLA после reset: LOL_A=1 — петля не удерживает    
 // VCO (на спектре — шумный горб вместо несущей). Не отказ: вызывающий  
 // код решает, критично ли это; печать — всегда.  
 static void si_pll_check_lock(const char* tag) {  
@@ -378,14 +417,22 @@ static bool si5351_tune_pll(const uint64_t* freqs_mHz, uint8_t n,
     return false;    
   }        
         
-  // PLLA на best_vco (мГц → коэффициенты, округление к ближайшему)    
+  // PLLA на best_vco (мГц → коэффициенты, округление к ближайшему)      
   uint64_t pa = best_vco / XT;  
   uint64_t pb = ((best_vco % XT) * SI_DENOM + XT / 2) / XT;  
   if (pb >= SI_DENOM) { ++pa; pb = 0; }  
   si_pack_div(pa, pb, SI_DENOM, s_pll_regs);  
-  if (!si_write_burst(SI_REG_MSNA_P1, s_pll_regs, 8)) return false;    
-  if (!si_write(SI_REG_PLL_RESET, 0xA0)) return false;    
-  delayMicroseconds(500);    
+  Serial.printf("[PLL] write PLLA: a=%llu b=%llu c=%llu target_vco=%llu Hz regs:",  
+                (unsigned long long)pa, (unsigned long long)pb,  
+                (unsigned long long)SI_DENOM,  
+                (unsigned long long)(best_vco / 1000ULL));  
+  for (uint8_t i = 0; i < 8; i++) Serial.printf(" %02X", s_pll_regs[i]);  
+  Serial.println();  
+  if (!si_write_burst(SI_REG_MSNA_P1, s_pll_regs, 8)) return false;  
+  if (!si_write(SI_REG_PLL_RESET, 0xA0)) return false;  
+  delayMicroseconds(500);  
+  si_pll_wait_lock("tune");  
+  si_dump_regs("PLLA", SI_REG_MSNA_P1, 8);  
     
   // s_vco_mHz — ФАКТИЧЕСКИЙ VCO из записанных коэффициентов,    
   // а не целевой: иначе MS-расчёты идут от несуществующей частоты    
@@ -439,6 +486,13 @@ bool si5351_prepare_grid(const uint64_t* freqs_mHz, uint8_t n) {
   }  
   memcpy(s_grid_regs, tmp_regs, sizeof(tmp_regs));  
   s_grid_n = n;  
+  // Дамп упакованных коэффициентов каждого тона — что реально уйдёт в MS0  
+  for (uint8_t i = 0; i < n; i++) {  
+    Serial.printf("[GRID] tone%u f=%llu Hz regs:", i,  
+                  (unsigned long long)(s_grid_mHz[i] / 1000ULL));  
+    for (uint8_t j = 0; j < 8; j++) Serial.printf(" %02X", s_grid_regs[i][j]);  
+    Serial.println();  
+  }  
   return true;  
 }  
   
@@ -609,13 +663,19 @@ bool si5351_carrier(uint8_t clk, uint64_t freq_mHz, bool on) {
     uint64_t pb = ((best_vco % XT) * SI_DENOM + XT / 2) / XT;  
     if (pb >= SI_DENOM) { ++pa; pb = 0; }  
     si_pack_div(pa, pb, SI_DENOM, s_pll_regs);  
+    Serial.printf("[CARR] write PLLA: a=%llu b=%llu c=%llu regs:",  
+                  (unsigned long long)pa, (unsigned long long)pb,  
+                  (unsigned long long)SI_DENOM);  
+    for (uint8_t i = 0; i < 8; i++) Serial.printf(" %02X", s_pll_regs[i]);  
+    Serial.println();  
     if (!si_write_burst(SI_REG_MSNA_P1, s_pll_regs, 8)) return false;  
     if (!si_write(SI_REG_PLL_RESET, 0xA0)) return false;  
-    delayMicroseconds(500);            // захват PLL после reset    
-    // Фактический VCO из записанных коэффициентов    
-    s_vco_mHz = (pa * SI_DENOM + pb) * XT / SI_DENOM;    
-    si_pll_check_lock("CARR");  
-    Serial.printf("[CARR] VCO retuned: %llu Hz (%s)\n",    
+    delayMicroseconds(500);            // захват PLL после reset  
+    si_pll_wait_lock("carr");  
+    si_dump_regs("PLLA", SI_REG_MSNA_P1, 8);  
+    // Фактический VCO из записанных коэффициентов  
+    s_vco_mHz = (pa * SI_DENOM + pb) * XT / SI_DENOM;  
+    Serial.printf("[CARR] VCO retuned: %llu Hz (%s)\n",  
                   (unsigned long long)(s_vco_mHz / 1000ULL),  
                   divby4 ? "D=4 DIVBY4" : "MS");  
   }  
@@ -647,10 +707,13 @@ bool si5351_carrier(uint8_t clk, uint64_t freq_mHz, bool on) {
   }    
   if (!si_write(SI_REG_CLK0_CTRL + clk, divby4 ? 0x4F : 0x0F)) return false;    
       
-  // OEB: бит = 0 → выход on        
-  s_oeb_shadow &= ~(1 << clk);        
-  return si_write(SI_REG_OUTPUT_EN, s_oeb_shadow);     
-}      
+  // OEB: бит = 0 → выход on          
+  s_oeb_shadow &= ~(1 << clk);          
+  bool ok = si_write(SI_REG_OUTPUT_EN, s_oeb_shadow);  
+  si_dump_regs("MSx", SI_REG_MS0_P1 + 8 * clk, 8);  
+  si_print_status("carr");  
+  return ok;  
+}  
 
 // Фактический VCO после автотюна — для калибровки XOSC_PPB и диагностики    
 uint64_t si5351_vco_hz() { return s_vco_mHz / 1000ULL; }      
