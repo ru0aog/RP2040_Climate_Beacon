@@ -39,13 +39,19 @@ static TwoWire* s_wire = nullptr;
 static bool     s_present = false;
 static uint8_t  s_oeb_shadow = 0xFF;  
 static bool     s_divby4[3]  = {false, false, false};  // clk был в DIVBY4  
+static uint8_t  s_clk_ctrl[3] = {0x0F, 0x0F, 0x0F};    // тень CLKx_CTRL  
   
 // Кэш предвычисленных multisynth-параметров для сетки тонов  
 #define SI_GRID_MAX 8  
 static uint64_t s_grid_mHz[SI_GRID_MAX];  
 static uint8_t  s_grid_regs[SI_GRID_MAX][8];    
-static uint8_t  s_grid_n = 0;    
-static uint64_t s_grid_tol_mHz = 500;   // допуск прохода, выбранного tune_pll    
+static uint8_t  s_grid_n = 0;      
+static uint64_t s_grid_tol_mHz = 500;   // допуск прохода, выбранного tune_pll      
+static bool     s_grid_pll = false;     // сетка в режиме PLL-per-tone:  
+                                        // s_grid_regs = коэффициенты PLLA,  
+                                        // MS0 фиксирован целым s_grid_div  
+static uint8_t  s_grid_div = 0;         // целый делитель MS0 в PLL-per-tone    
+static uint64_t s_grid_vco_mHz[SI_GRID_MAX];  // фактический VCO тона (PLL-per-tone)  
   
 // ----------------------------------------------------------------------------  
 // Низкий уровень I2C  
@@ -112,7 +118,19 @@ static bool si_pll_wait_lock(const char* tag) {
   si_print_status(tag);    
   return false;    
 }    
-    
+
+// Тихий вариант для PLL-per-tone: опрос LOL_A до ~5 мс без Serial.  
+// Захват измерен <1 мс; 5 мс — запас, в слот 32 мс влезает.  
+static bool si_pll_wait_lock_quiet(void) {  
+  for (uint8_t i = 0; i < 20; i++) {  
+    uint8_t st;  
+    if (!si_read(0, &st)) return false;  
+    if (!(st & 0x20)) return true;      // LOL_A = 0 — захвачен  
+    delayMicroseconds(250);  
+  }  
+  return false;  
+}  
+
 // Диагностика захвата PLLA после reset: LOL_A=1 — петля не удерживает    
 // VCO (на спектре — шумный горб вместо несущей). Не отказ: вызывающий  
 // код решает, критично ли это; печать — всегда.  
@@ -315,7 +333,8 @@ bool si5351_init(TwoWire* pWire) {
   s_oeb_shadow = 0xFF;                       // тень = реальность после init      
   s_vco_mHz = SI_PLL_MID_HZ * 1000ULL;       // VCO = 600 МГц, как записано в PLLA      
   s_divby4[0] = s_divby4[1] = s_divby4[2] = false;    
-    
+  s_clk_ctrl[0] = s_clk_ctrl[1] = s_clk_ctrl[2] = 0x0F;  
+
   return true;      
 }    
   
@@ -463,9 +482,10 @@ static bool si5351_tune_pll(const uint64_t* freqs_mHz, uint8_t n,
       
   // s_vco_mHz — ФАКТИЧЕСКИЙ VCO из записанных коэффициентов,      
   // а не целевой: иначе MS-расчёты идут от несуществующей частоты      
-  s_vco_mHz = (pa * SI_DENOM + pb) * XT / SI_DENOM;      
-  s_grid_n = 0;   // VCO сменился — кэш сетки от старого VCO невалиден    
-  si_pll_check_lock("PLL");    
+  s_vco_mHz = (pa * SI_DENOM + pb) * XT / SI_DENOM;        
+  s_grid_n = 0;      // VCO сменился — кэш сетки от старого VCO невалиден  
+  s_grid_pll = false; // и режим PLL-per-tone тоже: MS0 мог быть перезаписан  
+  si_pll_check_lock("PLL");      
   Serial.printf("[PLL] anchor=%u D=%llu vco=%llu Hz anchor_err=%llu mHz "    
                 "worst_spur~%ld Hz pll_spur~%ld Hz%s%s\n",      
                 anchor, (unsigned long long)best_d,      
@@ -476,6 +496,77 @@ static bool si5351_tune_pll(const uint64_t* freqs_mHz, uint8_t n,
                 s_vco_mHz < SI_PLL_MIN_HZ * 1000ULL ? " EXP" : "");      
   return true;  
 }      
+
+// ----------------------------------------------------------------------------  
+// PLL-per-tone: для сеток, где дробный MS потребовал бы a<8 (f > ~110 МГц).  
+// MS0 фиксируется ЦЕЛЫМ делителем d; сетка хранит коэффициенты PLLA  
+// (VCO_i = f_i * d). Переключение тона = 8 байт PLLA + PLLA_RESET + захват  
+// (<1 мс измерено — в слот 32 мс влезает). Цена: дробный PLL, spur ~23 Гц.  
+// ----------------------------------------------------------------------------  
+static bool si5351_prepare_grid_pll(const uint64_t* freqs_mHz, uint8_t n) {  
+  // Делитель: минимальный чётный d>=6, чтобы VCO всех тонов был в диапазоне.  
+  // Чётный — можно было бы MSx_INT, но сетка держит 0x0F (без метания режима).  
+  uint8_t d = 0;  
+  for (uint8_t cand = 6; cand <= 12; cand += 2) {  
+    bool ok = true;  
+    for (uint8_t i = 0; i < n; i++) {  
+      uint64_t v = freqs_mHz[i] * cand;   // мГц  
+      if (v < SI_PLL_MIN_EXP_HZ * 1000ULL ||  
+          v > SI_PLL_WORK_MAX_HZ * 1000ULL) { ok = false; break; }  
+    }  
+    if (ok) { d = cand; break; }  
+  }  
+  if (!d) {  
+    Serial.println("[PLL-T] FAIL: нет целого делителя — VCO вне диапазона");  
+    return false;  
+  }  
+  
+  const uint64_t XT = SI_XTAL_HZ * 1000ULL;  
+  uint8_t tmp[SI_GRID_MAX][8];  
+  for (uint8_t i = 0; i < n; i++) {  
+    uint64_t vt = freqs_mHz[i] * d;                    // целевой VCO, мГц  
+    uint64_t pa = vt / XT;  
+    uint64_t pb = ((vt % XT) * SI_DENOM + XT / 2) / XT;  
+    if (pb >= SI_DENOM) { ++pa; pb = 0; }  
+    if (pa < 15 || pa > 90) {                          // PLLA a в 15..90 по AN619  
+      Serial.printf("[PLL-T] FAIL: tone%u PLLA a=%llu вне 15..90\n",  
+                    i, (unsigned long long)pa);  
+      return false;  
+    }  
+    si_pack_div(pa, pb, SI_DENOM, tmp[i]);  
+    s_grid_mHz[i] = freqs_mHz[i];  
+    // Фактическая частота тона: XT*(pa+pb/c)/d — для контроля ошибки  
+    uint64_t vco = (pa * SI_DENOM + pb) * XT / SI_DENOM;    
+    s_grid_vco_mHz[i] = vco;            // фактический VCO тона — для тени    
+    uint64_t fa = vco / d;    
+    long err = (long)(fa > freqs_mHz[i] ? fa - freqs_mHz[i]  
+                                        : freqs_mHz[i] - fa);  
+    Serial.printf("[PLL-T] tone%u f=%llu Hz d=%u PLLA a=%llu b=%llu err=%ld mHz\n",  
+                  i, (unsigned long long)(freqs_mHz[i] / 1000ULL), d,  
+                  (unsigned long long)pa, (unsigned long long)pb, err);  
+  }  
+  
+  // MS0 = целый d — пишем один раз на всю посылку  
+  uint8_t ms[8];  
+  si_pack_div(d, 0, 1, ms);  
+  ms[2] &= ~0x0C;                       // снять DIVBY4  
+  if (!si_write_burst(SI_REG_MS0_P1, ms, 8)) return false;  
+  // CLK0_CTRL: fractional (0x0F) — без MSx_INT, чтобы не метать режим  
+  if (s_clk_ctrl[0] != 0x0F || s_divby4[0]) {  
+    if (!si_write(SI_REG_CLK0_CTRL, 0x80)) return false;  
+    delayMicroseconds(50);  
+    if (!si_write(SI_REG_CLK0_CTRL, 0x0F)) return false;  
+    s_clk_ctrl[0] = 0x0F;  
+    s_divby4[0] = false;  
+  }  
+  
+  memcpy(s_grid_regs, tmp, sizeof(tmp));  
+  s_grid_n = n;  
+  s_grid_pll = true;  
+  s_grid_div = d;  
+  Serial.printf("[PLL-T] grid: n=%u d=%u — переключение через PLLA\n", n, d);  
+  return true;  
+}  
 
 bool si5351_prepare_grid(const uint64_t* freqs_mHz, uint8_t n) {        
   if (n > SI_GRID_MAX || n == 0 || !s_present) return false;        
@@ -495,15 +586,21 @@ bool si5351_prepare_grid(const uint64_t* freqs_mHz, uint8_t n) {
                     (unsigned long long)(SI_PLL_MAX_HZ / 6));    
       return false;    
     }    
-  si_bus_claim();  
-  s_grid_n = 0;   // кэш невалиден сразу: при отказе ниже set_freq не  
-                  // возьмёт тоны, рассчитанные под прежний VCO  
-  // Проход 1: допуск 0.5 Гц. Проход 2: 5 Гц — на УКВ ошибка округления      
-  // PLLA (~±0.6 Гц на тон) не давала ни одному кандидату пройти.    
-  if (!si5351_tune_pll(freqs_mHz, n, 500)) {    
-    Serial.println("[PLL] pass1 tol=500 failed, retry tol=5000");    
-    if (!si5351_tune_pll(freqs_mHz, n, 5000)) return false;    
-  }    
+  si_bus_claim();    
+  s_grid_n = 0;   // кэш невалиден сразу: при отказе ниже set_freq не    
+                  // возьмёт тоны, рассчитанные под прежний VCO    
+  s_grid_pll = false;  
+  // Проход 1: допуск 0.5 Гц. Проход 2: 5 Гц — на УКВ ошибка округления        
+  // PLLA (~±0.6 Гц на тон) не давала ни одному кандидату пройти.      
+  if (!si5351_tune_pll(freqs_mHz, n, 500)) {      
+    Serial.println("[PLL] pass1 tol=500 failed, retry tol=5000");      
+    if (!si5351_tune_pll(freqs_mHz, n, 5000)) {  
+      // Обычная сетка невозможна (дробный MS при a<8 — шум, измерено).  
+      // PLL-per-tone: MS0 = целый d, на каждый тон перестраиваем PLLA  
+      // (VCO = f_tone * d, дробный PLL — spur ~23 Гц, но не шум).  
+      return si5351_prepare_grid_pll(freqs_mHz, n);  
+    }  
+  }      
   // Во временный массив: при ошибке на i-м тоне кэш не остаётся  
   // частично заполненным под новый VCO  
   uint8_t tmp_regs[SI_GRID_MAX][8];    
@@ -537,11 +634,23 @@ bool si5351_set_freq_mHz(uint64_t freq_mHz) {
   // один раз в prepare_grid перед посылкой; если RTC перепривяжет    
   // её посреди TX — транзакция вернёт false → TX_ABORT (редкий случай).    
       
-  const uint8_t* regs = nullptr;      
-  uint8_t tmp[8];  
-  for (uint8_t i = 0; i < s_grid_n; i++) {  
-    if (s_grid_mHz[i] == freq_mHz) { regs = s_grid_regs[i]; break; }  
-  }  
+  const uint8_t* regs = nullptr;          
+  uint8_t tmp[8];      
+  uint8_t idx = 0;  
+  for (uint8_t i = 0; i < s_grid_n; i++) {      
+    if (s_grid_mHz[i] == freq_mHz) { regs = s_grid_regs[i]; idx = i; break; }      
+  }      
+  // PLL-per-tone: regs = коэффициенты PLLA, а не MS0. Переключение =  
+  // запись PLLA + reset + захват (<1 мс). MS0 не трогаем — он целый d.  
+  if (regs && s_grid_pll) {      
+    if (!si_write_burst(SI_REG_MSNA_P1, regs, 8)) return false;      
+    if (!si_write(SI_REG_PLL_RESET, 0xA0)) return false;      
+    if (!si_pll_wait_lock_quiet()) return false;      
+    // Тень PLLA и s_vco_mHz — от фактически записанных коэффициентов  
+    memcpy(s_pll_regs, regs, 8);      
+    s_vco_mHz = s_grid_vco_mHz[idx];  
+    return true;        
+  }      
   if (!regs) {    
     if (!si5351_calc_multisynth(freq_mHz, tmp)) return false;    
     tmp[2] &= ~0x0C;                   // снять DIVBY4 после CARRIER >146 МГц    
@@ -553,15 +662,30 @@ bool si5351_set_freq_mHz(uint64_t freq_mHz) {
     // Выход в PDN на весь переход: сначала обычный MS0 (сброс DIVBY4    
     // в битах [3:2] регистра +2), потом fractional mode — иначе    
     // промежуточное состояние с несовместимыми настройками.    
-    if (!si_write(SI_REG_CLK0_CTRL, 0x80)) return false;   // CLKx_PDN=1      
-    delayMicroseconds(50);      
-    if (!si_write_burst(SI_REG_MS0_P1, regs, 8)) return false;    
-    if (!si_write(SI_REG_CLK0_CTRL, 0x0F)) return false;   // fractional      
-    s_divby4[0] = false;      
-    return true;    
+    if (!si_write(SI_REG_CLK0_CTRL, 0x80)) return false;   // CLKx_PDN=1  
+    delayMicroseconds(50);  
+    if (!si_write_burst(SI_REG_MS0_P1, regs, 8)) return false;  
+    // Сетка всегда fractional (0x0F): MSx_INT не переключаем на тонах —  
+    // метание integer/fractional на каждый символ хуже, чем джиттер  
+    // целого делителя в fractional-режиме.  
+    if (!si_write(SI_REG_CLK0_CTRL, 0x0F)) return false;  
+    s_divby4[0] = false;  
+    s_clk_ctrl[0] = 0x0F;  
+    return true;  
   }      
-  // 8-байтный пакет на MS0 — одна I2C-транзакция на смену тона        
-  return si_write_burst(SI_REG_MS0_P1, regs, 8);         
+  // CARRIER мог оставить MSx_INT=1 (чётный целый делитель) — для  
+  // дробного тона это несовместимо: сброс через PDN-цикл.  
+  if (s_clk_ctrl[0] != 0x0F) {  
+    if (!si_write(SI_REG_CLK0_CTRL, 0x80)) return false;  
+    delayMicroseconds(50);  
+    if (!si_write_burst(SI_REG_MS0_P1, regs, 8)) return false;  
+    if (!si_write(SI_REG_CLK0_CTRL, 0x0F)) return false;  
+    s_clk_ctrl[0] = 0x0F;  
+    s_divby4[0] = false;  
+    return true;  
+  }  
+  // 8-байтный пакет на MS0 — одна I2C-транзакция на смену тона  
+  return si_write_burst(SI_REG_MS0_P1, regs, 8);  
 }
   
 // ----------------------------------------------------------------------------  
@@ -608,8 +732,10 @@ void si5351_power_on() {
   }  
   delayMicroseconds(500);  
   si_pll_wait_lock("pwr");   // диагностика: захват после power-cycle  
-  s_divby4[0] = s_divby4[1] = s_divby4[2] = false;
-  s_grid_n = 0;   // MS0 в чипе стёрт — кэш сетки недействителен    
+  s_divby4[0] = s_divby4[1] = s_divby4[2] = false;  
+  s_clk_ctrl[0] = s_clk_ctrl[1] = s_clk_ctrl[2] = 0x0F;    
+  s_grid_n = 0;      // MS0 в чипе стёрт — кэш сетки недействителен  
+  s_grid_pll = false; // и режим: PLLA-коэффициенты кэша тоже стёрты  
 }    
 
 // ----------------------------------------------------------------------------    
@@ -647,9 +773,18 @@ bool si5351_carrier(uint8_t clk, uint64_t freq_mHz, bool on) {
                 (unsigned long long)(s_vco_mHz / 1000ULL));  
   
   if (f_hz > SI_PLL_MAX_HZ / 6) {  
-    // DIVBY4: единственный вариант — VCO = f*4  
-    uint64_t v = f_hz * 4;  
-    if (v < SI_PLL_MIN_HZ || v > 900000000ULL) return false;  
+    // DIVBY4: единственный вариант — VCO = f*4.  
+    // Мёртвая зона: f > 146.6 МГц требует VCO > 586 МГц при ÷4,  
+    // но f < 150 МГц даёт VCO < 600 МГц — ниже штатного минимума PLL.  
+    uint64_t v = f_hz * 4;    
+    if (v < SI_PLL_MIN_HZ || v > SI_PLL_WORK_MAX_HZ) {    
+      Serial.printf("[CARR] FAIL: f=%llu Hz — VCO=%llu Hz вне %llu..%llu "    
+                    "(мёртвая зона 146.7..150 МГц)\n",    
+                    (unsigned long long)f_hz, (unsigned long long)v,    
+                    (unsigned long long)SI_PLL_MIN_HZ,    
+                    (unsigned long long)SI_PLL_WORK_MAX_HZ);    
+      return false;    
+    }    
     best_vco = v * 1000ULL; divby4 = true;  
   } else {  
     // Кандидаты: текущий VCO + f*D для чётных D=6..12 в диапазоне  
@@ -736,52 +871,56 @@ bool si5351_carrier(uint8_t clk, uint64_t freq_mHz, bool on) {
     memcpy(s_pll_regs, pll_tmp, 8);    // захват подтверждён — фиксируем тень  
     si_dump_regs("PLLA", SI_REG_MSNA_P1, 8);    
     // Фактический VCO из записанных коэффициентов    
-    s_vco_mHz = (pa * SI_DENOM + pb) * XT / SI_DENOM;    
-    s_grid_n = 0;   // VCO сменился — кэш сетки от старого VCO невалиден    
-    Serial.printf("[CARR] VCO retuned: %llu Hz (%s)\n",    
+    s_vco_mHz = (pa * SI_DENOM + pb) * XT / SI_DENOM;      
+    s_grid_n = 0;      // VCO сменился — кэш сетки от старого VCO невалиден  
+    s_grid_pll = false; // и режим PLL-per-tone: MS0 перезаписан ниже  
+    Serial.printf("[CARR] VCO retuned: %llu Hz (%s)\n",      
                   (unsigned long long)(s_vco_mHz / 1000ULL),    
                   divby4 ? "D=4 DIVBY4" : "MS");    
   }    
     
-  uint8_t regs8[8];    
-  if (divby4) {    
-    // DIVBY4: P1=0 (a=4), P2=0, P3=1 + биты [3:2]=11 в MSx+2    
-    memset(regs8, 0, 8);    
-    regs8[1] = 0x01;                    // P3 = 1 (младший байт)    
-    regs8[2] = 0x0C;                    // MSx_DIVBY4    
-  } else {    
-    // MS считаем от ФАКТИЧЕСКОГО VCO (s_vco_mHz), а не от целевого    
-    // кандидата: pb округлялся, фактический VCO отличается на ~единицы    
-    // Гц — делитель из cand[i] давал бы систематический сдвиг частоты.    
-    uint64_t a2, p2, q2;      
-    if (!si_best_frac(s_vco_mHz, freq_mHz, 0, &a2, &p2, &q2) ||  
-        (p2 == 0 ? a2 < 4 : a2 < 8)) {      
-      // Фактический VCO не делится точно — ближайшая дробь в 1 Гц      
-      if (!si_best_frac(s_vco_mHz, freq_mHz, 1000, &a2, &p2, &q2) ||  
-          (p2 == 0 ? a2 < 4 : a2 < 8))      
-        return false;      
-    }      
-    si_pack_div(a2, p2, q2, regs8);    
-    regs8[2] &= ~0x0C;                  // снять DIVBY4, если был ранее    
-  }    
+  uint8_t regs8[8];  
+  uint64_t a2 = 0, p2 = 0, q2 = 1;   // фактический делитель MS — для MSx_INT  
+  if (divby4) {      
+    // DIVBY4: P1=0 (a=4), P2=0, P3=1 + биты [3:2]=11 в MSx+2      
+    memset(regs8, 0, 8);      
+    regs8[1] = 0x01;                    // P3 = 1 (младший байт)      
+    regs8[2] = 0x0C;                    // MSx_DIVBY4      
+  } else {      
+    // MS считаем от ФАКТИЧЕСКОГО VCO (s_vco_mHz), а не от целевого      
+    // кандидата: pb округлялся, фактический VCO отличается на ~единицы      
+    // Гц — делитель из cand[i] давал бы систематический сдвиг частоты.      
+    if (!si_best_frac(s_vco_mHz, freq_mHz, 0, &a2, &p2, &q2) ||    
+        (p2 == 0 ? a2 < 4 : a2 < 8)) {        
+      // Фактический VCO не делится точно — ближайшая дробь в 1 Гц        
+      if (!si_best_frac(s_vco_mHz, freq_mHz, 1000, &a2, &p2, &q2) ||    
+          (p2 == 0 ? a2 < 4 : a2 < 8))        
+        return false;        
+    }        
+    si_pack_div(a2, p2, q2, regs8);      
+    regs8[2] &= ~0x0C;                  // снять DIVBY4, если был ранее      
+  }      
       
   // Пишем MSx (база 42 + 8*clk)        
   if (!si_write_burst(SI_REG_MS0_P1 + 8 * clk, regs8, 8)) return false;        
         
-  // CLKx_CTRL (16+clk): powered up, src PLLA, drive 8 mA.    
-  // Обычный режим — 0x0F (fractional, INT=0): дробная часть делителя работает.    
-  // DIVBY4 — 0x4F (integer, INT=1): режим ÷4 целочисленный, fractional-    
-  // режим с ним несовместим — выход срывается.    
-  // При СМЕНЕ режима multisynth залипает внутренне (регистры пишутся,    
-  // но выход мёртв) — лечится power-cycle драйвера через CLKx_PDN.    
-  if (s_divby4[clk] != divby4) {      
-    if (!si_write(SI_REG_CLK0_CTRL + clk, 0x80)) return false;  // CLKx_PDN=1      
-    delayMicroseconds(50);      
+  // CLKx_CTRL (16+clk): powered up, src PLLA, drive 8 mA.  
+  // Бит 6 = MSx_INT: по AN619 для ЧЁТНОГО ЦЕЛОГО делителя (p=0, a чётное)  
+  // положен integer-режим — меньше джиттер. Для дробного и нечётного  
+  // целого — fractional (INT=0). DIVBY4 — всегда 0x4F.  
+  // При СМЕНЕ режима multisynth залипает внутренне — лечится  
+  // power-cycle драйвера через CLKx_PDN.  
+  bool ms_int = divby4 || (p2 == 0 && (a2 & 1) == 0);  
+  uint8_t new_ctrl = ms_int ? 0x4F : 0x0F;  
+  if (s_divby4[clk] != divby4 || s_clk_ctrl[clk] != new_ctrl) {  
+    if (!si_write(SI_REG_CLK0_CTRL + clk, 0x80)) return false;  // CLKx_PDN=1  
+    delayMicroseconds(50);  
     // Тень меняем только после подтверждённой записи нового режима —  
     // иначе при неудачной записи тень расходится с чипом.  
-    if (!si_write(SI_REG_CLK0_CTRL + clk, divby4 ? 0x4F : 0x0F)) return false;  
-    s_divby4[clk] = divby4;      
-  } else if (!si_write(SI_REG_CLK0_CTRL + clk, divby4 ? 0x4F : 0x0F)) {  
+    if (!si_write(SI_REG_CLK0_CTRL + clk, new_ctrl)) return false;  
+    s_divby4[clk] = divby4;  
+    s_clk_ctrl[clk] = new_ctrl;  
+  } else if (!si_write(SI_REG_CLK0_CTRL + clk, new_ctrl)) {  
     return false;  
   }  
       
