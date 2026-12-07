@@ -24,6 +24,8 @@
 #include "src/modes/mode_iface.h"  
 #include "src/modes/jtty_codec.h"
 #include "src/modes/jtty.h"
+#include "src/modes/rtty.h"        // rtty_load_message  
+#include "src/modes/rsid.h"        // rsid_load_code 
 #include "src/storage/flash_store.h"  
 #include "src/storage/file_manager.h"  
 #include "src/storage/config_parser.h"
@@ -125,10 +127,11 @@ static void st_config_update() {
   beacon_set_state(ST_IDLE);
 }  
   
-uint32_t g_tx_freq_override = 0;   // 0 = из задачи; >0 = принудительная частота    
-uint8_t  g_tx_mode_override = 0xFF; // 0xFF = из задачи; иначе ModeId (RTTYTX/RSIDTX)    
-char     g_tx_text[64] = {0};       // текст из RTTYTX <текст>; "" = build_tx_message    
-bool     g_rtty_invert = false;     // RTTYTX INV — инверсия mark/space    
+uint32_t g_tx_freq_override = 0;   // 0 = из задачи; >0 = принудительная частота      
+uint8_t  g_tx_mode_override = 0xFF; // 0xFF = из задачи; иначе ModeId (RTTYTX/RSIDTX)      
+char     g_tx_text[64] = {0};       // текст из RTTYTX <текст>; "" = build_tx_message      
+bool     g_rtty_invert = false;     // RTTYTX INV — инверсия mark/space      
+uint8_t  g_rsid_code = 39;          // код из RSIDTX <код>; 39 = RTTY-45 по умолчанию       
   
 static void st_tx_prepare() {      
   if (s_tx_task < 0 || s_tx_task >= MAX_SCHEDULE_TASKS) {    
@@ -183,7 +186,8 @@ static void st_tx_prepare() {
   bool load_ok;    
   switch (mode_id) {    
     case MODE_RTTY: load_ok = rtty_load_message(msg, g_rtty_invert); break;    
-    case MODE_RSID: load_ok = rsid_load_code(t->active ? t->param : 39); break;    
+    // Код RSID: из задачи (t->param) или из RSIDTX <код> (g_rsid_code)      
+    case MODE_RSID: load_ok = rsid_load_code(t->active ? t->param : g_rsid_code); break;      
     default:        load_ok = jtty_load_message(msg); break;    
   }    
   if (!load_ok) {        
@@ -248,9 +252,10 @@ static void st_tx_stop() {
   s_tx_task = -1;        
   s_tx_loop = false;                 // одноразовый режим: стоп снимает loop        
   g_tx_freq_override = 0;            // и принудительная частота        
-  g_tx_mode_override = 0xFF;         // и мода    
-  g_tx_text[0] = 0;                  // и текст    
-  g_rtty_invert = false;    
+  g_tx_mode_override = 0xFF;         // и мода      
+  g_tx_text[0] = 0;                  // и текст      
+  g_rtty_invert = false;      
+  g_rsid_code = 39;                  // и код RSID — к умолчанию      
   beacon_set_state(ST_IDLE);    
 }  
   

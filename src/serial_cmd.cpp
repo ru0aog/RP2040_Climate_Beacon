@@ -34,8 +34,9 @@
 #include "sensors.h"
 #include "storage/file_manager.h"
 #include "storage/flash_store.h"
-#include "storage/config_parser.h"
-#include "vfo/vfo.h"
+#include "storage/config_parser.h"  
+#include "modes/mode_iface.h"      // MODE_RTTY/MODE_RSID  
+#include "vfo/vfo.h"  
 #include "vfo/si5351_driver.h"  
 #include "scheduler.h"   // TaskItem, scheduler_tasks, MAX_SCHEDULE_TASKS
 #include "tusb.h"   // tud_cdc_available, tud_cdc_read_char

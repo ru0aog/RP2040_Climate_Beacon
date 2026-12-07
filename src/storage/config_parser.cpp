@@ -4,7 +4,8 @@
   
 #include "config_parser.h"  
 #include "../diagnostics.h"  
-  
+#include "../modes/mode_iface.h"   // MODE_JTTY/RTTY/RSID  
+
 HwConfig hw_cfg;  
 TxConfig tx_cfg;  
   
