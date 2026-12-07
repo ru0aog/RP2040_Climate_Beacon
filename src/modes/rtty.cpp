@@ -32,15 +32,15 @@ extern void vfo_si5351_set_deadline(uint64_t t_boundary_us);
 // ----------------------------------------------------------------------------  
 // ITA-2: коды LTRS (индекс = 'A'..'Z')  
 // ----------------------------------------------------------------------------  
-static const uint8_t ita2_ltrs[26] = {  
-   3, 25, 14,  9,  1, 13, 26, 20, 12, 11, 15, 18, 28,  
-   6, 24, 22, 23, 10,  5, 16,  7, 30, 19, 29, 21, 17  
-};  
+static const uint8_t ita2_ltrs[26] = {    
+   3, 25, 14,  9,  1, 13, 26, 20,  6, 11, 15, 18, 28,    
+  12, 24, 22, 23, 10,  5, 16,  7, 30, 19, 29, 21, 17    
+};    
 // FIGS для тех же кодов (0 = нет FIGS-эквивалента → шлём LTRS)  
 static const char ita2_figs[32] = {  
 // 0    1    2    3    4    5    6    7  
-   0,  '3',  0 , '-',  0 , '\'', ',', '7',  
-   0,  '$',  0 ,  0 , '8',  0 ,  0 , '(',  
+   0,  '3',  0 , '-',  0 , '\'', '8', '7',    
+   0,  '$',  0 ,  0 , ',',  0 ,  0 , '(',    
    0,  '+', ')', '2', '#', '6', '0', '1',  
    '9', '?', '&',  0 , '.', '/', '=',  0  
 };  
@@ -49,7 +49,19 @@ static const char ita2_figs[32] = {
 #define ITA2_SPACE 0x04  
 #define ITA2_CR    0x08  
 #define ITA2_LF    0x02  
-  
+
+// ----------------------------------------------------------------------------    
+// МТК-2: кириллица UTF-8 → коды (регистр RUS, сдвиг = 0x00)    
+// Индекс = код МТК-2, значение = Unicode (младший байт первым, как в референсе)    
+// ----------------------------------------------------------------------------    
+static const uint16_t mtk2_rus[32] = {  
+  0,      0x95D0, 0,      0x90D0, 0,      0xA1D0, 0x98D0, 0xA3D0,  // Е А С И У  
+  0,      0x94D0, 0xA0D0, 0x99D0, 0x9DD0, 0xA4D0, 0xA6D0, 0x9AD0,  // Д Р Й Н Ф Ц К  
+  0xA2D0, 0x97D0, 0x9BD0, 0x92D0, 0xA5D0, 0xABD0, 0x9FD0, 0xAFD0,  // Т З Л В Х Ы П Я  
+  0x9ED0, 0x91D0, 0x93D0, 0,      0x9CD0, 0xACD0, 0xA8D0, 0        // О Б Г М Ь Ш  
+};  
+#define MTK2_RUS  0x00   // код сдвига в русский регистр (blank)    
+
 // ----------------------------------------------------------------------------  
 // Состояние сеанса  
 // ----------------------------------------------------------------------------  
@@ -79,43 +91,53 @@ static const ModeDesc* rtty_desc(void) { return &s_desc; }
 // ----------------------------------------------------------------------------  
 static uint16_t rtty_encode(const char* msg, uint8_t* tones, uint16_t buf_size) {  
   // s_dur заполняется параллельно; buf_size применим и к нему  
-  uint16_t n = 0;  
-  bool figs = false;                      // текущий регистр  
+  uint16_t n = 0;    
+  uint8_t reg = 0;                        // 0=LTRS, 1=FIGS, 2=RUS    
   
   // DIDLE: 8 бит mark в начале — даёт декодеру захват  
   for (int i = 0; i < 8 && n < buf_size; i++) { tones[n] = RTTY_MARK; s_dur[n] = 2; n++; }  
   
-  for (const char* p = msg; *p && n + 8 < buf_size; p++) {  
-    char c = *p;  
-    uint8_t code; bool need_figs = false;  
-  
-    if (c >= 'a' && c <= 'z') c -= 32;  
-    if (c >= 'A' && c <= 'Z')      code = ita2_ltrs[c - 'A'];  
-    else if (c == ' ')             code = ITA2_SPACE;  
-    else if (c == '\r')            code = ITA2_CR;  
-    else if (c == '\n')            code = ITA2_LF;  
-    else {  
-      // поиск в FIGS  
-      code = 0xFF;  
-      for (uint8_t k = 0; k < 32; k++)  
-        if (ita2_figs[k] == c) { code = k; need_figs = true; break; }  
-      if (code == 0xFF) continue;         // символ вне ITA-2 — пропуск  
-    }  
-  
-    // Переключение регистра  
-    if (need_figs && !figs) {  
-      uint8_t s = ITA2_FIGS;  
-      tones[n] = RTTY_SPACE; s_dur[n] = 2; n++;  
-      for (int b = 0; b < 5; b++) { tones[n] = (s >> b) & 1; s_dur[n] = 2; n++; }  
-      tones[n] = RTTY_MARK; s_dur[n] = 3; n++;  
-      figs = true;  
-    } else if (!need_figs && figs) {  
-      uint8_t s = ITA2_LTRS;  
-      tones[n] = RTTY_SPACE; s_dur[n] = 2; n++;  
-      for (int b = 0; b < 5; b++) { tones[n] = (s >> b) & 1; s_dur[n] = 2; n++; }  
-      tones[n] = RTTY_MARK; s_dur[n] = 3; n++;  
-      figs = false;  
-    }  
+  for (const char* p = msg; *p && n + 8 < buf_size; p++) {    
+    uint8_t c = (uint8_t)*p;    
+    uint8_t code; uint8_t need_reg = 0;   // 0=LTRS, 1=FIGS, 2=RUS    
+    
+    // Кириллица UTF-8: пары 0xD0/0xD1 + второй байт    
+    if (c == 0xD0 || c == 0xD1) {    
+      uint8_t c2 = (uint8_t)p[1];    
+      if (!c2) break;    
+      p++;                                // съели второй байт    
+      uint16_t u = ((uint16_t)c2 << 8) | c;    
+      // строчные -> заглавные: а..п (D0 B0..BF) -> А..П (D0 90..9F),    
+      // р..я (D1 80..8F) -> Р..Я (D0 A0..AF); Ё/ё -> Е    
+      if (c == 0xD0 && c2 >= 0xB0 && c2 <= 0xBF) u = ((uint16_t)(c2 - 0x20) << 8) | 0xD0;    
+      else if (c == 0xD1 && c2 >= 0x80 && c2 <= 0x8F) u = ((uint16_t)(c2 + 0x20) << 8) | 0xD0;    
+      if (u == 0x81D0 || u == 0x91D0) u = 0x95D0;   // Ё/ё -> Е    
+      code = 0xFF;    
+      for (uint8_t k = 0; k < 32; k++)    
+        if (mtk2_rus[k] == u) { code = k; need_reg = 2; break; }    
+      if (code == 0xFF) continue;         // буква вне МТК-2 — пропуск    
+    } else {    
+      if (c >= 'a' && c <= 'z') c -= 32;    
+      if (c >= 'A' && c <= 'Z')      code = ita2_ltrs[c - 'A'];    
+      else if (c == ' ')             code = ITA2_SPACE;    
+      else if (c == '\r')            code = ITA2_CR;    
+      else if (c == '\n')            code = ITA2_LF;    
+      else {    
+        code = 0xFF;    
+        for (uint8_t k = 0; k < 32; k++)    
+          if (ita2_figs[k] == (char)c) { code = k; need_reg = 1; break; }    
+        if (code == 0xFF) continue;       // символ вне ITA-2 — пропуск    
+      }    
+    }    
+    
+    // Переключение регистра (LTRS/FIGS/RUS)    
+    if (need_reg != reg) {    
+      uint8_t s = (need_reg == 1) ? ITA2_FIGS : (need_reg == 2) ? MTK2_RUS : ITA2_LTRS;    
+      tones[n] = RTTY_SPACE; s_dur[n] = 2; n++;    
+      for (int b = 0; b < 5; b++) { tones[n] = (s >> b) & 1; s_dur[n] = 2; n++; }    
+      tones[n] = RTTY_MARK; s_dur[n] = 3; n++;    
+      reg = need_reg;    
+    }    
   
     // start + 5 бит LSB-first + stop 1.5  
     tones[n] = RTTY_SPACE; s_dur[n] = 2; n++;  
