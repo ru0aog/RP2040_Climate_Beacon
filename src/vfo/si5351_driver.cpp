@@ -640,30 +640,20 @@ bool si5351_set_freq_mHz(uint64_t freq_mHz) {
   for (uint8_t i = 0; i < s_grid_n; i++) {      
     if (s_grid_mHz[i] == freq_mHz) { regs = s_grid_regs[i]; idx = i; break; }      
   }      
-  // PLL-per-tone: regs = коэффициенты PLLA, а не MS0. Переключение =    
-  // запись PLLA + reset + захват (<1 мс). MS0 не трогаем — он целый d.    
-  // Выход глушим на время перестройки: транзиент VCO во время    
-  // PLL_RESET + захват — широкополосный всплеск на каждом символе    
-  // (виден на водопаде). Провал несущей ~1.5 мс на границе слота    
-  // 32 мс декодеру JTTY не мешает.    
-  if (regs && s_grid_pll) {          
-    uint8_t clk = hw_cfg.si5351_clk_out & 0x03;      
-    uint8_t oeb_off = s_oeb_shadow | (1 << clk);      
-    if (!si_write(SI_REG_OUTPUT_EN, oeb_off)) return false;   // mute      
-    if (!si_write_burst(SI_REG_MSNA_P1, regs, 8)) return false;          
-    // БЕЗ PLL_RESET: b меняется на ~0.002% — PLL плавно дотягивает VCO    
-    // (узкий чирп ~200 мкс) вместо широкополосного транзиента после    
-    // reset + relock. Захват не теряется — wait_lock для контроля.    
-    if (!si_pll_wait_lock_quiet()) {      
-      si_write(SI_REG_OUTPUT_EN, s_oeb_shadow);   // вернуть выход при отказе      
-      return false;      
-    }      
-    // Тень PLLA и s_vco_mHz — от фактически записанных коэффициентов      
-    memcpy(s_pll_regs, regs, 8);          
-    s_vco_mHz = s_grid_vco_mHz[idx];      
-    if (!si_write(SI_REG_OUTPUT_EN, s_oeb_shadow)) return false;  // unmute      
-    return true;            
-  }          
+  // PLL-per-tone: regs = коэффициенты PLLA, а не MS0. Переключение =  
+  // запись PLLA без reset и без глушения выхода: b меняется на ~0.002%,  
+  // PLL плавно дотягивает VCO — узкий чирп ~200 мкс вместо широкого  
+  // транзиента после reset+relock. Mute/unmute через OEB убран: сам  
+  // давал амплитудные щелчки на каждом символе (всплески на водопаде).  
+  // MS0 не трогаем — он целый d.  
+  if (regs && s_grid_pll) {  
+    if (!si_write_burst(SI_REG_MSNA_P1, regs, 8)) return false;  
+    if (!si_pll_wait_lock_quiet()) return false;   // контроль захвата  
+    // Тень PLLA и s_vco_mHz — от фактически записанных коэффициентов  
+    memcpy(s_pll_regs, regs, 8);  
+    s_vco_mHz = s_grid_vco_mHz[idx];  
+    return true;  
+  }  
   if (!regs) {    
     if (!si5351_calc_multisynth(freq_mHz, tmp)) return false;    
     tmp[2] &= ~0x0C;                   // снять DIVBY4 после CARRIER >146 МГц    
