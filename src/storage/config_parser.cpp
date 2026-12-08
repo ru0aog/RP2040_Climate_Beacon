@@ -229,18 +229,20 @@ void fm_default_tx_txt(uint8_t* buf, uint32_t* out_len) {
     "[TASK_00]=JTTY,DAILY,00:00,23:59,60,3600000\r\n");
 }  
   
-void fm_default_readme_txt(uint8_t* buf, uint32_t* out_len) {  
-  *out_len = put_str(buf,  
-    "RP2040_Climate_Beacon — метео-маяк JTTY\r\n"  
-    "=======================================\r\n"  
-    "SET.TXT  — железные настройки (пины, VFO, отладка)\r\n"  
-    "TX.TXT   — расписание передач и позывной\r\n"  
-    "DEVICES.TBL — таблица найденных устройств (не редактировать)\r\n"  
-    "LOG.TXT  — суточный климат-отчёт\r\n"  
-    "SHEM.GIF — схема подключения\r\n"  
-    "\r\n"  
-    "После правки SET.TXT/TX.TXT сохраните файл и дождитесь\r\n"  
-    "применения конфигурации (~1 с). Передача прерывается.\r\n");  
+void fm_default_readme_txt(uint8_t* buf, uint32_t* out_len) {    
+  static const char kReadme[] =    
+    "RP2040_Climate_Beacon — метео-маяк JTTY\r\n"    
+    "=======================================\r\n"    
+    "SET.TXT  — железные настройки (пины, VFO, отладка)\r\n"    
+    "TX.TXT   — расписание передач и позывной\r\n"    
+    "DEVICES.TBL — таблица найденных устройств (не редактировать)\r\n"    
+    "LOG.TXT  — суточный климат-отчёт\r\n"    
+    "SHEM.GIF — схема подключения\r\n"    
+    "\r\n"    
+    "После правки SET.TXT/TX.TXT сохраните файл и дождитесь\r\n"    
+    "применения конфигурации (~1 с). Передача прерывается.\r\n";    
+  *out_len = sizeof(kReadme) - 1;    
+  if (buf) memcpy(buf, kReadme, *out_len);   // NULL → только длина    
 }  
   
 void fm_default_devices(uint8_t* buf, uint32_t* out_len) {  
@@ -250,4 +252,14 @@ void fm_default_devices(uint8_t* buf, uint32_t* out_len) {
   
 void fm_default_log(uint8_t* buf, uint32_t* out_len) {  
   *out_len = put_str(buf, "; Climate log RP2040_Climate_Beacon\r\n");  
+}  
+
+// Read-only источник README.TXT для msc_read_cb (file_manager.cpp).  
+// Генерация одноразовая — дальше живёт в статическом буфере.  
+const uint8_t* fm_readme_data(uint32_t* len) {  
+  static uint8_t  s_readme[10 * 512];   // = FM_README max_size  
+  static uint32_t s_len = 0;  
+  if (!s_len) fm_default_readme_txt(s_readme, &s_len);  
+  *len = s_len;  
+  return s_readme;  
 }  

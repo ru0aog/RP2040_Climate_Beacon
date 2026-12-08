@@ -70,3 +70,4 @@ void fm_default_log       (uint8_t* buf, uint32_t* out_len);
 // Глобальные экземпляры конфигурации (заполняются в CONFIG_UPDATE)  
 extern HwConfig hw_cfg;  
 extern TxConfig tx_cfg;  
+const uint8_t* fm_readme_data(uint32_t* len);  
