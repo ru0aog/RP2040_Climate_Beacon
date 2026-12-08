@@ -370,7 +370,8 @@ static void serial_cmd_exec(char* cmd) {
   else if (!strcmp(cmd, "SCAN"))    { board_init(BI_FULL_SCAN); cmd_devtable(); }    
   else if (!strcmp(cmd, "DEVTABLE")) cmd_devtable();    
   else if (!strcmp(cmd, "DEVICES")) cmd_devices();  
-  else if (!strcmp(cmd, "FMTEST"))  cmd_fmtest();  
+  else if (!strcmp(cmd, "FMTEST"))  cmd_fmtest();
+  else if (!strcmp(cmd, "FMAP"))    cmd_fmap();
   else if (!strcmp(cmd, "FMTABLE")) cmd_fmtable();  
   else if (!strcmp(cmd, "LOGDUMP")) cmd_logdump();  
   else if (!strcmp(cmd, "CLIMATE")) cmd_climate();    
@@ -455,3 +456,85 @@ void serial_cmd_poll() {
     }  
   }  
 }  
+
+// ----------------------------------------------------------------------------    
+// FMAP — RLE-сканер flash: диапазоны секторов с одинаковым статусом.    
+// Только чтение через XIP — erase/program не используется.    
+// Порт cli_fmap() из af_cli.cpp (RP2040_audio_dsp).    
+// ----------------------------------------------------------------------------    
+#include <hardware/flash.h>    
+#include <pico/platform.h>   // XIP_BASE    
+  
+typedef enum {    
+    FM_FW,          // прошивка    
+    FM_FREE,        // пусто (всё 0xFF)    
+    FM_LOG_EMPTY,   // регион лога, пустой    
+    FM_LOG_DATA,    // регион лога, есть данные    
+    FM_STORE,       // слоты flash_store (SET/TX/DEVICES/PASSPORT/LOG-obj)    
+    FM_DATA,        // данные вне известных регионов    
+} fmap_class_t;    
+  
+static fmap_class_t fmap_classify(uint32_t off, bool empty) {    
+    const uint32_t store_off = PICO_FLASH_SIZE_BYTES - FS_STORE_BYTES;    
+    if (off >= store_off) return FM_STORE;    
+    if (off >= FS_LOG_FLASH_OFF &&    
+        off <  FS_LOG_FLASH_OFF + FS_LOG_FLASH_LEN)    
+        return empty ? FM_LOG_EMPTY : FM_LOG_DATA;    
+    if (empty) return FM_FREE;    
+    return (off < FS_LOG_FLASH_OFF) ? FM_FW : FM_DATA;    
+}    
+  
+static const char* fmap_name(fmap_class_t c) {    
+    switch (c) {    
+        case FM_FW:        return "firmware";    
+        case FM_FREE:      return "free";    
+        case FM_LOG_EMPTY: return "log(empty)";    
+        case FM_LOG_DATA:  return "log(DATA)";    
+        case FM_STORE:     return "flash_store";    
+        default:           return "data?";    
+    }    
+}    
+  
+static void cmd_fmap(void) {    
+    const uint32_t FSZ  = PICO_FLASH_SIZE_BYTES;    
+    const uint32_t SEC  = FLASH_SECTOR_SIZE;    
+    const uint32_t NSEC = FSZ / SEC;    
+    const uint8_t* base = (const uint8_t*)XIP_BASE;    
+  
+    Serial.printf("# fmap: flash=%lu KB sectors=%lu log=%06lx..%06lx store=%06lx..%06lx\n",    
+                  (unsigned long)(FSZ / 1024), (unsigned long)NSEC,    
+                  (unsigned long)FS_LOG_FLASH_OFF,    
+                  (unsigned long)(FS_LOG_FLASH_OFF + FS_LOG_FLASH_LEN - 1),    
+                  (unsigned long)(FSZ - FS_STORE_BYTES),    
+                  (unsigned long)(FSZ - 1));    
+  
+    fmap_class_t run_cls = (fmap_class_t)-1;    
+    uint32_t run_start = 0, fw_end = 0;    
+  
+    for (uint32_t s = 0; s <= NSEC; s++) {    
+        fmap_class_t cls = FM_FREE;    
+        if (s < NSEC) {    
+            uint32_t off = s * SEC;    
+            const uint32_t* w = (const uint32_t*)(base + off);    
+            bool empty = true;    
+            for (uint32_t i = 0; i < SEC / 4; i++)    
+                if (w[i] != 0xFFFFFFFFu) { empty = false; break; }    
+            cls = fmap_classify(off, empty);    
+            if (!empty && off < FS_LOG_FLASH_OFF) fw_end = off + SEC;    
+        }    
+        if (s == NSEC || cls != run_cls) {    
+            if (run_cls != (fmap_class_t)-1)    
+                Serial.printf("# %06lx..%06lx  %4lu KB  %s\n",    
+                              (unsigned long)run_start,    
+                              (unsigned long)(s * SEC - 1),    
+                              (unsigned long)((s * SEC - run_start) / 1024),    
+                              fmap_name(run_cls));    
+            run_cls = cls; run_start = s * SEC;    
+        }    
+        if ((s & 0x3F) == 0) Serial.flush();    
+    }    
+    Serial.printf("# fmap: firmware end ~0x%06lx, free before log ~%lu KB\n",    
+                  (unsigned long)fw_end,    
+                  (unsigned long)((FS_LOG_FLASH_OFF - fw_end) / 1024));    
+}
+

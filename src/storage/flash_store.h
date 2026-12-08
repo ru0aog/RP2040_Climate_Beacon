@@ -86,3 +86,8 @@ void flash_store_update_passport(const HwPassport* p); // ставит FREQ_PASS
 const uint8_t* flash_store_log_data();  
 uint32_t       flash_store_log_len();  
 void flash_store_update_log(const uint8_t* data, uint32_t len); // ставит FREQ_LOG  
+
+// Окно лога: 512 КБ непосредственно перед слотами flash_store    
+#define FS_LOG_FLASH_LEN   (512u * 1024u)                    // 512 КБ → лог ≤ ~500 КБ    
+#define FS_STORE_BYTES     (FOBJ_COUNT * FS_SLOTS * FS_SECTOR_SIZE)   // 160 КБ    
+#define FS_LOG_FLASH_OFF   (PICO_FLASH_SIZE_BYTES - FS_STORE_BYTES - FS_LOG_FLASH_LEN)    
