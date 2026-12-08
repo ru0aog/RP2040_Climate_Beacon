@@ -8,19 +8,19 @@
 //  - протокол FLASH-SAFE EXECUTE: весь код/данные операции в SRAM.  
 // ============================================================================  
   
-#include <Arduino.h>  
+#include <Arduino.h>    
+#include <hardware/flash.h>   // PICO_FLASH_SIZE_BYTES, FLASH_SECTOR_SIZE, FLASH_PAGE_SIZE    
   
 // ----------------------------------------------------------------------------  
 // Типы хранимых объектов (каждый — свой набор слотов)  
 // ----------------------------------------------------------------------------  
-enum FlashObjType : uint8_t {    
-  FOBJ_SET = 0,       // содержимое SET.TXT    
-  FOBJ_TX,            // содержимое TX.TXT    
-  FOBJ_DEVICES,       // DEVICES.TBL    
-  FOBJ_HWPASSPORT,    
-  FOBJ_LOG,           // LOG.TXT — лог, read-only для USB-хоста    
-  FOBJ_COUNT    
-};    
+enum FlashObjType : uint8_t {      
+  FOBJ_SET = 0,       // содержимое SET.TXT      
+  FOBJ_TX,            // содержимое TX.TXT      
+  FOBJ_DEVICES,       // DEVICES.TBL      
+  FOBJ_HWPASSPORT,      
+  FOBJ_COUNT          // 4 объекта — LOG.TXT живёт в отдельном окне, не в слотах    
+};      
   
 // ----------------------------------------------------------------------------  
 // Аппаратный паспорт устройства (FOBJ_HWPASSPORT)  
@@ -38,13 +38,14 @@ struct HwPassport {
 // MSC callback только ставит запрос; коммит — из loop() в состоянии  
 // CONFIG_UPDATE / LOG_FLUSH через flash_store_commit().  
 // ----------------------------------------------------------------------------  
-enum FlashReq : uint8_t {    
-  FREQ_NONE = 0,    
-  FREQ_CONFIG,        // записать SET.TXT + TX.TXT (новое поколение каждого)      
-  FREQ_PASSPORT,      // записать аппаратный паспорт    
-  FREQ_DEVICES,       // записать таблицу устройств    
-  FREQ_LOG            // записать LOG.TXT    
-};    
+enum FlashReq : uint8_t {      
+  FREQ_NONE = 0,      
+  FREQ_CONFIG,        // записать SET.TXT + TX.TXT (новое поколение каждого)        
+  FREQ_PASSPORT,      // записать аппаратный паспорт      
+  FREQ_DEVICES        // записать таблицу устройств    
+  // FREQ_LOG удалён: лог пишется напрямую через flash_log_append(),    
+  // без очереди — append-only окно не требует транзакционности    
+};      
   
 // ----------------------------------------------------------------------------  
 // API  
@@ -82,12 +83,21 @@ bool flash_store_write(FlashObjType t, const uint8_t* data, uint32_t len);
 const HwPassport* flash_store_passport();  
 void flash_store_update_passport(const HwPassport* p); // ставит FREQ_PASSPORT  
 
-// Доступ к логу (RAM-кэш, персистентность через FREQ_LOG + commit).  
-const uint8_t* flash_store_log_data();  
+// Лог — append-only окно 512 КБ во Flash (FS_LOG_FLASH_OFF).  
+// Длина восстанавливается сканом окна в flash_store_init.  
+const uint8_t* flash_store_log_data();              // XIP-указатель на данные  
 uint32_t       flash_store_log_len();  
-void flash_store_update_log(const uint8_t* data, uint32_t len); // ставит FREQ_LOG  
+bool           flash_log_append(const uint8_t* data, uint32_t len);  // дописать (wrap → clear)  
+bool           flash_log_clear();                   // стереть окно + заголовок  
 
+// ----------------------------------------------------------------------------    
+// Геометрия Flash    
+// ----------------------------------------------------------------------------    
+#define FS_SECTOR_SIZE     4096u          // сектор стирания RP2040    
+#define FS_SLOTS           8u             // слотов на каждый тип объекта    
+#define FS_STORE_BYTES     (FOBJ_COUNT * FS_SLOTS * FS_SECTOR_SIZE)   // 4×8×4КБ = 128 КБ    
+  
 // Окно лога: 512 КБ непосредственно перед слотами flash_store    
 #define FS_LOG_FLASH_LEN   (512u * 1024u)                    // 512 КБ → лог ≤ ~500 КБ    
-#define FS_STORE_BYTES     (FOBJ_COUNT * FS_SLOTS * FS_SECTOR_SIZE)   // 160 КБ    
 #define FS_LOG_FLASH_OFF   (PICO_FLASH_SIZE_BYTES - FS_STORE_BYTES - FS_LOG_FLASH_LEN)    
+#define FS_LOG_MAGIC       0x4C4F4731u   // "LOG1" — маркер валидного окна    

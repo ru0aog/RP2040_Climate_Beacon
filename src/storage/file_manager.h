@@ -89,3 +89,5 @@ uint32_t fm_file_max_size(FmFileId id);
 
 void fm_set_ready(void);                 // диск "вставлен" для хоста  
 bool fm_is_ready(void);  
+
+void fm_log_append(const uint8_t* data, uint32_t len);  

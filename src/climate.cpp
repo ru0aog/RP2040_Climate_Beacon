@@ -142,41 +142,35 @@ bool climate_flush_due() {
   return false;  
 }  
   
-void climate_flush() {  
-  if (s_count == 0) return;  
-  
-  uint16_t y; uint8_t mo, d, h, mi, se, wd;  
-  rtc_get_datetime(&y, &mo, &d, &h, &mi, &se, &wd);  
-  s_last_flush_day = d;  
-  s_flush_seq++;  
-  
-  // Формируем блок: заголовок + строки CSV  
-  // Читаем существующий LOG.TXT, дописываем блок в конец  
-  uint32_t old_len = fm_file_size(FM_LOG);  
-  const uint32_t cap = fm_file_max_size(FM_LOG);
-  
-  static uint8_t log_buf[64 * 1024];   // окно LOG.TXT целиком (RAM-диск)  
-  if (old_len > cap - 4096) old_len = 0;  // переполнение → ротация с нуля  
-  memcpy(log_buf, fm_file_data(FM_LOG), old_len);  
-  
-  int n = snprintf((char*)log_buf + old_len, cap - old_len,  
-    "#BLK %lu %04u-%02u-%02u rows=%u\r\n",  
-    (unsigned long)s_flush_seq, y, mo, d, s_count);  
-  
-  for (uint8_t i = 0; i < s_count && n > 0; i++) {  
-    ClimateSample* s = &s_buf[i];  
-    n += snprintf((char*)log_buf + old_len + n, cap - old_len - n,  
-      "%04u,%.1f,%.1f,%.1f\r\n",  
-      s->minute_of_day, s->temp_c, s->press_hpa, s->humid_pct);  
-  }  
-  
-  fm_file_write(FM_LOG, log_buf, old_len + n);  
-  flash_store_request(FREQ_CONFIG);   // образ диска → Flash из loop()  
-  
-  s_count = 0;  
-  s_stats.valid = false;  
-  s_stat_n = 0;  
-}  
+void climate_flush() {    
+  if (s_count == 0) return;    
+    
+  uint16_t y; uint8_t mo, d, h, mi, se, wd;    
+  rtc_get_datetime(&y, &mo, &d, &h, &mi, &se, &wd);    
+  s_last_flush_day = d;    
+  s_flush_seq++;    
+    
+  // Блок дописывается в append-окно лога (512 КБ во Flash) —    
+  // читать весь файл в RAM и перезаписывать его больше не нужно.    
+  // Переполнение окна обрабатывает flash_log_append (wrap → clear).    
+  char line[96];    
+  int n = snprintf(line, sizeof(line),    
+    "#BLK %lu %04u-%02u-%02u rows=%u\r\n",    
+    (unsigned long)s_flush_seq, y, mo, d, s_count);    
+  if (n > 0) fm_log_append((const uint8_t*)line, (uint32_t)n);    
+    
+  for (uint8_t i = 0; i < s_count; i++) {    
+    ClimateSample* s = &s_buf[i];    
+    n = snprintf(line, sizeof(line),    
+      "%04u,%.1f,%.1f,%.1f\r\n",    
+      s->minute_of_day, s->temp_c, s->press_hpa, s->humid_pct);    
+    if (n > 0) fm_log_append((const uint8_t*)line, (uint32_t)n);    
+  }    
+    
+  s_count = 0;    
+  s_stats.valid = false;    
+  s_stat_n = 0;    
+}    
   
 // ----------------------------------------------------------------------------  
 const ClimateStats* climate_stats()  { return &s_stats; }  
