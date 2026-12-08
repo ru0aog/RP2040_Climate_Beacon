@@ -51,8 +51,10 @@ static inline uint32_t slot_addr(FlashObjType t, uint8_t slot) {
 // ----------------------------------------------------------------------------  
 static uint32_t  s_seq[FOBJ_COUNT];        // последнее валидное поколение  
 static int8_t    s_cur_slot[FOBJ_COUNT];   // слот последнего валидного, -1 = нет  
-static volatile uint8_t s_requests = 0;    // битовая маска FlashReq  
-static HwPassport s_passport;              // RAM-кэш паспорта  
+static volatile uint8_t s_requests = 0;    // битовая маска FlashReq    
+static HwPassport s_passport;              // RAM-кэш паспорта    
+static uint8_t  s_log_data[FS_DATA_MAX - 4];  // RAM-кэш LOG.TXT (≤4076 байт)    
+static uint32_t s_log_len = 0;    
   
 // ----------------------------------------------------------------------------  
 // CRC32 (полином 0xEDB88320, как в V1)  
@@ -99,9 +101,10 @@ void flash_store_init() {
                        sizeof(s_passport)) == 0) {  
     // Паспорта нет — первый старт: нулевой, заполнит OCTEST  
   }  
-  s_passport.boot_count++;  
-  s_requests = 0;  
-}  
+  s_passport.boot_count++;    
+  s_log_len = flash_store_read(FOBJ_LOG, s_log_data, sizeof(s_log_data));    
+  s_requests = 0;    
+}    
   
 // ----------------------------------------------------------------------------  
 // Чтение: [0..3] длина, [4..] данные  
@@ -220,14 +223,19 @@ bool flash_store_commit() {
       ok = false;  
     s_requests &= ~(1u << FREQ_DEVICES);  
   }  
-  if (s_requests & (1u << FREQ_PASSPORT)) {  
-    if (!flash_store_write(FOBJ_HWPASSPORT,  
-                          (const uint8_t*)&s_passport, sizeof(s_passport)))
-      ok = false;  
-    s_requests &= ~(1u << FREQ_PASSPORT);  
-  }  
-  return ok;  
-}  
+  if (s_requests & (1u << FREQ_PASSPORT)) {    
+    if (!flash_store_write(FOBJ_HWPASSPORT,    
+                          (const uint8_t*)&s_passport, sizeof(s_passport)))  
+      ok = false;    
+    s_requests &= ~(1u << FREQ_PASSPORT);    
+  }    
+  if (s_requests & (1u << FREQ_LOG)) {    
+    if (!flash_store_write(FOBJ_LOG, s_log_data, s_log_len))    
+      ok = false;    
+    s_requests &= ~(1u << FREQ_LOG);    
+  }    
+  return ok;    
+}    
   
 const HwPassport* flash_store_passport() { return &s_passport; }  
   
@@ -235,3 +243,20 @@ void flash_store_update_passport(const HwPassport* p) {
   memcpy(&s_passport, p, sizeof(s_passport));  
   flash_store_request(FREQ_PASSPORT);  
 }  
+
+// Доступ к логу (RAM-кэш, персистентность через FREQ_LOG + commit).  
+const uint8_t* flash_store_log_data() { return s_log_data; }  
+uint32_t       flash_store_log_len()  { return s_log_len; }  
+  
+void flash_store_update_log(const uint8_t* data, uint32_t len) {  
+  if (len > sizeof(s_log_data)) len = sizeof(s_log_data);  
+  // Данные не изменились → запрос не ставим: лишняя запись во Flash  
+  // не нужна (случай fm_init: загрузили из FOBJ_LOG и тут же  
+  // перезаписали бы тем же содержимым).  
+  if (len == s_log_len && (len == 0 || !memcmp(s_log_data, data, len)))  
+    return;  
+  memcpy(s_log_data, data, len);  
+  s_log_len = len;  
+  flash_store_request(FREQ_LOG);  
+}  
+

@@ -13,13 +13,14 @@
 // ----------------------------------------------------------------------------  
 // Типы хранимых объектов (каждый — свой набор слотов)  
 // ----------------------------------------------------------------------------  
-enum FlashObjType : uint8_t {  
-  FOBJ_SET = 0,       // содержимое SET.TXT (≤ 10 КБ → 3 слота по 4 КБ? нет — см. ниже)  
-  FOBJ_TX,            // содержимое TX.TXT  
-  FOBJ_DEVICES,       // DEVICES.TBL  
-  FOBJ_HWPASSPORT,  
-  FOBJ_COUNT  
-};  
+enum FlashObjType : uint8_t {    
+  FOBJ_SET = 0,       // содержимое SET.TXT    
+  FOBJ_TX,            // содержимое TX.TXT    
+  FOBJ_DEVICES,       // DEVICES.TBL    
+  FOBJ_HWPASSPORT,    
+  FOBJ_LOG,           // LOG.TXT — лог, read-only для USB-хоста    
+  FOBJ_COUNT    
+};    
   
 // ----------------------------------------------------------------------------  
 // Аппаратный паспорт устройства (FOBJ_HWPASSPORT)  
@@ -37,12 +38,13 @@ struct HwPassport {
 // MSC callback только ставит запрос; коммит — из loop() в состоянии  
 // CONFIG_UPDATE / LOG_FLUSH через flash_store_commit().  
 // ----------------------------------------------------------------------------  
-enum FlashReq : uint8_t {  
-  FREQ_NONE = 0,  
-  FREQ_CONFIG,        // записать SET.TXT + TX.TXT (новое поколение каждого)    
-  FREQ_PASSPORT,      // записать аппаратный паспорт  
-  FREQ_DEVICES        // записать таблицу устройств  
-};  
+enum FlashReq : uint8_t {    
+  FREQ_NONE = 0,    
+  FREQ_CONFIG,        // записать SET.TXT + TX.TXT (новое поколение каждого)      
+  FREQ_PASSPORT,      // записать аппаратный паспорт    
+  FREQ_DEVICES,       // записать таблицу устройств    
+  FREQ_LOG            // записать LOG.TXT    
+};    
   
 // ----------------------------------------------------------------------------  
 // API  
@@ -79,3 +81,8 @@ bool flash_store_write(FlashObjType t, const uint8_t* data, uint32_t len);
 // Доступ к аппаратному паспорту (кэш в RAM, обновляется при commit).  
 const HwPassport* flash_store_passport();  
 void flash_store_update_passport(const HwPassport* p); // ставит FREQ_PASSPORT  
+
+// Доступ к логу (RAM-кэш, персистентность через FREQ_LOG + commit).  
+const uint8_t* flash_store_log_data();  
+uint32_t       flash_store_log_len();  
+void flash_store_update_log(const uint8_t* data, uint32_t len); // ставит FREQ_LOG  

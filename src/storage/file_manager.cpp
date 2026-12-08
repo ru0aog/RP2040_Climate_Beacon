@@ -15,8 +15,8 @@ static void fm_write_defaults();
 
 // ----------------------------------------------------------------------------  
 // Таблица файлов — единственное место раскладки данных  
-// Кластеры: SET=2..9 (8), TX=10..17 (8), README=18..37 (20),    
-//           SHEM=38..117 (80), DEVICES=118..121 (4), LOG=122..245 (124)    
+// Кластеры: SET=2..9 (8), TX=10..17 (8), README=18..37 (20),      
+//           SHEM=38..117 (80), DEVICES=118..121 (4), LOG=122..129 (8)      
 // SET/TX: 8 кластеров, но max_size = 4076 — гарантия записи в слот Flash    
 // (FS_DATA_MAX - 4 = 4076; файл больше молча не сохранился бы)    
 static const FmFile s_files[FM_FILE_COUNT] = {      
@@ -25,14 +25,20 @@ static const FmFile s_files[FM_FILE_COUNT] = {
   { "README  TXT",  18,  20,  20 * 512, true  },   // FM_README    
   { "SHEM    GIF",  38,  80,  80 * 512, true  },   // FM_SHEM    
   { "DEVICES TBL", 118,   4,   4 * 512, false },   // FM_DEVICES    
-  { "LOG     TXT", 122, 124, 124 * 512, false },   // FM_LOG    
+  { "LOG     TXT", 122,   8,   4076,    true  },   // FM_LOG — read-only, ≤4076 (слот FOBJ_LOG)  
 };    
   
 // ----------------------------------------------------------------------------  
 // Состояние  
 // ----------------------------------------------------------------------------  
-static uint8_t  ram_disk[FM_DISK_SIZE];           // 128 КБ RAM-диск  
-static Adafruit_USBD_MSC usb_msc;  
+// RAM только под то, что реально изменяется + метаданные FAT.  
+// README/SHEM/LOG синтезируются в msc_read_cb — копий в RAM нет.  
+static uint8_t  s_meta[5 * FM_SECTOR_SIZE];       // boot + FAT + каталог (LBA 0..4)  
+static uint8_t  s_set[8 * FM_SECTOR_SIZE];        // SET.TXT     (кластеры 2..9)  
+static uint8_t  s_tx[8 * FM_SECTOR_SIZE];         // TX.TXT      (кластеры 10..17)  
+static uint8_t  s_devices[4 * FM_SECTOR_SIZE];    // DEVICES.TBL (кластеры 118..121)  
+static uint8_t  s_log[8 * FM_SECTOR_SIZE];        // LOG.TXT — RAM-кэш, персистентность во Flash (FOBJ_LOG)  
+static Adafruit_USBD_MSC usb_msc;    
   
 volatile bool     pc_file_written      = false;    
 volatile uint8_t  pc_written_regions   = 0;    
@@ -44,35 +50,47 @@ static   bool     s_ready              = false;   // диск "вставлен"
 // ----------------------------------------------------------------------------  
 // Утилиты FAT12  
 // ----------------------------------------------------------------------------  
-static void set_fat12_entry(uint32_t fat_off, uint16_t cluster, uint16_t val) {  
-  uint32_t i = fat_off + cluster + cluster / 2;  
-  if (cluster & 1) {  
-    ram_disk[i]   = (ram_disk[i] & 0x0F) | ((val << 4) & 0xF0);  
-    ram_disk[i+1] = val >> 4;  
-  } else {  
-    ram_disk[i]   = val & 0xFF;  
-    ram_disk[i+1] = (ram_disk[i+1] & 0xF0) | ((val >> 8) & 0x0F);  
-  }  
-}  
+static void set_fat12_entry(uint32_t fat_off, uint16_t cluster, uint16_t val) {    
+  uint32_t i = fat_off + cluster + cluster / 2;    
+  if (cluster & 1) {    
+    s_meta[i]   = (s_meta[i] & 0x0F) | ((val << 4) & 0xF0);    
+    s_meta[i+1] = val >> 4;    
+  } else {    
+    s_meta[i]   = val & 0xFF;    
+    s_meta[i+1] = (s_meta[i+1] & 0xF0) | ((val >> 8) & 0x0F);    
+  }    
+}    
   
 // Сектор ↔ кластер: сектор = 5 + (cluster - 2)  
 static uint32_t cluster_to_sector(uint16_t cl) { return 5 + (cl - 2); }  
-  
+
+// Буфер данных файла (NULL для README/SHEM — они только в прошивке)  
+static uint8_t* file_data_ptr(FmFileId id) {  
+  switch (id) {  
+    case FM_SET:     return s_set;  
+    case FM_TX:      return s_tx;  
+    case FM_DEVICES: return s_devices;  
+    case FM_LOG:     return s_log;  
+    default:         return nullptr;   // FM_README, FM_SHEM — синтез из rodata  
+  }  
+}  
+
 // Регион файла по LBA → бит маски  
 static uint8_t region_mask_for_lba(uint32_t lba) {  
   if (lba < 5) return FM_REGION_FAT;  
   for (uint8_t f = 0; f < FM_FILE_COUNT; f++) {  
     uint32_t first = cluster_to_sector(s_files[f].first_cluster);  
     uint32_t last  = first + s_files[f].clusters - 1;  
-    if (lba >= first && lba <= last)  
-      if (s_files[f].read_only) return FM_REGION_READONLY;  
-       switch (f) {  
-         case FM_SET:     return FM_REGION_SET;  
-         case FM_TX:      return FM_REGION_TX;  
-         case FM_DEVICES: return FM_REGION_DEVICES;  
-         case FM_LOG:     return FM_REGION_LOG;  
-         default:         return FM_REGION_READONLY;  
-       }
+    if (lba >= first && lba <= last) {    
+      if (s_files[f].read_only) return FM_REGION_READONLY;    
+      switch (f) {    
+        case FM_SET:     return FM_REGION_SET;    
+        case FM_TX:      return FM_REGION_TX;    
+        case FM_DEVICES: return FM_REGION_DEVICES;    
+        case FM_LOG:     return FM_REGION_LOG;    
+        default:         return FM_REGION_READONLY;    
+      }    
+    }  
   }  
   return FM_REGION_FAT;  
 }  
@@ -89,25 +107,29 @@ static void dir_entry(uint8_t* e, const char* name, uint16_t cl, uint32_t size) 
   e[30] = (size >> 16) & 0xFF; e[31] = (size >> 24) & 0xFF;  
 }  
   
-static void fm_build_default_disk() {  
-  memset(ram_disk, 0, sizeof(ram_disk));  
+static void fm_build_default_disk() {    
+  memset(s_meta, 0, sizeof(s_meta));    
+  memset(s_set, 0, sizeof(s_set));    
+  memset(s_tx, 0, sizeof(s_tx));    
+  memset(s_devices, 0, sizeof(s_devices));    
+  memset(s_log, 0, sizeof(s_log));    
   
   // --- Сектор 0: boot ---  
-  ram_disk[0] = 0xEB; ram_disk[1] = 0x3C; ram_disk[2] = 0x90;  
-  memcpy(&ram_disk[3], "MSDOS5.0", 8);  
-  ram_disk[11] = FM_SECTOR_SIZE & 0xFF; ram_disk[12] = FM_SECTOR_SIZE >> 8;  
-  ram_disk[13] = 1;                       // секторов на кластер  
-  ram_disk[14] = 1; ram_disk[15] = 0;     // резервных секторов  
-  ram_disk[16] = 1;                       // число FAT  
-  ram_disk[17] = 48; ram_disk[18] = 0;    // записей каталога  
-  ram_disk[19] = FM_SECTOR_COUNT & 0xFF; ram_disk[20] = FM_SECTOR_COUNT >> 8;  
-  ram_disk[21] = 0xF8;                    // media descriptor  
-  ram_disk[22] = 1; ram_disk[23] = 0;     // секторов на FAT  
-  ram_disk[510] = 0x55; ram_disk[511] = 0xAA;  
+  s_meta[0] = 0xEB; s_meta[1] = 0x3C; s_meta[2] = 0x90;  
+  memcpy(&s_meta[3], "MSDOS5.0", 8);  
+  s_meta[11] = FM_SECTOR_SIZE & 0xFF; s_meta[12] = FM_SECTOR_SIZE >> 8;  
+  s_meta[13] = 1;                       // секторов на кластер  
+  s_meta[14] = 1; s_meta[15] = 0;     // резервных секторов  
+  s_meta[16] = 1;                       // число FAT  
+  s_meta[17] = 48; s_meta[18] = 0;    // записей каталога  
+  s_meta[19] = FM_SECTOR_COUNT & 0xFF; s_meta[20] = FM_SECTOR_COUNT >> 8;  
+  s_meta[21] = 0xF8;                    // media descriptor  
+  s_meta[22] = 1; s_meta[23] = 0;     // секторов на FAT  
+  s_meta[510] = 0x55; s_meta[511] = 0xAA;  
   
   // --- Сектор 1: FAT12 ---  
   uint32_t fat = FM_SECTOR_SIZE;  
-  ram_disk[fat+0] = 0xF8; ram_disk[fat+1] = 0xFF; ram_disk[fat+2] = 0xFF;  
+  s_meta[fat+0] = 0xF8; s_meta[fat+1] = 0xFF; s_meta[fat+2] = 0xFF;  
   for (uint8_t f = 0; f < FM_FILE_COUNT; f++) {  
     for (uint16_t c = s_files[f].first_cluster;  
          c < s_files[f].first_cluster + s_files[f].clusters - 1; c++)  
@@ -116,7 +138,7 @@ static void fm_build_default_disk() {
   }  
   
   // --- Сектора 2..4: каталог ---  
-  uint8_t* dir = &ram_disk[2 * FM_SECTOR_SIZE];  
+  uint8_t* dir = &s_meta[2 * FM_SECTOR_SIZE];  
   for (uint8_t f = 0; f < FM_FILE_COUNT; f++)  
     dir_entry(&dir[f * 32], s_files[f].name, s_files[f].first_cluster, 0);  
   
@@ -129,33 +151,33 @@ extern void fm_default_set_txt(uint8_t* buf, uint32_t* len);
 extern void fm_default_tx_txt(uint8_t* buf, uint32_t* len);    
 extern void fm_default_readme_txt(uint8_t* buf, uint32_t* len);    
 extern void fm_default_devices(uint8_t* buf, uint32_t* len);    
-extern void fm_default_log(uint8_t* buf, uint32_t* len);    
+extern void fm_default_log(uint8_t* buf, uint32_t* len);
+extern const uint8_t* fm_readme_data(uint32_t* len);   // README из rodata    
   
-static void fm_write_defaults() {  
-  uint8_t* d; uint32_t len = 0;  
-  
-  d = &ram_disk[cluster_to_sector(s_files[FM_SET].first_cluster) * FM_SECTOR_SIZE];  
-  fm_default_set_txt(d, &len);  fm_dir_set_size(FM_SET, len);  
-  
-  d = &ram_disk[cluster_to_sector(s_files[FM_TX].first_cluster) * FM_SECTOR_SIZE];  
-  fm_default_tx_txt(d, &len);   fm_dir_set_size(FM_TX, len);  
-  
-  d = &ram_disk[cluster_to_sector(s_files[FM_README].first_cluster) * FM_SECTOR_SIZE];  
-  fm_default_readme_txt(d, &len); fm_dir_set_size(FM_README, len);  
-  
-  d = &ram_disk[cluster_to_sector(s_files[FM_SHEM].first_cluster) * FM_SECTOR_SIZE];  
-  memcpy(d, shem_gif, shem_gif_len); fm_dir_set_size(FM_SHEM, shem_gif_len);  
-  
-  d = &ram_disk[cluster_to_sector(s_files[FM_DEVICES].first_cluster) * FM_SECTOR_SIZE];    
+static void fm_write_defaults() {    
+  uint8_t* d; uint32_t len = 0;    
+    
+  d = file_data_ptr(FM_SET);    
+  fm_default_set_txt(d, &len);  fm_dir_set_size(FM_SET, len);    
+    
+  d = file_data_ptr(FM_TX);    
+  fm_default_tx_txt(d, &len);   fm_dir_set_size(FM_TX, len);    
+    
+  // README/SHEM — не хранятся: размер в каталоге = размер источника  
+  fm_default_readme_txt(nullptr, &len);   // генератор должен уметь len-only  
+  fm_dir_set_size(FM_README, len);    
+  fm_dir_set_size(FM_SHEM, shem_gif_len);    
+    
+  d = file_data_ptr(FM_DEVICES);    
   fm_default_devices(d, &len); fm_dir_set_size(FM_DEVICES, len);    
     
-  d = &ram_disk[cluster_to_sector(s_files[FM_LOG].first_cluster) * FM_SECTOR_SIZE];    
+  d = file_data_ptr(FM_LOG);    
   fm_default_log(d, &len); fm_dir_set_size(FM_LOG, len);    
 }    
   
 // Обновить размер файла в записи каталога  
 static void fm_dir_set_size(FmFileId id, uint32_t size) {  
-  uint8_t* e = &ram_disk[2 * FM_SECTOR_SIZE + id * 32];  
+  uint8_t* e = &s_meta[2 * FM_SECTOR_SIZE + id * 32];    
   e[28] = size & 0xFF; e[29] = (size >> 8) & 0xFF;  
   e[30] = (size >> 16) & 0xFF; e[31] = (size >> 24) & 0xFF;  
 }  
@@ -163,31 +185,81 @@ static void fm_dir_set_size(FmFileId id, uint32_t size) {
 // ----------------------------------------------------------------------------  
 // MSC callbacks — ТОЛЬКО копия в RAM + флаги. Никакого Flash здесь.  
 // ----------------------------------------------------------------------------  
-static int32_t msc_read_cb(uint32_t lba, void* buf, uint32_t bufsize) {  
-  if (lba >= FM_SECTOR_COUNT) return -1;  
-  memcpy(buf, &ram_disk[lba * FM_SECTOR_SIZE], bufsize);  
-  return bufsize;  
-}  
+static int32_t msc_read_cb(uint32_t lba, void* buf, uint32_t bufsize) {    
+  if (lba >= FM_SECTOR_COUNT) return -1;    
+    
+  // Метаданные: boot + FAT + каталог    
+  if (lba < 5) {    
+    memcpy(buf, &s_meta[lba * FM_SECTOR_SIZE], bufsize);    
+    return bufsize;    
+  }    
+    
+  // Файловые регионы: записываемые — из RAM, read-only — синтез    
+  for (uint8_t f = 0; f < FM_FILE_COUNT; f++) {    
+    uint32_t first = cluster_to_sector(s_files[f].first_cluster);    
+    uint32_t last  = first + s_files[f].clusters - 1;    
+    if (lba < first || lba > last) continue;    
+    
+    uint32_t off = (lba - first) * FM_SECTOR_SIZE;    
+    uint8_t* d = file_data_ptr((FmFileId)f);    
+    if (d) {                                  // SET/TX/DEVICES/LOG — из RAM    
+      memcpy(buf, d + off, bufsize);    
+    } else if (f == FM_README) {              // README — из источника прошивки      
+      uint32_t rlen; const uint8_t* r = fm_readme_data(&rlen);    
+      if (off < rlen) {    
+        uint32_t n = rlen - off; if (n > bufsize) n = bufsize;    
+        memcpy(buf, r + off, n);    
+        memset((uint8_t*)buf + n, 0, bufsize - n);    
+      } else memset(buf, 0, bufsize);    
+    } else {                                  // SHEM.GIF — из rodata    
+      if (off < shem_gif_len) {    
+        uint32_t n = shem_gif_len - off; if (n > bufsize) n = bufsize;    
+        memcpy(buf, shem_gif + off, n);    
+        memset((uint8_t*)buf + n, 0, bufsize - n);    
+      } else memset(buf, 0, bufsize);    
+    }    
+    return bufsize;    
+  }    
+    
+  memset(buf, 0, bufsize);   // незанятое — нули    
+  return bufsize;    
+}    
   
 static int32_t msc_write_cb(uint32_t lba, uint8_t* buf, uint32_t bufsize) {  
   if (lba >= FM_SECTOR_COUNT) return -1;  
-  memcpy(&ram_disk[lba * FM_SECTOR_SIZE], buf, bufsize);  
-  last_msc_write_time = millis();  
-  rt.usb_connected = true;  
-  
-  uint32_t last_lba = lba + bufsize / FM_SECTOR_SIZE - 1;  
-  for (uint32_t s = lba; s <= last_lba; s++)  
-    pc_written_regions |= region_mask_for_lba(s);  
-  
-  // Правка SET/TX/DEVICES → аварийный стоп передачи  
-  if (pc_written_regions & (FM_REGION_SET | FM_REGION_TX | FM_REGION_DEVICES)) {  
-    pc_file_written = true;  
-    beacon_request_tx_stop(TX_STOP_CONFIG);  
-  }  
-  return bufsize;  
-}  
-  
-static void msc_flush_cb(void) {  
+  last_msc_write_time = millis();    
+  rt.usb_connected = true;    
+    
+  uint32_t last_lba = lba + bufsize / FM_SECTOR_SIZE - 1;    
+  for (uint32_t s = lba; s <= last_lba; s++)    
+    pc_written_regions |= region_mask_for_lba(s);    
+    
+  // Физическая запись — только в записываемые регионы;    
+  // read-only (README/SHEM/LOG) и метаданные FAT проглатываем с OK,    
+  // как в референсе af_fm.cpp — хост не получает ошибку.    
+  for (uint32_t s = lba; s <= last_lba; s++) {    
+    if (s < 5) continue;                       // boot/FAT/каталог — не трогаем    
+    for (uint8_t f = 0; f < FM_FILE_COUNT; f++) {    
+      uint32_t first = cluster_to_sector(s_files[f].first_cluster);    
+      uint32_t last  = first + s_files[f].clusters - 1;    
+      if (s < first || s > last) continue;    
+      uint8_t* d = file_data_ptr((FmFileId)f);    
+      if (d && f != FM_LOG)                    // LOG — read-only для хоста    
+        memcpy(d + (s - first) * FM_SECTOR_SIZE,    
+               buf + (s - lba) * FM_SECTOR_SIZE, FM_SECTOR_SIZE);    
+      break;    
+    }    
+  }    
+    
+  // Правка SET/TX/DEVICES → аварийный стоп передачи    
+  if (pc_written_regions & (FM_REGION_SET | FM_REGION_TX | FM_REGION_DEVICES)) {    
+    pc_file_written = true;    
+    beacon_request_tx_stop(TX_STOP_CONFIG);    
+  }    
+  return bufsize;      
+}    
+    
+static void msc_flush_cb(void) {    
   // SYNCHRONIZE CACHE — только фиксируем время; коммит делает fm_update()  
   last_msc_write_time = millis();  
 }  
@@ -214,10 +286,12 @@ void fm_init() {
     fm_file_write(FM_SET, buf, n);    
   if ((n = flash_store_read(FOBJ_TX, buf, sizeof(buf))) > 0)    
     fm_file_write(FM_TX, buf, n);    
-  if ((n = flash_store_read(FOBJ_DEVICES, buf, sizeof(buf))) > 0)    
-    fm_file_write(FM_DEVICES, buf, n);    
-    
-  fm_set_ready();   // s_ready = true + setUnitReady — одна точка      
+  if ((n = flash_store_read(FOBJ_DEVICES, buf, sizeof(buf))) > 0)      
+    fm_file_write(FM_DEVICES, buf, n);      
+  if ((n = flash_store_read(FOBJ_LOG, buf, sizeof(buf))) > 0)      
+    fm_file_write(FM_LOG, buf, n);      // лог переживает ребут  
+      
+  fm_set_ready();  
 }      
   
 void fm_update() {  
@@ -225,14 +299,7 @@ void fm_update() {
   if (pc_written_regions == 0) return;  
   if (millis() - last_msc_write_time < FM_PC_QUIET_MS) return;  
   
-  // Восстановление read-only файлов из прошивки  
-  if (pc_written_regions & FM_REGION_READONLY) {  
-    uint8_t* d = &ram_disk[cluster_to_sector(s_files[FM_README].first_cluster) * FM_SECTOR_SIZE];  
-    uint32_t len; fm_default_readme_txt(d, &len); fm_dir_set_size(FM_README, len);  
-    d = &ram_disk[cluster_to_sector(s_files[FM_SHEM].first_cluster) * FM_SECTOR_SIZE];  
-    memcpy(d, shem_gif, shem_gif_len); fm_dir_set_size(FM_SHEM, shem_gif_len);  
-  }  
-  
+ 
   // Новое поколение конфигурации → применение в CONFIG_UPDATE    
   if (pc_written_regions & (FM_REGION_SET | FM_REGION_TX | FM_REGION_DEVICES)) {    
     rt.config_generation++;    
@@ -248,28 +315,32 @@ void fm_update() {
   diag_event(EV_CONFIG_CHANGED, 0);  
 }  
   
-const uint8_t* fm_file_data(FmFileId id) {  
-  return &ram_disk[cluster_to_sector(s_files[id].first_cluster) * FM_SECTOR_SIZE];  
-}  
-  
-uint32_t fm_file_size(FmFileId id) {  
-  const uint8_t* e = &ram_disk[2 * FM_SECTOR_SIZE + id * 32];  
-  return e[28] | (e[29] << 8) | ((uint32_t)e[30] << 16) | ((uint32_t)e[31] << 24);  
-}  
-  
-void fm_file_write(FmFileId id, const uint8_t* data, uint32_t len) {    
-  if (len > s_files[id].max_size) len = s_files[id].max_size;    
-  uint8_t* d = &ram_disk[cluster_to_sector(s_files[id].first_cluster) * FM_SECTOR_SIZE];    
-  memset(d, 0, s_files[id].clusters * FM_SECTOR_SIZE);  // чистый хвост за данными    
-  memcpy(d, data, len);    
-  fm_dir_set_size(id, len);    
+const uint8_t* fm_file_data(FmFileId id) {    
+  return file_data_ptr(id);   // NULL для README/SHEM — у них нет RAM-буфера    
 }    
+    
+uint32_t fm_file_size(FmFileId id) {    
+  const uint8_t* e = &s_meta[2 * FM_SECTOR_SIZE + id * 32];    
+  return e[28] | (e[29] << 8) | ((uint32_t)e[30] << 16) | ((uint32_t)e[31] << 24);    
+}    
+    
+void fm_file_write(FmFileId id, const uint8_t* data, uint32_t len) {        
+  uint8_t* d = file_data_ptr(id);      
+  if (!d) return;                              // README/SHEM — не записываемые      
+  if (len > s_files[id].max_size) len = s_files[id].max_size;        
+  memset(d, 0, s_files[id].clusters * FM_SECTOR_SIZE);    
+  memcpy(d, data, len);        
+  fm_dir_set_size(id, len);        
+  if (id == FM_LOG)      
+    flash_store_update_log(d, len);            // RAM-кэш → FREQ_LOG → коммит из loop()  
+}      
 
 uint32_t fm_file_max_size(FmFileId id) { return s_files[id].max_size; }  
 
 // Read-only доступ к образу для диагностики (cmd_fmtest в serial_cmd.cpp)    
-const uint8_t* fm_disk_image()    { return ram_disk; }    
-uint32_t       fm_disk_image_len(){ return FM_DISK_SIZE; }    
+// Образа целиком больше нет — возвращаем метаданные FAT/каталога    
+const uint8_t* fm_disk_image()    { return s_meta; }      
+uint32_t       fm_disk_image_len(){ return sizeof(s_meta); }       
 
 void fm_set_ready(void) {      
   s_ready = true;  
