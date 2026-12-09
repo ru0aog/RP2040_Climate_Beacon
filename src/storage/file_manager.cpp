@@ -219,31 +219,36 @@ static int32_t msc_read_cb(uint32_t lba, void* buf, uint32_t bufsize) {
         memset((uint8_t*)buf + n, 0, bufsize - n);  
       } else memset(buf, 0, bufsize);  
     } else {  
-      uint8_t* d = file_data_ptr((FmFileId)f);      
-      if (d) {                                // SET/TX/DEVICES — из RAM      
-        memcpy(buf, d + off, bufsize);      
-      } else if (f == FM_README) {  
+      uint8_t* d = file_data_ptr((FmFileId)f);  
+      if (d) {                                // SET/TX/DEVICES — из RAM  
+        memcpy(buf, d + off, bufsize);  
+      } else if (f == FM_README) {            // README — из rodata  
         uint32_t rlen; const uint8_t* r = fm_readme_data(&rlen);  
         if (off < rlen) {  
           uint32_t n = rlen - off;  
           if (n > bufsize) n = bufsize;  
           memcpy(buf, r + off, n);  
           if (n < bufsize) memset((uint8_t*)buf + n, 0, bufsize - n);  
-        } else memset(buf, 0, bufsize);  
+        } else {  
+          memset(buf, 0, bufsize);  
+        }  
       } else {                                // SHEM.GIF — из rodata  
-      if (off < shem_gif_len) {    
-        uint32_t n = shem_gif_len - off; if (n > bufsize) n = bufsize;    
-        memcpy(buf, shem_gif + off, n);    
-        memset((uint8_t*)buf + n, 0, bufsize - n);    
-      } else memset(buf, 0, bufsize);    
-    }    
-    return bufsize;      
-  }      
-      
-  memset(buf, 0, bufsize);   // незанятое — нули      
-  return bufsize;      
-  }   // <-- закрыть for (uint8_t f ...)    
-}      
+        if (off < shem_gif_len) {  
+          uint32_t n = shem_gif_len - off;  
+          if (n > bufsize) n = bufsize;  
+          memcpy(buf, shem_gif + off, n);  
+          memset((uint8_t*)buf + n, 0, bufsize - n);  
+        } else {  
+          memset(buf, 0, bufsize);  
+        }  
+      }  
+    }  
+    return bufsize;                           // регион найден — сектор отдан  
+  }                                           // конец for (uint8_t f ...)  
+  
+  memset(buf, 0, bufsize);                    // LBA вне всех файлов — нули  
+  return bufsize;  
+}  
   
 static int32_t msc_write_cb(uint32_t lba, uint8_t* buf, uint32_t bufsize) {  
   if (lba >= FM_SECTOR_COUNT) return -1;  
