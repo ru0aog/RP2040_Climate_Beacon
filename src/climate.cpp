@@ -159,13 +159,17 @@ void climate_flush() {
     (unsigned long)s_flush_seq, y, mo, d, s_count);    
   if (n > 0) fm_log_append((const uint8_t*)line, (uint32_t)n);    
     
-  for (uint8_t i = 0; i < s_count; i++) {    
-    ClimateSample* s = &s_buf[i];    
-    n = snprintf(line, sizeof(line),    
-      "%04u,%.1f,%.1f,%.1f\r\n",    
-      s->minute_of_day, s->temp_c, s->press_hpa, s->humid_pct);    
-    if (n > 0) fm_log_append((const uint8_t*)line, (uint32_t)n);    
-  }    
+  for (uint8_t i = 0; i < s_count; i++) {      
+    ClimateSample* s = &s_buf[i];      
+    char tt[12], pp[12], hh[12];    
+    dtostrf(s->temp_c,    0, 1, tt);    
+    dtostrf(s->press_hpa, 0, 1, pp);    
+    dtostrf(s->humid_pct, 0, 1, hh);    
+    n = snprintf(line, sizeof(line),      
+      "%04u,%s,%s,%s\r\n",      
+      s->minute_of_day, tt, pp, hh);      
+    if (n > 0) fm_log_append((const uint8_t*)line, (uint32_t)n);      
+  }      
     
   s_count = 0;    
   s_stats.valid = false;    
