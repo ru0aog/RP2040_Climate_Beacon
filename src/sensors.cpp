@@ -9,7 +9,8 @@
   
 #include "sensors.h"    
 #include "diagnostics.h"    
-#include "beacon_state.h"    
+#include "beacon_state.h"
+#include "src/led.h"
 #include "board_init.h"            // device_BM, device_AH, device_DS    
 #include "storage/config_parser.h"   // hw_cfg (pin_pwr_bm)    
     
@@ -61,14 +62,16 @@ static bool rd_n(uint8_t addr, uint8_t reg, uint8_t* buf, uint8_t n) {
 // Перепривязка шины к пинам датчиков — паттерн I2C_*_restart() из RP2040_beacon.  
 // Если на контроллере Wire появится второе устройство на другой паре пинов,  
 // перед каждым замером возвращаем контроллер на свою пару.  
-static void sensors_bus_restart(void) {  
-  if (!s_dev || !s_wire) return;  
-  s_wire->end();  
-  s_wire->setSDA(s_dev[2]);  
-  s_wire->setSCL(s_dev[3]);  
-  s_wire->begin();  
-  s_wire->setClock(100000);  
-}  
+static void sensors_bus_restart(void) {    
+  if (!s_dev || !s_wire) return;    
+  s_wire->end();    
+  i2c_bus_recovery(s_dev[2], s_dev[3]);  // слейв мог держать SDA    
+  s_wire->setSDA(s_dev[2]);    
+  s_wire->setSCL(s_dev[3]);    
+  s_wire->begin();    
+  s_wire->setClock(100000);    
+  s_wire->setTimeout(50);                // endTransmission не виснет вечно    
+}    
 
 // ============================================================================  
 // Детект и инициализация  
@@ -118,26 +121,38 @@ uint8_t sensors_init() {
                      : (device_AH[0] == 1) ? device_AH : nullptr;      
   s_dev = dev;   // для sensors_bus_restart() в замерах  
       
-  if (dev) {        
-    s_wire = (dev[1] == 0) ? &Wire : &Wire1;      
-    i2c_bus_recovery(dev[2], dev[3]);   // слейв мог держать SDA после мягкого ребута  
-    s_wire->setSDA(dev[2]);      
-    s_wire->setSCL(dev[3]);      
-    s_wire->begin();      
-    s_wire->setClock(100000);    
-  } else {    
-    s_wire = &Wire;   // fallback: дефолтная шина    
-  }    
-  s_found = 0;    
-    
-  // Топология: отсечка запрещена, только если датчики делят шину с RTC    
-  s_shared_with_rtc = (device_DS[0] == 1) && dev &&    
-                      (device_DS[1] == dev[1]) &&    
-                      (device_DS[2] == dev[2]) &&    
-                      (device_DS[3] == dev[3]);    
-    
-  sensors_power_on();    
-    
+  // Топология и питание — ДО recovery: на ребуте pin_pwr_bm сброшен,    
+  // датчики обесточены, тактировать SCL мёртвой шины бессмысленно    
+  s_shared_with_rtc = (device_DS[0] == 1) && dev &&      
+                      (device_DS[1] == dev[1]) &&      
+                      (device_DS[2] == dev[2]) &&      
+                      (device_DS[3] == dev[3]);      
+  
+led_set(100, 0, 0);
+
+  sensors_power_on();
+
+led_set(0, 100, 0);
+
+  if (dev) {            
+    s_wire = (dev[1] == 0) ? &Wire : &Wire1;          
+    s_wire->end();                    // Wire уже поднят rtc_dev_init на 0/1 —  
+                                      // без end() повторный begin() виснет  
+    i2c_bus_recovery(dev[2], dev[3]);  
+    s_wire->setSDA(dev[2]);          
+    s_wire->setSCL(dev[3]);          
+    s_wire->begin();          
+    s_wire->setClock(100000);        
+    s_wire->setTimeout(50);  
+  } else {        
+    s_wire = &Wire;  
+    s_wire->setTimeout(50);      
+  }  
+  s_found = 0;      
+
+led_set(100, 100, 0);
+
+
   // Bosch: адрес из device_BM, иначе перебор обоих    
   uint8_t bm_try[2]; uint8_t bm_n = 0;    
   if (device_BM[0] == 1) bm_try[bm_n++] = device_BM[4];    
@@ -181,12 +196,13 @@ bool sensors_power_switchable() {
   return (hw_cfg.pin_pwr_bm >= 0) && !s_shared_with_rtc;  
 }  
   
-void sensors_power_on() {  
-  if (hw_cfg.pin_pwr_bm >= 0) {  
-    digitalWrite(hw_cfg.pin_pwr_bm, HIGH);  
-    delay(50);   // стабилизация по спецификации  
-  }  
-}  
+void sensors_power_on() {    
+  if (hw_cfg.pin_pwr_bm >= 0) {    
+    pinMode(hw_cfg.pin_pwr_bm, OUTPUT);   // после ребута пин в input    
+    digitalWrite(hw_cfg.pin_pwr_bm, HIGH);    
+    delay(50);   // стабилизация по спецификации    
+  }    
+}    
   
 void sensors_power_off() {  
   if (!sensors_power_switchable()) return;   // общая шина — не трогаем!  
@@ -311,9 +327,9 @@ void sensors_telemetry(const SensorData* d, char* buf, uint8_t buf_size) {
     snprintf(buf, buf_size, "CLIMATE_ERROR");  
     return;  
   }  
-  char t[12] = "NA", p[12] = "NA", h[12] = "NA";  
-  if (!isnan(d->temp_c))    snprintf(t, sizeof(t), "%.1fC", d->temp_c);  
-  if (!isnan(d->press_hpa)) snprintf(p, sizeof(p), "%.1fMM", d->press_hpa * 0.75006f);  
-  if (!isnan(d->humid_pct)) snprintf(h, sizeof(h), "%.1f%%", d->humid_pct);  
+  char t[16] = "NA", p[16] = "NA", h[16] = "NA", tmp[12];    
+  if (!isnan(d->temp_c))    { dtostrf(d->temp_c, 0, 1, tmp);              snprintf(t, sizeof(t), "%sC", tmp); }    
+  if (!isnan(d->press_hpa)) { dtostrf(d->press_hpa * 0.75006f, 0, 1, tmp); snprintf(p, sizeof(p), "%sMM", tmp); }    
+  if (!isnan(d->humid_pct)) { dtostrf(d->humid_pct, 0, 1, tmp);           snprintf(h, sizeof(h), "%s%%", tmp); }    
   snprintf(buf, buf_size, "T=%s P=%s H=%s", t, p, h);  
 }  

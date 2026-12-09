@@ -88,11 +88,13 @@ void i2c_bus_recovery(uint8_t sda, uint8_t scl) {
 static void scan_pair(TwoWire* wire, uint8_t sda, uint8_t scl,  
                       uint8_t* found, uint8_t* found_n) {  
   *found_n = 0;    
-  wire->end();              // сброс предыдущей конфигурации шины  
-  wire->setSDA(sda);    
-  wire->setSCL(scl);    
-  wire->begin();    
-  wire->setClock(100000);  
+  wire->end();              // сброс предыдущей конфигурации шины    
+  i2c_bus_recovery(sda, scl);  
+  wire->setSDA(sda);      
+  wire->setSCL(scl);      
+  wire->begin();      
+  wire->setClock(100000);    
+  wire->setTimeout(50);  
   delay(5);  
   
   for (uint8_t addr = 0x08; addr <= 0x77 && *found_n < 8; addr++) {      
@@ -155,9 +157,12 @@ static void classify(uint8_t addr, uint8_t wire_no, uint8_t sda, uint8_t scl) {
 // Возвращает true, если чип подтвердил себя регистром.  
 // ----------------------------------------------------------------------------  
 static bool deep_verify(uint8_t addr, uint8_t wire_no, uint8_t sda, uint8_t scl) {    
-  TwoWire* w = wire_no ? &Wire1 : &Wire;    
-  w->setSDA(sda); w->setSCL(scl);    
-  w->begin(); w->setClock(100000);    
+  TwoWire* w = wire_no ? &Wire1 : &Wire;      
+  w->end();  
+  i2c_bus_recovery(sda, scl);  
+  w->setSDA(sda); w->setSCL(scl);      
+  w->begin(); w->setClock(100000);      
+  w->setTimeout(50);  
   bool ok = false;    
   uint32_t t0 = millis();   // сторожок на всю верификацию: мёртвая шина    
                             // не должна висеть дольше ~100 мс    
@@ -261,9 +266,12 @@ void board_full_scan() {
 // ----------------------------------------------------------------------------  
 bool board_ping_device(const uint8_t dev[5]) {    
   if (dev[0] != 1) return false;    
-  TwoWire* w = (dev[1] == 1) ? &Wire1 : &Wire;    
-  w->setSDA(dev[2]); w->setSCL(dev[3]);    
-  w->begin(); w->setClock(100000);    
+  TwoWire* w = (dev[1] == 1) ? &Wire1 : &Wire;      
+  w->end();  
+  i2c_bus_recovery(dev[2], dev[3]);   // отпустить залипшего слейва ДО старта  
+  w->setSDA(dev[2]); w->setSCL(dev[3]);      
+  w->begin(); w->setClock(100000);      
+  w->setTimeout(50);                  // endTransmission вернёт ошибку, не зависание  
   w->beginTransmission(dev[4]);    
   uint32_t t0 = millis();    
   uint8_t rc = w->endTransmission();    

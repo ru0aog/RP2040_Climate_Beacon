@@ -312,7 +312,6 @@ void setup() {
   
   diag_init();    
   beacon_init();    
-  led_set(100, 0, 0);  
   
   cfg_defaults(&hw_cfg, &tx_cfg);    
   scheduler_init();             // ДО cfg_parse_tx — парсер пишет в scheduler_tasks()    
@@ -322,6 +321,7 @@ void setup() {
   debug_flag = hw_cfg.debug_flag;  
     
   power_init();                 // hw_cfg заполнен — пины корректны    
+  
 
   // Самодиагностика: FULL_SCAN при пустой DEVICES.TBL   
   if (board_first_start_pending()) {    
@@ -329,7 +329,8 @@ void setup() {
   } else {    
     board_init(BI_BASIC);    
   }    
-  
+
+
   // Автодетект потолка разгона: один раз в жизни платы,    
   // пока паспорт пуст (clk_sys_max_hz == 0). Прогон может    
   // умереть на ступени — после ребута паспорт уже записан,    
@@ -346,8 +347,11 @@ void setup() {
   //board_init(BI_BASIC);
 
   rtc_dev_init(&Wire);          // после board_init — шина жива  
+  led_set(0, 100, 100);
   sensors_init();  
-  climate_init();  
+  led_set(100, 0, 0);
+  climate_init();
+
   vfo_init();                   // после cfg_parse — hw_cfg.vfo_backend известен  
 
   led_set(0, 100, 0);

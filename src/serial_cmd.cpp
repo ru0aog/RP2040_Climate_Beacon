@@ -135,10 +135,16 @@ static void cmd_logdump() {
 static void cmd_climate() {  
   const ClimateStats* st = climate_stats();  
   Serial.printf("samples=%u valid=%d\r\n", climate_sample_count(), (int)st->valid);  
-  if (st->valid) {  
-    Serial.printf("Tmin=%.1f Tmax=%.1f Tavg=%.1f Pavg=%.1f Havg=%.1f\r\n",  
-      st->t_min, st->t_max, st->t_avg, st->p_avg, st->h_avg);    
-  }  
+  if (st->valid) {    
+    char tmin[12], tmax[12], tavg[12], pavg[12], havg[12];    
+    dtostrf(st->t_min, 0, 1, tmin);    
+    dtostrf(st->t_max, 0, 1, tmax);    
+    dtostrf(st->t_avg, 0, 1, tavg);    
+    dtostrf(st->p_avg, 0, 1, pavg);    
+    dtostrf(st->h_avg, 0, 1, havg);    
+    Serial.printf("Tmin=%s Tmax=%s Tavg=%s Pavg=%s Havg=%s\r\n",    
+      tmin, tmax, tavg, pavg, havg);    
+  }    
 }  
   
 static void cmd_devices() {  
