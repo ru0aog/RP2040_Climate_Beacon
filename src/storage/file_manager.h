@@ -1,50 +1,56 @@
-#pragma once  
-// ============================================================================  
-// file_manager.h — виртуальный USB-диск FAT12 для RP2040_Climate_Beacon  
-// Спецификация V2.3:  
-//  - RAM-диск FAT12, зеркало во Flash через flash_store (FOBJ_CONFIG);  
-//  - файлы: SET.TXT, TX.TXT, README.TXT, SHEM.GIF, DEVICES.TBL, LOG.TXT;  
-//  - MSC callback только копирует сектора и ставит флаги — коммит из loop();  
-//  - поколения конфигурации: применение после SYNCHRONIZE CACHE + покоя.  
-// ============================================================================  
-  
-#include <Arduino.h>  
-  
-// ----------------------------------------------------------------------------  
-// Геометрия диска — ЕДИНСТВЕННОЕ место определения (спецификация V2.3)  
-// ----------------------------------------------------------------------------  
-#define FM_SECTOR_SIZE     512  
-#define FM_SECTOR_COUNT    256          // 128 КБ RAM-диск  
-#define FM_DISK_SIZE       (FM_SECTOR_COUNT * FM_SECTOR_SIZE)  
-  
-// Раскладка секторов:  
-//   0        — boot sector  
-//   1        — FAT12  
-//   2..4     — корневой каталог (48 записей по 32 байта)  
-//   5..      — данные файлов, каждому фиксированное окно кластеров  
-// Кластер = 1 сектор (512 Б). Первый кластер данных = 2 (FAT-нумерация).  
+#pragma once    
+// ============================================================================    
+// file_manager.h — виртуальный USB-диск FAT16 для RP2040_Climate_Beacon    
+// Спецификация V2.4:    
+//  - диск 10 МБ FAT16 (по образцу af_fm.cpp RP2040_audio_dsp):    
+//    boot/FAT/каталог синтезируются, данные файлов — RAM-буферы и XIP;    
+//  - файлы: SET.TXT, TX.TXT, README.TXT, SHEM.GIF, DEVICES.TBL, LOG.TXT;    
+//  - LOG.TXT — окно до 1 МБ, содержимое в append-окне Flash (512 КБ);    
+//  - MSC callback только копирует сектора и ставит флаги — коммит из loop();    
+//  - поколения конфигурации: применение после SYNCHRONIZE CACHE + покоя.    
+// ============================================================================    
+    
+#include <Arduino.h>    
+    
+// ----------------------------------------------------------------------------    
+// Геометрия диска — ЕДИНСТВЕННОЕ место определения    
+// ----------------------------------------------------------------------------    
+#define FM_SECTOR_SIZE     512    
+#define FM_SECTOR_COUNT    20480        // 10 МБ виртуальный диск    
+#define FM_DISK_SIZE       (FM_SECTOR_COUNT * FM_SECTOR_SIZE)    
+    
+// Раскладка секторов (FAT16, кластер = 1 сектор):    
+//   0        — boot sector (BPB: FAT16, 1 FAT, 512 записей каталога)    
+//   1..40    — FAT16 (40 секторов, ~10240 записей по 2 Б)    
+//   41       — корневой каталог (1 сектор, 16 записей по 32 байта)    
+//   42..     — данные файлов, каждому фиксированное окно кластеров    
+#define FM_FAT_SECTORS     40    
+#define FM_ROOT_SECTORS    1    
+#define FM_DATA_START_LBA  (1 + FM_FAT_SECTORS + FM_ROOT_SECTORS)  // 42    
   
 // ----------------------------------------------------------------------------  
 // Дескриптор файла — таблица вместо разбросанных констант  
 // ----------------------------------------------------------------------------  
-struct FmFile {  
-  char     name[12];        // "SET     TXT" в формате 8.3  
-  uint16_t first_cluster;   // первый кластер в FAT  
-  uint16_t clusters;        // резерв кластеров (окно на диске)  
-  uint32_t max_size;        // макс. размер содержимого  
-  bool     read_only;       // README.TXT, SHEM.GIF — восстанавливаются из прошивки  
-};  
+struct FmFile {    
+  char     name83[12];      // "SET     TXT" в формате 8.3    
+  uint16_t first_cluster;   // первый кластер в FAT (нумерация с 2)    
+  uint16_t clusters;        // резерв кластеров (окно на диске)    
+  uint32_t lba;             // первый LBA окна файла    
+  uint32_t max_size;        // макс. размер содержимого    
+  bool     read_only;       // README/SHEM/LOG — запись проглатывается    
+};    
   
-// Индексы файлов  
-enum FmFileId : uint8_t {  
-  FM_SET = 0,   // SET.TXT   — железные настройки  
-  FM_TX,        // TX.TXT    — расписание передач  
-  FM_README,    // README.TXT— инструкция (read-only)  
-  FM_SHEM,      // SHEM.GIF  — схема подключения (read-only)  
-  FM_DEVICES,   // DEVICES.TBL — таблица устройств  
-  FM_LOG,       // LOG.TXT   — суточный климат-отчёт  
-  FM_FILE_COUNT  
-};  
+// Индексы файлов — порядок = порядок записей в корневом каталоге    
+// и порядок окон кластеров на диске (s_files в file_manager.cpp).    
+enum FmFileId : uint8_t {    
+  FM_SET = 0,   // SET.TXT   — железные настройки    
+  FM_TX,        // TX.TXT    — расписание передач    
+  FM_README,    // README.TXT— инструкция (read-only)    
+  FM_SHEM,      // SHEM.GIF  — схема подключения (read-only, ≤128 КБ)    
+  FM_DEVICES,   // DEVICES.TBL — таблица устройств    
+  FM_LOG,       // LOG.TXT   — климат-лог, окно до 1 МБ (данные во Flash)      
+  FM_COUNT      
+};      
   
 // Битовая маска затронутых ПК регионов (pc_written_regions)  
 #define FM_REGION_FAT      0x01   // бут/FAT/каталог  
@@ -62,20 +68,24 @@ enum FmFileId : uint8_t {
 // до Serial.begin() и ожидания хоста (дескрипторы до энумерации).  
 void fm_msc_register();  
   
-// Инициализация: загрузка образа из Flash (flash_store_read FOBJ_CONFIG)  
-// или генерация диска по умолчанию. Требует flash_store_init() до вызова.  
-void fm_init();    
-  
-// Сервисный тик из loop(): дебаунс записи ПК (~800 мс покоя),  
-// постановка flash_store_request(FREQ_CONFIG), инкремент поколения.  
-void fm_update();  
-  
-// Образ диска для flash_store_commit()  
-const uint8_t* fm_disk_image();  
-uint32_t       fm_disk_image_len();  
-  
-// Доступ к содержимому файлов (для config_parser и climate)  
-const uint8_t* fm_file_data(FmFileId id);   // указатель на данные в RAM-диске  
+// Инициализация: загрузка SET/TX/DEVICES из Flash (FOBJ_SET/FOBJ_TX/    
+// FOBJ_DEVICES), генерация дефолтов при отсутствии, размер LOG из    
+// flash_store_log_len(). Требует flash_store_init() до вызова.    
+void fm_init();      
+    
+// Сервисный тик из loop(): дебаунс записи ПК (~800 мс покоя),    
+// постановка flash_store_request(FREQ_CONFIG), инкремент поколения.    
+void fm_update();    
+    
+// Метаданные диска для диагностики (cmd_fmtest): boot-сектор.    
+// Образа целиком нет — FAT/каталог синтезируются в msc_read_cb.    
+const uint8_t* fm_disk_image();    
+uint32_t       fm_disk_image_len();    
+    
+// Доступ к содержимому файлов (для config_parser и climate).    
+// FM_LOG → XIP-указатель на окно Flash (read-only, не memcpy-писать!).    
+// FM_README/FM_SHEM → NULL (синтез в msc_read_cb).    
+const uint8_t* fm_file_data(FmFileId id);    
 uint32_t       fm_file_size(FmFileId id);   // фактический размер из каталога  
 void           fm_file_write(FmFileId id, const uint8_t* data, uint32_t len);  
   
@@ -90,4 +100,7 @@ uint32_t fm_file_max_size(FmFileId id);
 void fm_set_ready(void);                 // диск "вставлен" для хоста  
 bool fm_is_ready(void);  
 
+// Дописать блок в климат-лог (append-окно Flash, ≤ ~500 КБ).    
+// Обновляет размер LOG.TXT в каталоге. Единственный способ писать лог —    
+// fm_file_write(FM_LOG) заблокирован (read_only).    
 void fm_log_append(const uint8_t* data, uint32_t len);  

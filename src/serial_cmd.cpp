@@ -102,9 +102,9 @@ static void cmd_status() {
 }    
   
 static void cmd_fmtable() {  
-  static const char* names[FM_FILE_COUNT] =    
+  static const char* names[FM_COUNT] =  
     {"SET.TXT","TX.TXT","README.TXT","SHEM.GIF","DEVICES.TBL","LOG.TXT"};    
-  for (uint8_t i = 0; i < FM_FILE_COUNT; i++) {    
+  for (uint8_t i = 0; i < FM_COUNT; i++) {  
     Serial.printf("%-12s size=%lu max=%lu\r\n", names[i],  
       (unsigned long)fm_file_size((FmFileId)i),  
       (unsigned long)fm_file_max_size((FmFileId)i));  
