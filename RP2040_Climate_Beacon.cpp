@@ -106,14 +106,16 @@ static void st_idle() {
     s_idle_enter_ms = 0;  
     beacon_set_state(ST_CONFIG_UPDATE);  
     return;  
-  }  
+  }
+  /*
   // 5. Сон — если разрешён, USB отключён и есть бюджет        
   if (!rt.usb_connected && power_sleep_allowed() &&        
       power_sleep_budget_ms() > 0 &&        
       (uint32_t)(millis() - s_idle_enter_ms) > 5000) {      
     s_idle_enter_ms = 0;  
     beacon_set_state(ST_SLEEP);    
-  }    
+  }  
+  */  
 }  
   
 static void st_measure() {  
