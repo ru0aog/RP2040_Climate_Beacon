@@ -290,7 +290,6 @@ static void st_error_recovery() {
 
 void setup() {    
   fm_msc_register();            // MSC-дескрипторы ПЕРВЫМИ — до энумерации    
-  TinyUSBDevice.begin();        // энумерация: CDC + MSC    
   Serial.begin(115200);    
   led_init();  
   led_set(0, 0, 100);  

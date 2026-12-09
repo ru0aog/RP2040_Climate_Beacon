@@ -78,7 +78,9 @@ static uint8_t  s_devices[FM_DEVICES_CLUSTERS * FM_SECTOR_SIZE];
 static Adafruit_USBD_MSC usb_msc;    
 static bool     s_ready = false;    
 static uint32_t s_vid = 0x20261209;   // bump при смене геометрии — иначе Windows кэширует    
-    
+static bool     s_reenum_pending = false;  // размер LOG изменился → перемонтировать  
+static bool     s_log_hdr_pending = false; // пустой лог → дописать заголовок после boot  
+
 // Флаги активности ПК (extern в file_manager.h)    
 volatile bool     pc_file_written = false;      // SET/TX изменены → стоп TX + парсер    
 volatile uint8_t  pc_written_regions = 0;       // битовая маска FM_REGION_*    
@@ -187,16 +189,13 @@ static void fm_write_defaults() {
   fm_dir_set_size(FM_DEVICES, len);  
   fm_default_readme_txt(nullptr, &len);  
   fm_dir_set_size(FM_README, len);  
-  fm_dir_set_size(FM_SHEM, shem_gif_len);  
-  // LOG: заголовок при пустом окне + размер из flash  
-  if (flash_store_log_len() == 0) {  
-    uint8_t hdr[128]; uint32_t hlen;  
-    fm_default_log(hdr, &hlen);  
-    flash_log_append(hdr, hlen);  
-  }  
-  uint32_t llen = flash_store_log_len();  
-  if (llen > s_files[FM_LOG].max_size) llen = s_files[FM_LOG].max_size;  
-  fm_dir_set_size(FM_LOG, llen);  
+  fm_dir_set_size(FM_SHEM, shem_gif_len);    
+  // LOG: размер из flash; заголовок пустого лога — отложенно в fm_update()  
+  // (flash_log_append отказывает при millis() < 5000 — на boot он молча падал)  
+  if (flash_store_log_len() == 0) s_log_hdr_pending = true;  
+  uint32_t llen = flash_store_log_len();    
+  if (llen > s_files[FM_LOG].max_size) llen = s_files[FM_LOG].max_size;    
+  fm_dir_set_size(FM_LOG, llen);    
 }  
   
 // ----------------------------------------------------------------------------  
@@ -256,19 +255,37 @@ static int32_t msc_write_cb(uint32_t lba, uint8_t* buffer, uint32_t bufsize) {
   // с OK (отказ провоцирует ретраи и remount).  
   if (lba >= 1 && lba <= FM_FAT_SECTORS) return FM_SECTOR_SIZE;  
   
-  // Каталог — принять, чужие записи (SVI/LFN) пометить удалёнными  
-  if (lba == FM_DIR_LBA) {  
-    memcpy(s_dir, buffer, FM_SECTOR_SIZE);  
-    for (uint8_t i = 0; i < 16; i++) {  
-      uint8_t* e = &s_dir[i * 32];  
-      if (e[0] == 0x00 || e[0] == 0xE5) continue;  
-      bool known = false;  
-      for (uint8_t f = 0; f < FM_COUNT; f++)  
-        if (!memcmp(e, s_files[f].name83, 11)) { known = true; break; }  
-      if (!known || e[11] == 0x0F) e[0] = 0xE5;   // чужая запись / LFN  
-    }  
-    return FM_SECTOR_SIZE;  
-  }  
+  // Каталог — принять, но метаданные наших файлов (кластер+размер, байты 26..31)  
+  // восстановить из авторитетных значений: хост пишет dir по своему кэшу,  
+  // чужой размер ломает соответствие с синтезируемой FAT → chkdsk "bad size".  
+  if (lba == FM_DIR_LBA) {    
+    uint8_t saved[FM_COUNT][6];                       // cluster+size наших записей  
+    for (uint8_t f = 0; f < FM_COUNT; f++)  
+      memcpy(saved[f], &s_dir[f * 32 + 26], 6);  
+  
+    memcpy(s_dir, buffer, FM_SECTOR_SIZE);    
+  
+    for (uint8_t i = 0; i < 16; i++) {    
+      uint8_t* e = &s_dir[i * 32];    
+      if (e[0] == 0x00 || e[0] == 0xE5) continue;    
+      int8_t known = -1;    
+      for (uint8_t f = 0; f < FM_COUNT; f++)    
+        if (!memcmp(e, s_files[f].name83, 11)) { known = (int8_t)f; break; }    
+      if (known >= 0) {  
+        memcpy(e + 26, saved[known], 6);              // кластер+размер — наши  
+        continue;  
+      }  
+      e[0] = 0xE5;                                    // чужая запись  
+      // LFN-сироты перед ней (attr 0x0F) — иначе chkdsk "повреждённый  
+      // длинный элемент папки" (как dir_fix_foreign в af_fm.cpp)  
+      for (int k = (int)i - 1; k >= 0; k--) {  
+        uint8_t* l = &s_dir[k * 32];  
+        if (l[0] == 0x00 || l[0] == 0xE5 || l[11] != 0x0F) break;  
+        l[0] = 0xE5;  
+      }  
+    }    
+    return FM_SECTOR_SIZE;    
+  }    
   
   // Данные: пишем только SET/TX/DEVICES; read-only и пул — проглотить с OK  
   for (uint8_t f = 0; f < FM_COUNT; f++) {  
@@ -298,7 +315,8 @@ static void msc_flush_cb(void) { }
 void fm_init() {    
   fm_build_boot();    
   fm_build_dir();    
-  fm_write_defaults();    
+  fm_write_defaults();
+  fm_set_ready();   // <-- добавить: поднимает usb_msc.setUnitReady(true)  
   // fm_msc_register() НЕ зовём — регистрация в setup() до TinyUSBDevice.begin()    
 }    
   
@@ -313,13 +331,16 @@ void fm_file_write(FmFileId id, const uint8_t* data, uint32_t len) {
 }  
   
 // Лог: append-only во flash-окно; размер в каталоге — чтобы хост видел рост.  
-void fm_log_append(const uint8_t* data, uint32_t len) {  
-  if (flash_log_append(data, len)) {  
-    uint32_t llen = flash_store_log_len();  
-    if (llen > s_files[FM_LOG].max_size) llen = s_files[FM_LOG].max_size;  
-    fm_dir_set_size(FM_LOG, llen);  
-  }  
-}  
+void fm_log_append(const uint8_t* data, uint32_t len) {    
+  if (flash_log_append(data, len)) {    
+    uint32_t llen = flash_store_log_len();    
+    if (llen > s_files[FM_LOG].max_size) llen = s_files[FM_LOG].max_size;    
+    if (llen != fm_file_size(FM_LOG)) {  
+      fm_dir_set_size(FM_LOG, llen);    
+      s_reenum_pending = true;        // хост держит старый dir в кэше  
+    }  
+  }    
+}    
   
 const uint8_t* fm_file_data(FmFileId id) { return file_data_ptr(id); }  
 uint32_t       fm_file_max_size(FmFileId id) { return s_files[id].max_size; }  
@@ -344,7 +365,7 @@ uint32_t      fm_file_size(FmFileId id) {
     
 // Регистрация MSC в TinyUSB-стеке (вызывать до TinyUSBDevice.begin())    
 void fm_msc_register() {    
-  usb_msc.setID("RP2040", "Climate Disk", "1.0");    
+  usb_msc.setID("RP2040", "Climate Disk", "1.1");   // ревизия = кэш-ключ Windows  
   usb_msc.setCapacity(FM_SECTOR_COUNT, FM_SECTOR_SIZE);    
   usb_msc.setReadWriteCallback(msc_read_cb, msc_write_cb, msc_flush_cb);    
   usb_msc.setUnitReady(false);    
@@ -352,11 +373,30 @@ void fm_msc_register() {
 }    
     
 // Периодика из loop(): дебаунс записи хоста → парсер + FREQ_CONFIG    
-void fm_update() {    
-  if (!pc_file_written) return;    
-  if ((uint32_t)(millis() - last_msc_write_time) < 1000) return;  // покой 1 с    
-  pc_file_written = false;    
-  cfg_parse_set(s_set, fm_file_size(FM_SET), &hw_cfg);    
-  cfg_parse_tx (s_tx,  fm_file_size(FM_TX),  &tx_cfg);    
-  flash_store_request(FREQ_CONFIG);    
-}    
+void fm_update() {      
+  // Заголовок пустого лога — после boot, когда flash_log_append уже работает  
+  if (s_log_hdr_pending && millis() >= 5000) {  
+    s_log_hdr_pending = false;  
+    uint8_t hdr[128]; uint32_t hlen;  
+    fm_default_log(hdr, &hlen);  
+    fm_log_append(hdr, hlen);         // сам обновит размер + reenum  
+  }  
+  
+  // Пере-энумерация при смене размера LOG.TXT: хост перечитывает dir/FAT,  
+  // иначе пишет каталог по устаревшей раскладке (как af_usb_reenumerate)  
+  if (s_reenum_pending) {  
+    s_reenum_pending = false;  
+    if (TinyUSBDevice.mounted()) {  
+      TinyUSBDevice.detach();  
+      delay(100);  
+      TinyUSBDevice.attach();  
+    }  
+  }  
+  
+  if (!pc_file_written) return;      
+  if ((uint32_t)(millis() - last_msc_write_time) < 1000) return;  // покой 1 с      
+  pc_file_written = false;      
+  cfg_parse_set(s_set, fm_file_size(FM_SET), &hw_cfg);      
+  cfg_parse_tx (s_tx,  fm_file_size(FM_TX),  &tx_cfg);      
+  flash_store_request(FREQ_CONFIG);      
+}      
