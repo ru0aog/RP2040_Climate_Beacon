@@ -118,11 +118,12 @@ uint8_t sensors_init() {
                      : (device_AH[0] == 1) ? device_AH : nullptr;      
   s_dev = dev;   // для sensors_bus_restart() в замерах  
       
-  if (dev) {      
-    s_wire = (dev[1] == 0) ? &Wire : &Wire1;    
-    s_wire->setSDA(dev[2]);    
-    s_wire->setSCL(dev[3]);    
-    s_wire->begin();    
+  if (dev) {        
+    s_wire = (dev[1] == 0) ? &Wire : &Wire1;      
+    i2c_bus_recovery(dev[2], dev[3]);   // слейв мог держать SDA после мягкого ребута  
+    s_wire->setSDA(dev[2]);      
+    s_wire->setSCL(dev[3]);      
+    s_wire->begin();      
     s_wire->setClock(100000);    
   } else {    
     s_wire = &Wire;   // fallback: дефолтная шина    

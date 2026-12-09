@@ -51,9 +51,10 @@ static bool rtc_write_reg(uint8_t reg, uint8_t val) {
 // Перепривязка шины на пины RTC — как I2C_DS_restart() в RP2040_beacon.  
 // Wire1 делят DS3231 (GP14/15) и Si5351 (GP18/19): кто последний  
 // сделал begin(), того и пины. Перед каждой транзакцией — свой restart.  
-static void rtc_bus_restart() {  
-  if (device_DS[0] != 1 || !s_wire) return;  
-  s_wire->end();  
+static void rtc_bus_restart() {    
+  if (device_DS[0] != 1 || !s_wire) return;    
+  s_wire->end();    
+  i2c_bus_recovery(device_DS[2], device_DS[3]);   // SDA могла остаться прижатой слейвом  
   s_wire->setSDA(device_DS[2]);  
   s_wire->setSCL(device_DS[3]);  
   s_wire->begin();  

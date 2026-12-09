@@ -65,3 +65,6 @@ void board_run_dds_cal(bool extreme);
 // Доступ к таблице для flash_store (FOBJ_DEVICES).  
 const uint8_t* board_devices_table();  
 uint32_t       board_devices_table_len();  
+
+// 9 тактов SCL при зависшей SDA — вызывать до Wire.begin() после мягкого ребута  
+void i2c_bus_recovery(uint8_t sda, uint8_t scl);  

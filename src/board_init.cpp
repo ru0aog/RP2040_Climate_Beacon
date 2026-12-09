@@ -70,7 +70,7 @@ static bool pin_excluded(uint8_t pin) {
 // ----------------------------------------------------------------------------  
 // Bus recovery: 9 тактов SCL при зависшей SDA (спецификация V2.3)  
 // ----------------------------------------------------------------------------  
-static void i2c_bus_recovery(uint8_t sda, uint8_t scl) {  
+void i2c_bus_recovery(uint8_t sda, uint8_t scl) {  
   pinMode(sda, INPUT_PULLUP);  
   pinMode(scl, OUTPUT);  
   for (uint8_t i = 0; i < 9; i++) {  
