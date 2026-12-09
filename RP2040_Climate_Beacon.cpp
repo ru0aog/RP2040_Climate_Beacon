@@ -288,7 +288,10 @@ static void st_error_recovery() {
 // Core 0
 // ============================================================================  
 
-void setup() {    
+void setup() {
+  core_sync_init();             // ДО flash_store_init/fm_init: append паркует core1    
+  flash_store_init();           // ДО fm_init: скан слотов    
+  fm_init();                    // восстановление файлов + fm_set_ready()    
   fm_msc_register();            // MSC-дескрипторы ПЕРВЫМИ — до энумерации    
   Serial.begin(115200);    
   led_init();  
@@ -307,9 +310,6 @@ void setup() {
   
   diag_init();    
   beacon_init();    
-  core_sync_init();             // ДО flash_store_init/fm_init: append паркует core1    
-  flash_store_init();           // ДО fm_init: скан слотов    
-  fm_init();                    // восстановление файлов + fm_set_ready()    
   led_set(100, 0, 0);  
   
   cfg_defaults(&hw_cfg, &tx_cfg);    

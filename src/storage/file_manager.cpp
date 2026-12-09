@@ -312,13 +312,12 @@ static void msc_flush_cb(void) { }
 // ----------------------------------------------------------------------------  
 // API  
 // ----------------------------------------------------------------------------  
-void fm_init() {    
-  fm_build_boot();    
-  fm_build_dir();    
-  fm_write_defaults();
-  fm_set_ready();   // <-- добавить: поднимает usb_msc.setUnitReady(true)  
-  // fm_msc_register() НЕ зовём — регистрация в setup() до TinyUSBDevice.begin()    
-}    
+void fm_init() {      
+  fm_build_boot();      
+  fm_build_dir();      
+  fm_write_defaults();  
+  // fm_set_ready() не нужен: fm_msc_register() ставит setUnitReady(true) до begin()  
+}  
   
 void fm_file_write(FmFileId id, const uint8_t* data, uint32_t len) {  
   if (s_files[id].read_only) return;      // LOG/README/SHEM — не пишем  
@@ -367,9 +366,9 @@ uint32_t      fm_file_size(FmFileId id) {
 void fm_msc_register() {    
   usb_msc.setID("RP2040", "Climate Disk", "1.1");   // ревизия = кэш-ключ Windows  
   usb_msc.setCapacity(FM_SECTOR_COUNT, FM_SECTOR_SIZE);    
-  usb_msc.setReadWriteCallback(msc_read_cb, msc_write_cb, msc_flush_cb);    
-  usb_msc.setUnitReady(false);    
-  usb_msc.begin();    
+  usb_msc.setReadWriteCallback(msc_read_cb, msc_write_cb, msc_flush_cb);      
+  usb_msc.setUnitReady(true);     // образ уже построен в fm_init() — LUN READY сразу  
+  usb_msc.begin();      
 }    
     
 // Периодика из loop(): дебаунс записи хоста → парсер + FREQ_CONFIG    
