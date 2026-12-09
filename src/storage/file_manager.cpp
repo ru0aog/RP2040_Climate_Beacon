@@ -202,9 +202,10 @@ static void fm_write_defaults() {
 // ----------------------------------------------------------------------------  
 // MSC callbacks  
 // ----------------------------------------------------------------------------  
-static int32_t msc_read_cb(uint32_t lba, void* buffer, uint32_t bufsize) {  
-  if (!buffer || bufsize < FM_SECTOR_SIZE || lba >= FM_SECTOR_COUNT) return -1;  
-  uint8_t* buf = (uint8_t*)buffer;  
+static int32_t msc_read_cb(uint32_t lba, void* buffer, uint32_t bufsize) {    
+  if (!buffer || bufsize < FM_SECTOR_SIZE || lba >= FM_SECTOR_COUNT) return -1;    
+  rt.usb_connected = true;              // хост читает → сон запрещён    
+  uint8_t* buf = (uint8_t*)buffer;    
   
   if (lba == 0) { memcpy(buf, s_boot, FM_SECTOR_SIZE); return FM_SECTOR_SIZE; }  
   if (lba <= FM_FAT_SECTORS) { fat_sector(lba, buf); return FM_SECTOR_SIZE; }  
@@ -247,8 +248,9 @@ static int32_t msc_read_cb(uint32_t lba, void* buffer, uint32_t bufsize) {
   return FM_SECTOR_SIZE;  
 }  
   
-static int32_t msc_write_cb(uint32_t lba, uint8_t* buffer, uint32_t bufsize) {  
-  if (!buffer || bufsize < FM_SECTOR_SIZE || lba >= FM_SECTOR_COUNT) return -1;  
+static int32_t msc_write_cb(uint32_t lba, uint8_t* buffer, uint32_t bufsize) {    
+  if (!buffer || bufsize < FM_SECTOR_SIZE || lba >= FM_SECTOR_COUNT) return -1;    
+  rt.usb_connected = true;              // хост пишет → сон запрещён    
   
   // FAT (1..80) — read-only: наша FAT синтезируется, хостскую проглатываем  
   // с OK (отказ провоцирует ретраи и remount).  
@@ -297,7 +299,7 @@ void fm_init() {
   fm_build_boot();    
   fm_build_dir();    
   fm_write_defaults();    
-  fm_msc_register();                      // диск "вставится" по fm_set_ready()    
+  // fm_msc_register() НЕ зовём — регистрация в setup() до TinyUSBDevice.begin()    
 }    
   
 void fm_file_write(FmFileId id, const uint8_t* data, uint32_t len) {  

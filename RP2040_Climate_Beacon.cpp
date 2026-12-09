@@ -50,8 +50,16 @@ static const Mode* s_mode = nullptr;      // активная мода сеан�
 static int8_t      s_tx_task = -1;        // задача расписания в работе  
 static bool        s_tx_loop = false;     // TXLOOP: кадр перезапускается бесконечно  
   
-void txloop_set(bool on) { s_tx_loop = on; }   // вызывается из serial_cmd  
-static uint32_t    s_idle_enter_ms = 0;   // метка входа в IDLE (для SLEEP)  
+void txloop_set(bool on) { s_tx_loop = on; }   // вызывается из serial_cmd    
+static uint32_t    s_idle_enter_ms = 0;   // метка входа в IDLE (для SLEEP)    
+  
+// Колбэки TinyUSB: хост подключил/отключил шину.    
+// Без них rt.usb_connected всегда false → power_sleep_allowed()    
+// разрешает SLEEP при воткнутом кабеле → порт отваливается через 5 с.    
+void tud_mount_cb(void)   { rt.usb_connected = true; }    
+void tud_umount_cb(void)  { rt.usb_connected = false; }    
+void tud_suspend_cb(bool) { rt.usb_connected = false; }  // USB suspend = хост спит    
+void tud_resume_cb(void)  { rt.usb_connected = true; }    
   
 // ============================================================================  
 // Формирование JTTY-отчёта (по образцу RP2040_beacon)  
@@ -99,9 +107,10 @@ static void st_idle() {
     beacon_set_state(ST_CONFIG_UPDATE);  
     return;  
   }  
-  // 5. Сон — если разрешён и есть бюджет      
-  if (power_sleep_allowed() && power_sleep_budget_ms() > 0 &&      
-      (uint32_t)(millis() - s_idle_enter_ms) > 5000) {    
+  // 5. Сон — если разрешён, USB отключён и есть бюджет        
+  if (!rt.usb_connected && power_sleep_allowed() &&        
+      power_sleep_budget_ms() > 0 &&        
+      (uint32_t)(millis() - s_idle_enter_ms) > 5000) {      
     s_idle_enter_ms = 0;  
     beacon_set_state(ST_SLEEP);    
   }    
@@ -277,9 +286,10 @@ static void st_error_recovery() {
 // Core 0
 // ============================================================================  
 
-void setup() {  
-  fm_msc_register();            // MSC-дескрипторы ПЕРВЫМИ — до энумерации  
-  Serial.begin(115200);  
+void setup() {    
+  fm_msc_register();            // MSC-дескрипторы ПЕРВЫМИ — до энумерации    
+  TinyUSBDevice.begin();        // энумерация: CDC + MSC    
+  Serial.begin(115200);    
   led_init();  
   led_set(0, 0, 100);  
   
@@ -294,22 +304,21 @@ void setup() {
   while (!Serial && (millis() - t0) < 2000) { TinyUSBDevice.task(); }  
   serial_cmd_init();  
   
-  diag_init();  
-  beacon_init();  
-  flash_store_init();           // ДО fm_init: скан слотов  
-  fm_init();                    // восстановление файлов + fm_set_ready()  
-  led_set(100, 0, 0);
-
-  cfg_defaults(&hw_cfg, &tx_cfg);  
-  scheduler_init();             // ДО cfg_parse_tx — парсер пишет в scheduler_tasks()  
-  cfg_parse_set(fm_file_data(FM_SET), fm_file_size(FM_SET), &hw_cfg);
-  cfg_parse_tx (fm_file_data(FM_TX),  fm_file_size(FM_TX),  &tx_cfg);
-  memcpy(scheduler_tasks(), tx_cfg.tasks, sizeof(tx_cfg.tasks));  // задачи → планировщик  
-  debug_flag = hw_cfg.debug_flag;
+  diag_init();    
+  beacon_init();    
+  core_sync_init();             // ДО flash_store_init/fm_init: append паркует core1    
+  flash_store_init();           // ДО fm_init: скан слотов    
+  fm_init();                    // восстановление файлов + fm_set_ready()    
+  led_set(100, 0, 0);  
   
-  power_init();                 // hw_cfg заполнен — пины корректны  
-  
-  core_sync_init();  
+  cfg_defaults(&hw_cfg, &tx_cfg);    
+  scheduler_init();             // ДО cfg_parse_tx — парсер пишет в scheduler_tasks()    
+  cfg_parse_set(fm_file_data(FM_SET), fm_file_size(FM_SET), &hw_cfg);  
+  cfg_parse_tx (fm_file_data(FM_TX),  fm_file_size(FM_TX),  &tx_cfg);  
+  memcpy(scheduler_tasks(), tx_cfg.tasks, sizeof(tx_cfg.tasks));  // задачи → планировщик    
+  debug_flag = hw_cfg.debug_flag;  
+    
+  power_init();                 // hw_cfg заполнен — пины корректны    
 
   // Самодиагностика: FULL_SCAN при пустой DEVICES.TBL   
   if (board_first_start_pending()) {    
