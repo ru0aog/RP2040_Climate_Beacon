@@ -261,3 +261,174 @@ integer-MS` → `d=12`, чистый тон (подтверждено на сл�
 - Ребут после любой команды при активной передаче.
 
 
+---  
+  
+## BUG-011: циклический ребут ~5 с, нет ни порта, ни диска (исправлено)  
+  
+**Симптом:** после перехода на FAT16 плата уходит в цикл перезагрузок,  
+USB не энумеруется вообще.  
+  
+**Причина (три составляющие):**  
+1. `fm_msc_register()` вызывался дважды — из `setup()` и из `fm_init()`  
+   (добавлен туда при правках) → повторный `usb_msc.begin()` ронял  
+   TinyUSB-стек до энумерации.  
+2. `fm_init()` → `fm_write_defaults()` → `fm_log_append()` →  
+   `flash_log_append()` → `core_sync_park_core1()` — flash-операция  
+   в boot-пути до готовности core1/парковки → зависание/падение.  
+3. Watchdog, armed в прошлой сессии, переживает soft-reset — цикл  
+   самоподдерживался до холодной заливки через BOOTSEL.  
+  
+**Исправление:**  
+- `fm_msc_register()` — только в `setup()`, до `Serial.begin()`  
+  (которая вызывает `TinyUSBDevice.begin()`); из `fm_init()` убран.  
+- Первичная заливка дефолтов/заголовка лога — лениво из `fm_update()`  
+  в `loop()`, когда core1 уже крутит `core_sync_core1_poll()`.  
+- `flash_log_append()` отказывает при `millis() < 5000` — boot-гард.  
+  
+**Урок:** любой вызов, ведущий к flash erase/program, нельзя делать  
+из `setup()`/boot-пути — только из `loop()` после `core_sync_init()`  
+и старта core1. Watchdog переживает soft-reset: при отладке циклических  
+ребутов заливать только через BOOTSEL.  
+  
+**Файлы:** `RP2040_Climate_Beacon.cpp`, `src/storage/file_manager.cpp`,  
+`src/storage/flash_store.cpp`  
+  
+---  
+  
+## BUG-012: плата «зависала» через 5 с — уходила в SLEEP при воткнутом USB (исправлено)  
+  
+**Симптом:** `STATE_CHANGE arg=41` (IDLE→SLEEP) через ~5 с после boot,  
+COM-порт отваливался, выглядело как зависание.  
+  
+**Причина:** `rt.usb_connected` никто не выставлял — колбэки  
+`tud_mount_cb`/`tud_umount_cb` отсутствовали, а запись в msc-колбэках  
+была утеряна при переписывании file_manager. `power_sleep_allowed()`  
+считал кабель выдернутым → `power_enter_sleep()` крутил `__wfi()`,  
+USB-стек не обслуживался.  
+  
+**Исправление:** добавлены `tud_mount_cb`/`tud_umount_cb`/  
+`tud_suspend_cb`/`tud_resume_cb`, выставляющие `rt.usb_connected`.  
+  
+**Урок:** флаг «USB подключён» должен ставиться по событию монтирования  
+TinyUSB, а не по трафику — до первой записи хоста плата уже может уснуть.  
+  
+**Файлы:** `RP2040_Climate_Beacon.cpp`  
+  
+---  
+  
+## BUG-013: ложный сброс watchdog через 120 с после boot (исправлено)  
+  
+**Симптом:** `[WD] Канал 1 завис (120001 мс > 120000 мс) — сброс`  
+через ~2 мин работы, без реального зависания.  
+  
+**Причина:** `WD_CH_STATE` стартовал не-suspended, а `beacon_set_state`  
+кормил канал только на переходах в рабочие состояния. Автомат сидел  
+в IDLE (suspended-ветка), но если стартовое состояние не попадало  
+в список suspend — канал голодал 120 с.  
+  
+**Исправление:** `s_ch[WD_CH_STATE].suspended = true` в `wd_init()`  
+(автомат уже в IDLE); в `beacon_set_state` при переходе в рабочее  
+состояние — `wd_resume()` вместо `wd_report()` (снимает suspend и  
+кормит одним вызовом).  
+  
+**Урок:** канал watchdog, кормящийся только на переходах, обязан  
+стартовать suspended — иначе первый же длинный простой = ложный сброс.  
+  
+**Файлы:** `src/watchdog.cpp`, `src/beacon_state.cpp`  
+  
+---  
+  
+## BUG-014: серия ошибок сборки при переходе FAT12→FAT16 (исправлено)  
+  
+**Симптом:** каскад ошибок: `FM_COUNT was not declared`,  
+`too many initializers`, `no member named 'lba'/'name83'`,  
+`undefined reference to fm_file_size/fm_update/fm_msc_register/  
+config_parse_set`, `control reaches end of non-void function`,  
+`a function-definition is not allowed here`.  
+  
+**Причина (по видам):**  
+1. **Рассинхрон хедера и cpp:** `file_manager.h` остался FAT12  
+   (`FM_FILE_COUNT`, `FmFile` без `lba`/`name83`, `FM_SECTOR_COUNT=256`),  
+   cpp переписан под FAT16. Плюс `FM_FAT_SECTORS=40` в хедере против  
+   80 в cpp — FAT вдвое меньше нужного (10240 записей < 20438 кластеров).  
+2. **Потерянные определения:** при переписывании выпали `fm_file_size`,  
+   `fm_update`, `fm_msc_register`, `pc_file_written`,  
+   `pc_written_regions`, `last_msc_write_time`, `fm_file_table`.  
+3. **Сигнатуры:** `config_parse_set`/`fm_default_set_txt()` не  
+   существуют — реальные `cfg_parse_set(buf,len,&hw_cfg)` и  
+   `fm_default_set_txt(buf,&len)`.  
+4. **Скобки:** в `msc_read_cb` нехватка `}` в ветке README →  
+   `return`/`memset` оказались внутри `for`, функция «не закрыта»,  
+   всё ниже парсилось как вложенное (5 ошибок-следствий).  
+5. **Дубли макросов:** `FS_LOG_MAGIC` определён в хедере и cpp  
+   с разными значениями; `FS_SECTOR_SIZE`/`FS_SLOTS`/`FM_SECTOR_*`  
+   дублировались в cpp после переноса в хедер.  
+6. `memcpy(&b[43], "CLIMATE  ", 11)` — литерал 10 байт, читается 11  
+   (`-Wstringop-overread`); метка тома = ровно 11 байт без `\0`.  
+  
+**Исправление:** хедер приведён к FAT16 (геометрия 80/1/82,  
+`FM_COUNT`, `FmFile{name83,first_cluster,clusters,lba,max_size,  
+read_only}`), восстановлены определения, сигнатуры выровнены с  
+`config_parser.cpp`, скобки исправлены, дубли макросов удалены.  
+  
+**Урок:** при смене формата/геометрии сначала править хедер  
+(единый источник констант и структур), потом cpp; `grep` по всем  
+именам из хедера после правки. Ошибка «function-definition is not  
+allowed here» почти всегда = незакрытая `}` выше по файлу.  
+  
+**Файлы:** `src/storage/file_manager.h`, `src/storage/file_manager.cpp`,  
+`src/serial_cmd.cpp`, `src/storage/flash_store.cpp`  
+  
+---  
+  
+## BUG-015: LOG.TXT обрезан до 4 КБ / SHEM.GIF больше резерва (исправлено)  
+  
+**Симптом:** лог во flash-окне 512 КБ, но хост видел только первые  
+4 КБ; реальный GIF ~103 КБ при `max_size=40960` — файл обрезался.  
+  
+**Причина:** файловая таблица FAT12 давала LOG.TXT 8 кластеров (4 КБ)  
+и SHEM.GIF 40 КБ — окна не соответствовали реальным данным.  
+  
+**Исправление:** переход на FAT16 10 МБ (по образцу `af_fm.cpp`  
+RP2040_audio_dsp): FAT синтезируется формулой, файлам выделены  
+фиксированные окна кластеров (SET/TX 8 КБ, README 24 КБ, SHEM 128 КБ,  
+DEVICES 2 КБ, LOG 512 КБ). `msc_read_cb` для LOG читает из XIP-окна  
+по `flash_store_log_len()`, хвост нулями; запись в read-only файлы  
+проглатывается с OK.  
+  
+**Урок:** `max_size` в таблице файлов — жёсткий потолок видимого  
+хостом размера; при росте данных сначала расширять окно кластеров,  
+потом данные. `static_assert(shem_gif_len <= резерв)` — защита  
+от переполнения при следующей замене ресурса.  
+  
+**Файлы:** `src/storage/file_manager.cpp`, `src/storage/file_manager.h`,  
+`src/storage/shem_gif.h`, `tools/bin2h.py`  
+  
+---  
+  
+## BUG-016: лог перезаписывался целиком через RAM-буфер 64 КБ (исправлено)  
+  
+**Симптом:** `climate_flush` читал весь LOG.TXT в `log_buf[64K]`,  
+дописывал и перезаписывал файл — рост лога упирался в буфер,  
+запись шла через FOBJ_LOG-слот (4 КБ — не влезал).  
+  
+**Причина:** архитектура «файл в RAM-диске + зеркало во flash»  
+не масштабировалась на сотни КБ лога.  
+  
+**Исправление:** лог переведён в append-only flash-окно 512 КБ  
+(`FS_LOG_FLASH_OFF`): `flash_log_append()` дописывает страницами  
+с сохранением начала страницы, wrap → `flash_log_clear()`; длина  
+восстанавливается сканом окна в `flash_store_init()` (секторная  
+гранулярность + подрезка 0xFF-хвоста). `FOBJ_LOG`/`FREQ_LOG` удалены,  
+`fm_log_append()` — единственная точка записи, обновляет размер  
+в каталоге.  
+  
+**Урок:** данные, которые только растут, — в append-окно flash,  
+а не в RAM-файл с полным перезаписыванием. Заголовок окна (magic)  
+пишется один раз — повторная программа страницы 0 невозможна  
+(биты 0→1) и затёрла бы данные.  
+  
+**Файлы:** `src/storage/flash_store.cpp`, `src/storage/flash_store.h`,  
+`src/storage/file_manager.cpp`, `src/climate.cpp`  
+
+
