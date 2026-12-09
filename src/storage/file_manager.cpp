@@ -173,16 +173,18 @@ static void fm_write_defaults() {
     
   // LOG — размер в каталоге = реальная длина лога во Flash-окне.    
   // Если окно пустое (первый старт) — записать заголовок по умолчанию.    
-  len = flash_store_log_len();    
-  if (len == 0) {    
-    uint8_t hdr[128];    
-    fm_default_log(hdr, &len);    
-    flash_log_append(hdr, len);    
-  }    
-  fm_dir_set_size(FM_LOG, len);    
-}    
+  len = flash_store_log_len();      
+  if (len == 0) {      
+    uint8_t hdr[128];      
+    fm_default_log(hdr, &len);      
+    flash_log_append(hdr, len);      
+    len = flash_store_log_len();   // фактическая длина после append  
+  }      
+  if (len > s_files[FM_LOG].max_size) len = s_files[FM_LOG].max_size;  
+  fm_dir_set_size(FM_LOG, len);          
+}                                      // <-- закрыть fm_write_defaults  
   
-// Обновить размер файла в записи каталога  
+// Обновить размер файла в записи каталога    
 static void fm_dir_set_size(FmFileId id, uint32_t size) {  
   uint8_t* e = &s_meta[2 * FM_SECTOR_SIZE + id * 32];    
   e[28] = size & 0xFF; e[29] = (size >> 8) & 0xFF;  
@@ -207,30 +209,41 @@ static int32_t msc_read_cb(uint32_t lba, void* buf, uint32_t bufsize) {
     uint32_t last  = first + s_files[f].clusters - 1;    
     if (lba < first || lba > last) continue;    
     
-    uint32_t off = (lba - first) * FM_SECTOR_SIZE;    
-    uint8_t* d = file_data_ptr((FmFileId)f);    
-    if (d) {                                  // SET/TX/DEVICES/LOG — из RAM    
-      memcpy(buf, d + off, bufsize);    
-    } else if (f == FM_README) {              // README — из источника прошивки      
-      uint32_t rlen; const uint8_t* r = fm_readme_data(&rlen);    
-      if (off < rlen) {    
-        uint32_t n = rlen - off; if (n > bufsize) n = bufsize;    
-        memcpy(buf, r + off, n);    
-        memset((uint8_t*)buf + n, 0, bufsize - n);    
-      } else memset(buf, 0, bufsize);    
-    } else {                                  // SHEM.GIF — из rodata    
+    uint32_t off = (lba - first) * FM_SECTOR_SIZE;      
+    if (f == FM_LOG) {                        // LOG — из Flash-окна, по реальной длине  
+      uint32_t llen = flash_store_log_len();  
+      const uint8_t* ld = flash_store_log_data();  
+      if (off < llen) {  
+        uint32_t n = llen - off; if (n > bufsize) n = bufsize;  
+        memcpy(buf, ld + off, n);  
+        memset((uint8_t*)buf + n, 0, bufsize - n);  
+      } else memset(buf, 0, bufsize);  
+    } else {  
+      uint8_t* d = file_data_ptr((FmFileId)f);      
+      if (d) {                                // SET/TX/DEVICES — из RAM      
+        memcpy(buf, d + off, bufsize);      
+      } else if (f == FM_README) {  
+        uint32_t rlen; const uint8_t* r = fm_readme_data(&rlen);  
+        if (off < rlen) {  
+          uint32_t n = rlen - off;  
+          if (n > bufsize) n = bufsize;  
+          memcpy(buf, r + off, n);  
+          if (n < bufsize) memset((uint8_t*)buf + n, 0, bufsize - n);  
+        } else memset(buf, 0, bufsize);  
+      } else {                                // SHEM.GIF — из rodata  
       if (off < shem_gif_len) {    
         uint32_t n = shem_gif_len - off; if (n > bufsize) n = bufsize;    
         memcpy(buf, shem_gif + off, n);    
         memset((uint8_t*)buf + n, 0, bufsize - n);    
       } else memset(buf, 0, bufsize);    
     }    
-    return bufsize;    
-  }    
-    
-  memset(buf, 0, bufsize);   // незанятое — нули    
-  return bufsize;    
-}    
+    return bufsize;      
+  }      
+      
+  memset(buf, 0, bufsize);   // незанятое — нули      
+  return bufsize;      
+  }   // <-- закрыть for (uint8_t f ...)    
+}      
   
 static int32_t msc_write_cb(uint32_t lba, uint8_t* buf, uint32_t bufsize) {  
   if (lba >= FM_SECTOR_COUNT) return -1;  
@@ -331,21 +344,26 @@ uint32_t fm_file_size(FmFileId id) {
   return e[28] | (e[29] << 8) | ((uint32_t)e[30] << 16) | ((uint32_t)e[31] << 24);    
 }    
     
-void fm_file_write(FmFileId id, const uint8_t* data, uint32_t len) {        
-  uint8_t* d = file_data_ptr(id);      
-  if (!d) return;                              // README/SHEM — не записываемые      
-  if (len > s_files[id].max_size) len = s_files[id].max_size;        
-  memset(d, 0, s_files[id].clusters * FM_SECTOR_SIZE);    
-  memcpy(d, data, len);        
-  fm_dir_set_size(id, len);          
-}        
+void fm_file_write(FmFileId id, const uint8_t* data, uint32_t len) {          
+  if (s_files[id].read_only) return;           // README/SHEM/LOG — не записываемые;  
+                                             // LOG пишется только через fm_log_append  
+  uint8_t* d = file_data_ptr(id);        
+  if (!d) return;                                
+  if (len > s_files[id].max_size) len = s_files[id].max_size;          
+  memset(d, 0, s_files[id].clusters * FM_SECTOR_SIZE);      
+  memcpy(d, data, len);          
+  fm_dir_set_size(id, len);            
+}          
   
 // Отдельный путь для лога: append-only, без перезаписи каталожного размера    
 // на каждый чих — размер обновляем, чтобы хост видел рост файла.    
-void fm_log_append(const uint8_t* data, uint32_t len) {    
-  if (flash_log_append(data, len))    
-    fm_dir_set_size(FM_LOG, flash_store_log_len());    
-}    
+void fm_log_append(const uint8_t* data, uint32_t len) {      
+  if (flash_log_append(data, len)) {  
+    uint32_t llen = flash_store_log_len();  
+    if (llen > s_files[FM_LOG].max_size) llen = s_files[FM_LOG].max_size;  
+    fm_dir_set_size(FM_LOG, llen);  
+  }  
+}      
 
 uint32_t fm_file_max_size(FmFileId id) { return s_files[id].max_size; }  
 

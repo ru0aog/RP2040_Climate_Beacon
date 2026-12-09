@@ -20,24 +20,23 @@
   
 #include "flash_store.h"  
 #include "../diagnostics.h"
-#include "../trx/core_sync.h"   // core_sync_park_core1 / core_sync_unpark_core1  
-#include "file_manager.h"       // FmFileId, fm_file_data, fm_file_size  
-#include <hardware/flash.h>  
-#include <hardware/sync.h>  
-#include <pico/flash.h>   // flash_safe_execute, flash_flush_cache  
+#include "../trx/core_sync.h"   // core_sync_park_core1 / core_sync_unpark_core1
+#include "file_manager.h"       // FmFileId, fm_file_data, fm_file_size
+#include <hardware/flash.h>
+#include <hardware/sync.h>
+#include <pico/flash.h>   // flash_safe_execute, flash_flush_cache
 
 // ----------------------------------------------------------------------------  
 // Геометрия  
 // ----------------------------------------------------------------------------  
-#define FS_SECTOR_SIZE     FLASH_SECTOR_SIZE          // 4096  
-#define FS_SLOTS           8                          // слотов на тип объекта  
-#define FS_DATA_MAX        (FS_SECTOR_SIZE - 16)      // данные ≤ 4080 байт  
-#define FS_OFF_CRC         FS_DATA_MAX  
-#define FS_OFF_SEQ         (FS_DATA_MAX + 4)  
-#define FS_OFF_VALID       (FS_DATA_MAX + 8)  
-#define FS_VALID_MARK      0xA5  
-  
-// Хранилище: последние 5*8*4КБ = 160 КБ Flash      
+// FS_SECTOR_SIZE / FS_SLOTS — в flash_store.h
+#define FS_DATA_MAX        (FS_SECTOR_SIZE - 16)      // данные ≤ 4080 байт
+#define FS_OFF_CRC         FS_DATA_MAX
+#define FS_OFF_SEQ         (FS_DATA_MAX + 4)
+#define FS_OFF_VALID       (FS_DATA_MAX + 8)
+#define FS_VALID_MARK      0xA5
+
+// Хранилище: последние FOBJ_COUNT*FS_SLOTS*4КБ Flash (4 объекта = 128 КБ)
 #define FS_STORE_XIP_BASE  (XIP_BASE + PICO_FLASH_SIZE_BYTES - FS_STORE_BYTES)    
 // FS_STORE_BYTES теперь в flash_store.h  
   
@@ -56,9 +55,9 @@ static volatile uint8_t s_requests = 0;    // битовая маска FlashReq
 static HwPassport s_passport;              // RAM-кэш паспорта    
 // Лог — append-only окно FS_LOG_FLASH_OFF .. FS_STORE_XIP_BASE (512 КБ).  
 // Заголовок окна (первые 8 байт первого сектора): [0..3] magic, [4..7] длина.  
-static uint32_t s_log_len = 0;              // байт данных в окне  
-#define FS_LOG_MAGIC     0x474F4C52UL       // 'RLOG'  
-#define FS_LOG_HDR_LEN   8  
+static uint32_t s_log_len = 0;              // байт данных в окне    
+// FS_LOG_MAGIC — в flash_store.h (единственное определение)    
+#define FS_LOG_HDR_LEN   8    
 #define FS_LOG_XIP_BASE  (XIP_BASE + FS_LOG_FLASH_OFF)  
 #define FS_LOG_CAPACITY  (FS_STORE_XIP_BASE - FS_LOG_XIP_BASE - FS_LOG_HDR_LEN)  
   
@@ -278,7 +277,7 @@ uint32_t flash_store_log_len()  { return s_log_len; }
 uint32_t flash_store_log_capacity() { return FS_LOG_CAPACITY; }  
   
 // Дозапись страницы (256 байт) в окно — flash-safe, как flash_commit_sector.  
-static bool __not_in_flash_func(do_log_program)(uint32_t offs,  
+static void __not_in_flash_func(do_log_program)(uint32_t offs,  
                                                 const uint8_t* page) {  
   flash_range_program(offs, page, FLASH_PAGE_SIZE);  
 }  
@@ -295,10 +294,10 @@ static bool log_program_page(uint32_t flash_offs, const uint8_t* page) {
   
 // Полное стирание окна + заголовок с len=0.  
 bool flash_log_clear() {  
-  static uint8_t img[FS_SECTOR_SIZE];    
-  memset(img, 0xFF, sizeof(img));    
-  uint32_t magic = FS_LOG_MAGIC;    
-  memcpy(img, &magic, 4);   // только magic; длина не хранится    
+  static uint8_t img[FLASH_PAGE_SIZE];   // программируется только первая страница  
+  memset(img, 0xFF, sizeof(img));  
+  uint32_t magic = FS_LOG_MAGIC;  
+  memcpy(img, &magic, 4);   // только magic; длина не хранится  
   // Стираем всё окно по секторам  
   for (uint32_t off = FS_LOG_FLASH_OFF;  
        off < FS_STORE_XIP_BASE - XIP_BASE; off += FS_SECTOR_SIZE) {  

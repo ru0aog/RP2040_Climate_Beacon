@@ -87,6 +87,7 @@ void flash_store_update_passport(const HwPassport* p); // ставит FREQ_PASS
 // Длина восстанавливается сканом окна в flash_store_init.  
 const uint8_t* flash_store_log_data();              // XIP-указатель на данные  
 uint32_t       flash_store_log_len();  
+uint32_t       flash_store_log_capacity();          // ёмкость окна, байт  
 bool           flash_log_append(const uint8_t* data, uint32_t len);  // дописать (wrap → clear)  
 bool           flash_log_clear();                   // стереть окно + заголовок  
 

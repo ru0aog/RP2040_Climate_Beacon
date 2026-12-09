@@ -5,7 +5,8 @@
 //   STATS         — состояние автомата, RTC, VFO, датчиков, паспорт OCTEST
 //   SCAN          — принудительный I2C-скан (board_init BI_FULL_SCAN)  
 //   DEVICES       — дамп DEVICES.TBL    
-//   DEVTABLE      — таблица устройств (слоты, пины, адреса)    
+//   DEVTABLE      — таблица устройств (слоты, пины, адреса)
+//   FMAP          — карта Flash: firmware/free/log/store (RLE по секторам)
 //   FMTEST        — диагностика RAM-диска и MSC (главное для текущей отладки)  
 //   FMTABLE       — таблица файлов (кластеры, размеры)  
 //   LOGDUMP       — содержимое LOG.TXT в порт  
@@ -40,6 +41,8 @@
 #include "vfo/vfo.h"  
 #include "vfo/si5351_driver.h"  
 #include "scheduler.h"   // TaskItem, scheduler_tasks, MAX_SCHEDULE_TASKS
+#include <hardware/flash.h>    
+#include <pico/platform.h>   // XIP_BASE   
 #include "tusb.h"   // tud_cdc_available, tud_cdc_read_char
 #include <Adafruit_TinyUSB.h>
 
@@ -51,11 +54,13 @@ extern uint32_t g_tx_freq_override; // 0 = частота задачи/дефо�
 extern uint8_t  g_tx_mode_override; // 0xFF = мода задачи/дефолт (главный файл)      
 extern bool     g_rtty_invert;      // инверсия mark/space для RTTY (главный файл)  
 extern char     g_tx_text[64];      // текст посылки для RTTY (главный файл)  
-extern uint8_t  g_rsid_code;        // код RSID для RSIDTX (главный файл)  
-
-// ----------------------------------------------------------------------------  
-// Приём строки  
-// ----------------------------------------------------------------------------  
+extern uint8_t  g_rsid_code;        // код RSID для RSIDTX (главный файл)    
+  
+static void cmd_fmap(void);         // определение в конце файла    
+  
+// ----------------------------------------------------------------------------    
+// Приём строки    
+// ----------------------------------------------------------------------------    
 static char    s_line[96];  
 static uint8_t s_len = 0;  
   
@@ -64,7 +69,7 @@ static uint8_t s_len = 0;
 // ----------------------------------------------------------------------------  
 static void cmd_help() {
   Serial.println(F("--- Команды ---"));
-  Serial.println(F("HELP STATS SCAN DEVICES DEVTABLE FMTEST FMTABLE LOGDUMP"));
+  Serial.println(F("HELP STATS SCAN DEVICES DEVTABLE FMTEST FMAP FMTABLE LOGDUMP"));
   Serial.println(F("CLIMATE SCHED CAL EXTREME TXTEST REBOOT WIPEDEV"));
   Serial.println(F("SETTIME YYYY-MM-DD HH:MM:SS DOW — установка RTC (1=Пн..7=Вс)"));
   Serial.println(F("TIME — текущее время RTC"));
@@ -462,8 +467,6 @@ void serial_cmd_poll() {
 // Только чтение через XIP — erase/program не используется.    
 // Порт cli_fmap() из af_cli.cpp (RP2040_audio_dsp).    
 // ----------------------------------------------------------------------------    
-#include <hardware/flash.h>    
-#include <pico/platform.h>   // XIP_BASE    
   
 typedef enum {    
     FM_FW,          // прошивка    
