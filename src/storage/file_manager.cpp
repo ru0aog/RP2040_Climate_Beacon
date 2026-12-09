@@ -22,8 +22,8 @@
 #include "shem_gif.h"          // shem_gif[] / shem_gif_len  
 #include <Adafruit_TinyUSB.h>  
   
-static void fm_dir_set_size(FmFileId id, uint32_t size);  
-static void fm_write_defaults();  
+static void fm_dir_set_size(FmFileId id, uint32_t size);    
+static void fm_load_files();    
   
 // ----------------------------------------------------------------------------  
 // Геометрия FAT16  
@@ -179,24 +179,35 @@ static uint8_t* file_data_ptr(FmFileId id) {
   }  
 }  
   
-static void fm_write_defaults() {  
-  uint32_t len;    
-  fm_default_set_txt(s_set, &len);    
-  fm_dir_set_size(FM_SET, len);    
-  fm_default_tx_txt(s_tx, &len);    
-  fm_dir_set_size(FM_TX, len);    
-  fm_default_devices(s_devices, &len);  
-  fm_dir_set_size(FM_DEVICES, len);  
-  fm_default_readme_txt(nullptr, &len);  
-  fm_dir_set_size(FM_README, len);  
-  fm_dir_set_size(FM_SHEM, shem_gif_len);    
-  // LOG: размер из flash; заголовок пустого лога — отложенно в fm_update()  
-  // (flash_log_append отказывает при millis() < 5000 — на boot он молча падал)  
-  if (flash_store_log_len() == 0) s_log_hdr_pending = true;  
-  uint32_t llen = flash_store_log_len();    
-  if (llen > s_files[FM_LOG].max_size) llen = s_files[FM_LOG].max_size;    
-  fm_dir_set_size(FM_LOG, llen);    
-}  
+// Загрузка файлов: сначала flash (FOBJ_*), при отсутствии валидного слота —  
+// дефолты. Без этого конфиг писался во flash, но никогда не читался обратно:  
+// после ребута SET/TX/DEVICES всегда были дефолтными (BUG-002).  
+static void fm_load_files() {    
+  uint32_t len;      
+  
+  len = flash_store_read(FOBJ_SET, s_set, sizeof(s_set));    
+  if (len == 0) fm_default_set_txt(s_set, &len);    
+  fm_dir_set_size(FM_SET, len);      
+  
+  len = flash_store_read(FOBJ_TX, s_tx, sizeof(s_tx));    
+  if (len == 0) fm_default_tx_txt(s_tx, &len);    
+  fm_dir_set_size(FM_TX, len);      
+  
+  len = flash_store_read(FOBJ_DEVICES, s_devices, sizeof(s_devices));    
+  if (len == 0) fm_default_devices(s_devices, &len);    
+  fm_dir_set_size(FM_DEVICES, len);    
+  
+  fm_default_readme_txt(nullptr, &len);    
+  fm_dir_set_size(FM_README, len);    
+  fm_dir_set_size(FM_SHEM, shem_gif_len);      
+  
+  // LOG: размер из flash; заголовок пустого лога — отложенно в fm_update()    
+  // (flash_log_append отказывает при millis() < 5000 — на boot он молча падал)    
+  if (flash_store_log_len() == 0) s_log_hdr_pending = true;    
+  uint32_t llen = flash_store_log_len();      
+  if (llen > s_files[FM_LOG].max_size) llen = s_files[FM_LOG].max_size;      
+  fm_dir_set_size(FM_LOG, llen);      
+}    
   
 // ----------------------------------------------------------------------------  
 // MSC callbacks  
@@ -271,10 +282,21 @@ static int32_t msc_write_cb(uint32_t lba, uint8_t* buffer, uint32_t bufsize) {
       int8_t known = -1;    
       for (uint8_t f = 0; f < FM_COUNT; f++)    
         if (!memcmp(e, s_files[f].name83, 11)) { known = (int8_t)f; break; }    
-      if (known >= 0) {  
-        memcpy(e + 26, saved[known], 6);              // кластер+размер — наши  
-        continue;  
-      }  
+      if (known >= 0) {    
+        memcpy(e + 26, saved[known], 2);              // кластер — всегда наш    
+        if (known == FM_SET || known == FM_TX) {    
+          // Размер от хоста — он редактор; обрезать по резерву кластеров    
+          uint32_t hsz;    
+          memcpy(&hsz, e + 28, 4);    
+          if (hsz > s_files[known].max_size) {    
+            hsz = s_files[known].max_size;    
+            memcpy(e + 28, &hsz, 4);    
+          }    
+        } else {    
+          memcpy(e + 28, saved[known] + 2, 4);        // размер — наш (LOG/README/…)    
+        }    
+        continue;    
+      }    
       e[0] = 0xE5;                                    // чужая запись  
       // LFN-сироты перед ней (attr 0x0F) — иначе chkdsk "повреждённый  
       // длинный элемент папки" (как dir_fix_foreign в af_fm.cpp)  
@@ -312,12 +334,12 @@ static void msc_flush_cb(void) { }
 // ----------------------------------------------------------------------------  
 // API  
 // ----------------------------------------------------------------------------  
-void fm_init() {      
-  fm_build_boot();      
-  fm_build_dir();      
-  fm_write_defaults();  
-  // fm_set_ready() не нужен: fm_msc_register() ставит setUnitReady(true) до begin()  
-}  
+void fm_init() {  
+  fm_build_boot();  
+  fm_build_dir();  
+  fm_load_files();          // SET/TX/DEVICES из flash, дефолты при отсутствии  
+  // fm_set_ready() не нужен: fm_msc_register() ставит setUnitReady(true) до begin()    
+}    
   
 void fm_file_write(FmFileId id, const uint8_t* data, uint32_t len) {  
   if (s_files[id].read_only) return;      // LOG/README/SHEM — не пишем  
@@ -348,10 +370,11 @@ uint32_t       fm_file_max_size(FmFileId id) { return s_files[id].max_size; }
 const uint8_t* fm_disk_image()    { return s_boot; }  
 uint32_t       fm_disk_image_len(){ return sizeof(s_boot); }  
   
-void fm_set_ready(void) {  
-  s_ready = true;  
-  usb_msc.setUnitReady(true);  
-}  
+void fm_set_ready(void) {    
+  s_ready = true;    
+  usb_msc.setUnitReady(true);    
+}    
+// ready теперь ставится в fm_msc_register() до begin() — отразить в флаге  
 bool fm_is_ready(void) { return s_ready; }
 
 // Таблица файлов и размеры — для FMTABLE, flash_store_commit, st_config_update    
@@ -367,8 +390,9 @@ void fm_msc_register() {
   usb_msc.setID("RP2040", "Climate Disk", "1.1");   // ревизия = кэш-ключ Windows  
   usb_msc.setCapacity(FM_SECTOR_COUNT, FM_SECTOR_SIZE);    
   usb_msc.setReadWriteCallback(msc_read_cb, msc_write_cb, msc_flush_cb);      
-  usb_msc.setUnitReady(true);     // образ уже построен в fm_init() — LUN READY сразу  
-  usb_msc.begin();      
+  usb_msc.setUnitReady(true);     // образ уже построен в fm_init() — LUN READY сразу    
+  s_ready = true;                 // для fm_is_ready()/FMTEST    
+  usb_msc.begin();        
 }    
     
 // Периодика из loop(): дебаунс записи хоста → парсер + FREQ_CONFIG    
@@ -394,8 +418,11 @@ void fm_update() {
   
   if (!pc_file_written) return;      
   if ((uint32_t)(millis() - last_msc_write_time) < 1000) return;  // покой 1 с      
-  pc_file_written = false;      
-  cfg_parse_set(s_set, fm_file_size(FM_SET), &hw_cfg);      
-  cfg_parse_tx (s_tx,  fm_file_size(FM_TX),  &tx_cfg);      
-  flash_store_request(FREQ_CONFIG);      
-}      
+  pc_file_written = false;          
+  cfg_parse_set(s_set, fm_file_size(FM_SET), &hw_cfg);          
+  cfg_parse_tx (s_tx,  fm_file_size(FM_TX),  &tx_cfg);          
+  flash_store_request(FREQ_CONFIG);          
+  rt.config_pending = true;   // st_idle() → ST_CONFIG_UPDATE → st_config_update()  
+                            // НЕ beacon_set_state() напрямую — иначе коммит  
+                            // вырвет ST_TX_ACTIVE посреди посылки  
+}    

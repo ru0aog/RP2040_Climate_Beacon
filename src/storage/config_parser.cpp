@@ -5,6 +5,7 @@
 #include "config_parser.h"  
 #include "../diagnostics.h"  
 #include "../modes/mode_iface.h"   // MODE_JTTY/RTTY/RSID  
+#include "../config.h"
 
 HwConfig hw_cfg;  
 TxConfig tx_cfg;  
@@ -82,8 +83,8 @@ static void parse_hm(const String& s, uint8_t* h, uint8_t* m) {
 // ----------------------------------------------------------------------------  
 void cfg_defaults(HwConfig* hw, TxConfig* tx) {  
   memset(hw, 0, sizeof(*hw));  
-  hw->pin_freq_out   = 2;  
-  hw->pin_amp_act    = 3;  
+  hw->pin_freq_out   = DEF_PIN_FREQ_OUT;
+  hw->pin_amp_act    = DEF_PIN_AMP_ACT;
   hw->pin_pwr_si     = -1;  
   hw->pin_pwr_ds     = -1;  
   hw->pin_pwr_bm     = -1;  
@@ -202,8 +203,8 @@ static uint32_t put_str(uint8_t* buf, const char* s) {
 void fm_default_set_txt(uint8_t* buf, uint32_t* out_len) {  
   *out_len = put_str(buf,  
     "; RP2040_Climate_Beacon — железные настройки\r\n"  
-    "[PIN_FREQ_OUT]=2\r\n"  
-    "[PIN_AMP_ACT]=3\r\n"  
+    "[PIN_FREQ_OUT]=3\r\n"  
+    "[PIN_AMP_ACT]=2\r\n"  
     "[PIN_PWR_SI]=-1\r\n"  
     "[PIN_PWR_DS]=-1\r\n"  
     "[PIN_PWR_BM]=-1\r\n"  

@@ -134,10 +134,12 @@ static void st_config_update() {
   cfg_parse_tx(fm_file_data(FM_TX),  fm_file_size(FM_TX),  &tx_cfg);
   memcpy(scheduler_tasks(), tx_cfg.tasks, sizeof(tx_cfg.tasks));
   debug_flag = hw_cfg.debug_flag;
-  flash_store_commit();
-  rt.config_pending = false;
-  rt.applied_generation = rt.config_generation;
-  beacon_set_state(ST_IDLE);
+  if (!flash_store_commit()) {  
+    diag_event(EV_FLASH_ERROR, 0xFD);   // коммит не удался — запрос остался в очереди  
+  }  
+  rt.config_pending = false;  
+  rt.applied_generation = rt.config_generation;  
+  beacon_set_state(ST_IDLE);  
 }  
   
 uint32_t g_tx_freq_override = 0;   // 0 = из задачи; >0 = принудительная частота      
