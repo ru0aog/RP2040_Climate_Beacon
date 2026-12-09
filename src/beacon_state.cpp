@@ -59,11 +59,13 @@ void beacon_set_state(BeaconState s) {
   // реальной неисправности. Зависшая передача ловится WD_CH_TX    
   // (дедлайн 500 мс — jtty_service обязан отчитываться каждый символ).    
   // Во всех остальных состояниях канал активен: застревание >120 с = ресет.    
-  if (s == ST_IDLE || s == ST_SLEEP || s == ST_TX_ACTIVE) {      
-    wd_suspend(WD_CH_STATE);      
-  } else {      
-    wd_report(WD_CH_STATE);   // переход = прогресс автомата    
-  }    
+  if (s == ST_IDLE || s == ST_SLEEP || s == ST_TX_ACTIVE) {        
+    wd_suspend(WD_CH_STATE);        
+  } else {        
+    wd_resume(WD_CH_STATE);   // переход в рабочее состояние: снять suspend  
+                            // и начать окно дедлайна заново (resume сам  
+                            // обновляет last_report_ms)  
+  }      
     
   // Wire1 принадлежит Si5351 с момента подготовки сетки до конца посылки:  
   // prepare_grid/si_start пишут по I2C уже в TX_PREPARE — без флага  

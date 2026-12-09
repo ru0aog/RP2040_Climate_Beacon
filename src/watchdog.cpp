@@ -42,10 +42,14 @@ void wd_init(uint32_t timeout_ms) {
   s_ch[WD_CH_I2C].deadline_ms       = WD_DFL_I2C;  
   s_ch[WD_CH_FLASH].deadline_ms     = WD_DFL_FLASH;  
   
-  // Каналы, неактивные в данный момент, подсистемы suspend'ят сами  
-  s_ch[WD_CH_TX].suspended    = true;   // вне передачи  
-  s_ch[WD_CH_I2C].suspended   = true;   // вне транзакции  
-  s_ch[WD_CH_FLASH].suspended = true;   // вне транзакции  
+  // Каналы, неактивные в данный момент, подсистемы suspend'ят сами    
+  s_ch[WD_CH_TX].suspended    = true;   // вне передачи    
+  s_ch[WD_CH_I2C].suspended   = true;   // вне транзакции    
+  s_ch[WD_CH_FLASH].suspended = true;   // вне транзакции    
+  s_ch[WD_CH_STATE].suspended = true;   // wd_init идёт в конце setup(),  
+                                        // автомат уже в ST_IDLE — канал  
+                                        // разбудит первый переход в  
+                                        // не-suspend состояние (wd_resume)  
   
   uint32_t now = millis();  
   for (uint8_t i = 0; i < WD_CH_COUNT; i++) s_ch[i].last_report_ms = now;  
