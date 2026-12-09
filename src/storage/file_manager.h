@@ -53,12 +53,12 @@ enum FmFileId : uint8_t {
 };      
   
 // Битовая маска затронутых ПК регионов (pc_written_regions)  
-#define FM_REGION_FAT      0x01            // бут/FAT/каталог    
-#define FM_REGION_SET      (1u << FM_SET)      // 0x02    
-#define FM_REGION_TX       (1u << FM_TX)       // 0x04    
-#define FM_REGION_DEVICES  (1u << FM_DEVICES)  // 0x20    
-#define FM_REGION_LOG      (1u << FM_LOG)      // 0x40    
-#define FM_REGION_READONLY 0x80            // запись в README/SHEM → восстановить    
+#define FM_REGION_FAT      0x40            // бут/FAT/каталог (бит вне диапазона файлов)  
+#define FM_REGION_SET      (1u << FM_SET)      // 0x01  
+#define FM_REGION_TX       (1u << FM_TX)       // 0x02  
+#define FM_REGION_DEVICES  (1u << FM_DEVICES)  // 0x10  
+#define FM_REGION_LOG      (1u << FM_LOG)      // 0x20  
+#define FM_REGION_READONLY 0x80            // запись в README/SHEM → восстановить  
   
 // ----------------------------------------------------------------------------  
 // API  
