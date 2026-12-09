@@ -5,7 +5,7 @@
 //  - диск 10 МБ FAT16 (по образцу af_fm.cpp RP2040_audio_dsp):    
 //    boot/FAT/каталог синтезируются, данные файлов — RAM-буферы и XIP;    
 //  - файлы: SET.TXT, TX.TXT, README.TXT, SHEM.GIF, DEVICES.TBL, LOG.TXT;    
-//  - LOG.TXT — окно до 1 МБ, содержимое в append-окне Flash (512 КБ);    
+//  - LOG.TXT — окно 512 КБ (1024 кластера), содержимое в append-окне Flash;    
 //  - MSC callback только копирует сектора и ставит флаги — коммит из loop();    
 //  - поколения конфигурации: применение после SYNCHRONIZE CACHE + покоя.    
 // ============================================================================    
@@ -21,12 +21,12 @@
     
 // Раскладка секторов (FAT16, кластер = 1 сектор):    
 //   0        — boot sector (BPB: FAT16, 1 FAT, 512 записей каталога)    
-//   1..40    — FAT16 (40 секторов, ~10240 записей по 2 Б)    
-//   41       — корневой каталог (1 сектор, 16 записей по 32 байта)    
-//   42..     — данные файлов, каждому фиксированное окно кластеров    
-#define FM_FAT_SECTORS     40    
+//   1..80    — FAT16 (80 секторов, 20480 записей по 2 Б ≥ 20398 кластеров)    
+//   81       — корневой каталог (1 сектор, 16 записей по 32 байта)    
+//   82..     — данные файлов, каждому фиксированное окно кластеров    
+#define FM_FAT_SECTORS     80    
 #define FM_ROOT_SECTORS    1    
-#define FM_DATA_START_LBA  (1 + FM_FAT_SECTORS + FM_ROOT_SECTORS)  // 42    
+#define FM_DATA_START_LBA  (1 + FM_FAT_SECTORS + FM_ROOT_SECTORS)  // 82    
   
 // ----------------------------------------------------------------------------  
 // Дескриптор файла — таблица вместо разбросанных констант  
@@ -53,12 +53,12 @@ enum FmFileId : uint8_t {
 };      
   
 // Битовая маска затронутых ПК регионов (pc_written_regions)  
-#define FM_REGION_FAT      0x01   // бут/FAT/каталог  
-#define FM_REGION_SET      0x02  
-#define FM_REGION_TX       0x04  
-#define FM_REGION_DEVICES  0x08  
-#define FM_REGION_LOG      0x10  
-#define FM_REGION_READONLY 0x20   // запись в README/SHEM → восстановить  
+#define FM_REGION_FAT      0x01            // бут/FAT/каталог    
+#define FM_REGION_SET      (1u << FM_SET)      // 0x02    
+#define FM_REGION_TX       (1u << FM_TX)       // 0x04    
+#define FM_REGION_DEVICES  (1u << FM_DEVICES)  // 0x20    
+#define FM_REGION_LOG      (1u << FM_LOG)      // 0x40    
+#define FM_REGION_READONLY 0x80            // запись в README/SHEM → восстановить    
   
 // ----------------------------------------------------------------------------  
 // API  
@@ -85,9 +85,10 @@ uint32_t       fm_disk_image_len();
 // Доступ к содержимому файлов (для config_parser и climate).    
 // FM_LOG → XIP-указатель на окно Flash (read-only, не memcpy-писать!).    
 // FM_README/FM_SHEM → NULL (синтез в msc_read_cb).    
-const uint8_t* fm_file_data(FmFileId id);    
-uint32_t       fm_file_size(FmFileId id);   // фактический размер из каталога  
-void           fm_file_write(FmFileId id, const uint8_t* data, uint32_t len);  
+const uint8_t* fm_file_data(FmFileId id);      
+uint32_t       fm_file_size(FmFileId id);   // фактический размер из каталога    
+void           fm_file_write(FmFileId id, const uint8_t* data, uint32_t len);    
+const FmFile*  fm_file_table();             // s_files[FM_COUNT] — для FMTABLE/commit    
   
 // Флаги активности ПК  
 extern volatile bool     pc_file_written;        // SET/TX изменены → стоп TX  
