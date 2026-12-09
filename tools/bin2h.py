@@ -1,18 +1,18 @@
 #!/usr/bin/env python3  
-# tools/bin2h.py — image.gif -> image_gif.h (rodata-массив для прошивки)  
+# tools/bin2h.py — shem.gif -> shem.gif.h (rodata-массив для прошивки)  
 #  
-# Положите image.gif рядом со скриптом и запустите:  
+# Положите shem.gif рядом со скриптом и запустите:  
 #   python bin2h.py  
-# Результат: image_gif.h в той же директории —  
-#   static const uint8_t image_gif[] + static const uint32_t image_gif_len  
+# Результат: shem.gif.h в той же директории —  
+#   static const uint8_t shem.gif[] + static const uint32_t shem.gif_len  
 
   
 import os  
   
 HERE = os.path.dirname(os.path.abspath(__file__))  
-SRC  = os.path.join(HERE, 'image.gif')  
-DST  = os.path.join(HERE, 'image_gif.h')  
-NAME = 'image_gif'  
+SRC  = os.path.join(HERE, 'shem.gif')  
+DST  = os.path.join(HERE, 'shem_gif.h')  
+NAME = 'shem_gif'  
   
 def main():  
     data = open(SRC, 'rb').read()  
