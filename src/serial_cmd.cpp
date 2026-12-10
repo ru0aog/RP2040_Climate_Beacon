@@ -37,7 +37,8 @@
 #include "storage/file_manager.h"
 #include "storage/flash_store.h"
 #include "storage/config_parser.h"
-#include "storage/log_ring.h"       // log_ring_synth, log_ring_synth_len, log_ring_count
+#include "storage/log_ring.h"       // log_ring_synth, log_ring_synth_len, log_ring_count    
+#include "storage/report_store.h"   // кольцо отчётов RPT_*    
 #include "modes/mode_iface.h"      // MODE_RTTY/MODE_RSID  
 #include "vfo/vfo.h"  
 #include "vfo/si5351_driver.h"  
@@ -73,7 +74,8 @@ static void cmd_help() {
   Serial.println(F("HELP STATS SCAN DEVICES DEVTABLE FMTEST FMAP FMTABLE LOGDUMP"));  
   Serial.println(F("LOGTEST [n] [t0_x10] [step_min] — тест-записи (40 -50 2 = мороз)"));
   Serial.println(F("REENUM      — пере-энумерация USB-диска (обновить LOG.TXT у хоста)"));
-  Serial.println(F("REPORT [нач кон] [порогx10] — статистика+эпизоды (ALL=всё, 300=30.0C)"));
+  Serial.println(F("REPORT [нач кон] [порогx10] [SAVE] — отчёт (ALL=всё, SAVE=в файл)"));    
+  Serial.println(F("RPTLIST — список отчётов, RPTWIPE — стереть область отчётов"));    
   Serial.println(F("CLIMATE SCHED CAL EXTREME TXTEST REBOOT WIPEDEV"));
   Serial.println(F("SETTIME YYYY-MM-DD HH:MM:SS DOW — установка RTC (1=Пн..7=Вс)"));
   Serial.println(F("TIME — текущее время RTC"));
@@ -382,29 +384,102 @@ static void cmd_rsidtx(const char* args) {
 // Диспетчер  
 // ----------------------------------------------------------------------------  
 
-static void emit_ser(const char* s) { Serial.print(s); }    
+static void emit_ser(const char* s) { Serial.print(s); }      
+      
+// Буфер для материализации отчёта (SAVE): emit пишет и в Serial, и в буфер    
+static char    s_rpt_buf[RPT_TEXT_MAX];    
+static uint32_t s_rpt_len;    
+static void emit_ser_buf(const char* s) {    
+  Serial.print(s);    
+  uint32_t n = strlen(s);    
+  if (s_rpt_len + n < sizeof(s_rpt_buf)) {    
+    memcpy(s_rpt_buf + s_rpt_len, s, n);    
+    s_rpt_len += n;    
+    s_rpt_buf[s_rpt_len] = 0;    
+  }    
+}    
     
-// REPORT [YYYY-MM-DD HH:MM YYYY-MM-DD HH:MM] [порог_C] | ALL | (пусто=24ч)    
-static void cmd_report(const char* arg) {    
-  while (arg && *arg == ' ') arg++;   // срезать пробел после REPORT    
-  uint32_t t1 = rtc_epoch(), t0 = t1 - 86400;      
-  int16_t thr = 0;      
-  int y,mo,d,h,mi, y2,mo2,d2,h2,mi2;      
-  int thr_x10 = 0;   // порог в десятых °C: 300 = 30.0, -50 = -5.0    
-                    // (%f в sscanf не слинкован на этой коре — только целые)    
-  if (!arg || !*arg) { /* дефолт 24ч */ }      
-  else if (strncmp(arg, "ALL", 3) == 0) { t0 = 0; t1 = UINT32_MAX; }      
-  else if (sscanf(arg, "%d-%d-%d %d:%d %d-%d-%d %d:%d %d",      
-                  &y,&mo,&d,&h,&mi, &y2,&mo2,&d2,&h2,&mi2, &thr_x10) >= 10) {      
-    t0 = lr_dt_to_epoch_pub(y,mo,d,h,mi,0);      
-    t1 = lr_dt_to_epoch_pub(y2,mo2,d2,h2,mi2,0);      
-    thr = (int16_t)thr_x10;      
-  } else {      
-    Serial.println(F("REPORT [YYYY-MM-DD HH:MM YYYY-MM-DD HH:MM] [порогx10] | ALL"));      
-    return;      
-  }      
-  log_ring_report(t0, t1, thr, emit_ser);      
-}      
+// Имя отчёта "MM-DD_TT.TXT": TT = "AA" (авто) или "00".."99" (ручной за сутки).    
+// Ручной номер — max(NN среди сегодняшних)+1, чтобы пережить ребут.    
+static void rpt_make_name(char name[12], bool auto_rpt) {    
+  char d[12], t[10];    
+  log_ring_epoch_to_dt(rtc_epoch(), d, t);   // "YYYY-MM-DD", "HH:MM:SS"    
+  if (auto_rpt) {    
+    snprintf(name, 12, "%c%c-%c%c_AA.TXT", d[5], d[6], d[8], d[9]);    
+    return;    
+  }    
+  // ищем max NN среди отчётов этого дня    
+  int max_nn = -1;    
+  char nm[12]; uint32_t ep; const uint8_t* tx; uint32_t ln;    
+  for (uint8_t k = 0; report_store_get(k, nm, &ep, &tx, &ln); k++) {    
+    if (nm[0] == d[5] && nm[1] == d[6] && nm[3] == d[8] && nm[4] == d[9] &&    
+        nm[6] >= '0' && nm[6] <= '9' && nm[7] >= '0' && nm[7] <= '9') {    
+      int nn = (nm[6] - '0') * 10 + (nm[7] - '0');    
+      if (nn > max_nn) max_nn = nn;    
+    }    
+  }    
+  if (max_nn >= 99) { name[0] = 0; return; }   // лимит ручных за сутки    
+  snprintf(name, 12, "%c%c-%c%c_%02d.TXT", d[5], d[6], d[8], d[9], max_nn + 1);    
+}    
+    
+// Общая генерация+сохранение: вызывается из REPORT SAVE и авто-триггера    
+bool report_generate_save(uint32_t t0, uint32_t t1, int16_t thr, bool auto_rpt) {    
+  char name[12];    
+  rpt_make_name(name, auto_rpt);    
+  if (!name[0]) { Serial.println(F("REPORT SAVE: лимит 99 ручных отчётов/сутки")); return false; }    
+  s_rpt_len = 0;    
+  log_ring_report(t0, t1, thr, emit_ser_buf);    
+  if (!report_store_append(name, (const uint8_t*)s_rpt_buf, s_rpt_len)) {    
+    Serial.println(F("REPORT SAVE: ошибка записи во flash"));    
+    return false;    
+  }    
+  Serial.printf("REPORT SAVE: %s (%lu байт)\r\n", name, (unsigned long)s_rpt_len);    
+  return true;    
+}    
+      
+// REPORT [YYYY-MM-DD HH:MM YYYY-MM-DD HH:MM] [порогx10] [SAVE] | ALL [SAVE]      
+static void cmd_report(const char* arg) {      
+  while (arg && *arg == ' ') arg++;   // срезать пробел после REPORT      
+  bool save = false;    
+  // SAVE — последнее слово (регистр уже верхний)    
+  uint32_t alen = arg ? strlen(arg) : 0;    
+  if (alen >= 4 && strcmp(arg + alen - 4, "SAVE") == 0) {    
+    save = true;    
+    alen -= 4;    
+    while (alen && arg[alen-1] == ' ') alen--;    
+  }    
+  uint32_t t1 = rtc_epoch(), t0 = t1 - 86400;        
+  int16_t thr = 0;        
+  int y,mo,d,h,mi, y2,mo2,d2,h2,mi2;        
+  int thr_x10 = 0;   // порог в десятых °C: 300 = 30.0, -50 = -5.0      
+                    // (%f в sscanf не слинкован на этой коре — только целые)      
+  if (!arg || !*arg || !alen) { /* дефолт 24ч */ }        
+  else if (strncmp(arg, "ALL", 3) == 0) { t0 = 0; t1 = UINT32_MAX; }        
+  else if (sscanf(arg, "%d-%d-%d %d:%d %d-%d-%d %d:%d %d",        
+                  &y,&mo,&d,&h,&mi, &y2,&mo2,&d2,&h2,&mi2, &thr_x10) >= 10) {        
+    t0 = lr_dt_to_epoch_pub(y,mo,d,h,mi,0);        
+    t1 = lr_dt_to_epoch_pub(y2,mo2,d2,h2,mi2,0);        
+    thr = (int16_t)thr_x10;        
+  } else {        
+    Serial.println(F("REPORT [YYYY-MM-DD HH:MM YYYY-MM-DD HH:MM] [порогx10] [SAVE] | ALL"));        
+    return;        
+  }        
+  if (save) report_generate_save(t0, t1, thr, false);    
+  else      log_ring_report(t0, t1, thr, emit_ser);        
+}        
+    
+// RPTLIST — список сохранённых отчётов    
+static void cmd_rptlist() {    
+  uint8_t n = report_store_count();    
+  Serial.printf("--- Отчёты: %u шт ---\r\n", n);    
+  char nm[12]; uint32_t ep; const uint8_t* tx; uint32_t ln;    
+  for (uint8_t k = 0; k < n; k++) {    
+    if (!report_store_get(k, nm, &ep, &tx, &ln)) break;    
+    char d[12], t[10];    
+    log_ring_epoch_to_dt(ep, d, t);    
+    Serial.printf("  %-12s %s %s  %lu байт\r\n", nm, d, t, (unsigned long)ln);    
+  }    
+}    
 
 static void cmd_logtest(const char* arg);   // определена ниже 
 
@@ -426,7 +501,10 @@ static void serial_cmd_exec(char* cmd) {
   else if (!strcmp(cmd, "FMAP"))    cmd_fmap();
   else if (!strcmp(cmd, "FMTABLE")) cmd_fmtable();  
   else if (!strcmp(cmd, "LOGDUMP")) cmd_logdump();
-  else if (strncmp(cmd, "REPORT", 6) == 0) cmd_report(cmd + 6);
+  else if (strncmp(cmd, "REPORT", 6) == 0) cmd_report(cmd + 6);    
+  else if (!strcmp(cmd, "RPTLIST")) cmd_rptlist();    
+  else if (!strcmp(cmd, "RPTWIPE")) { report_store_wipe();    
+                                      Serial.println(F("область отчётов стёрта")); }    
   else if (!strncmp(cmd, "LOGTEST", 7)) {    
             const char* a = cmd + 7;    
             while (*a == ' ') a++;    

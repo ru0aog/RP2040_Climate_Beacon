@@ -29,13 +29,15 @@
 #include "src/storage/flash_store.h"  
 #include "src/storage/file_manager.h"  
 #include "src/storage/config_parser.h"
-#include "src/storage/log_ring.h"      // кольцевой лог LOG.TXT
-#include "src/trx/core_sync.h"
-#include "src/vfo/vfo_iface.h"  
-#include "src/vfo/vfo.h"
-#include "src/vfo/tonegen.h"      // tg_poll — итерация DDS-дизера на Core 1 
-#include "hardware/watchdog.h"   // watchdog_hw->scratch — маркер OCTEST  
+#include "src/storage/log_ring.h"      // кольцевой лог LOG.TXT  
+#include "src/storage/report_store.h"  // кольцо отчётов RPT_*  
+#include "src/trx/core_sync.h"  
+#include "src/vfo/vfo_iface.h"    
+#include "src/vfo/vfo.h"  
+#include "src/vfo/tonegen.h"      // tg_poll — итерация DDS-дизера на Core 1   
+#include "hardware/watchdog.h"   // watchdog_hw->scratch — маркер OCTEST    
 
+extern bool report_generate_save(uint32_t t0, uint32_t t1, int16_t thr, bool auto_rpt);    
 // ----------------------------------------------------------------------------  
 // Глобальные объекты  
 // ----------------------------------------------------------------------------  
@@ -98,12 +100,26 @@ static void st_idle() {
     beacon_set_state(ST_MEASURE);    
     return;    
   }    
-  // 4. Конфигурация с ПК — применить и закоммитить во Flash  
-  if (rt.config_pending) {  
-    s_idle_enter_ms = 0;  
-    beacon_set_state(ST_CONFIG_UPDATE);  
-    return;  
-  }
+  // 4. Конфигурация с ПК — применить и закоммитить во Flash    
+  if (rt.config_pending) {    
+    s_idle_enter_ms = 0;    
+    beacon_set_state(ST_CONFIG_UPDATE);    
+    return;    
+  }  
+  // 5. Авто-отчёт: раз в сутки после 15:00 UTC, за последние 24 часа.  
+  //    Порог — hw_cfg.report_thr_x10 (ключ REPORT_THR в SET.TXT, дефолт 0).  
+  //    Без верхней границы окна: если в 15:00 шёл TX — сгенерируется  
+  //    при первом же IDLE после 15:00. Защита от повтора — по дате.  
+  {  
+    static uint32_t s_last_auto_day = 0;  
+    uint32_t now = rtc_epoch();  
+    uint32_t day = now / 86400UL;  
+    uint32_t sod = now % 86400UL;  
+    if (sod >= 15UL * 3600 && day != s_last_auto_day) {  
+      s_last_auto_day = day;  
+      report_generate_save(now - 86400UL, now, hw_cfg.report_thr_x10, true);  
+    }  
+  }  
   /*
   // 5. Сон — если разрешён, USB отключён и есть бюджет        
   if (!rt.usb_connected && power_sleep_allowed() &&        
@@ -289,10 +305,11 @@ static void st_error_recovery() {
 // ============================================================================  
 
 void setup() {
-  core_sync_init();             // ДО flash_store_init/fm_init: append паркует core1    
-  flash_store_init();           // ДО fm_init: скан слотов    
-  log_ring_init();              // ДО fm_init: скан кольца → synth_len для каталога
-  fm_init();                    // восстановление файлов + fm_set_ready()    
+  core_sync_init();             // ДО flash_store_init/fm_init: append паркует core1      
+  flash_store_init();           // ДО fm_init: скан слотов      
+  log_ring_init();              // ДО fm_init: скан кольца → synth_len для каталога  
+  report_store_init();          // ДО fm_init: скан кольца отчётов → dir-записи RPT_*  
+  fm_init();                    // восстановление файлов + fm_set_ready()      
   fm_msc_register();            // MSC-дескрипторы ПЕРВЫМИ — до энумерации    
   Serial.begin(115200);    
   led_init();  

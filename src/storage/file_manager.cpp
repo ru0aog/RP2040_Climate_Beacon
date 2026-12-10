@@ -191,9 +191,9 @@ static void fm_rpt_dir_sector(uint8_t sec_idx, uint8_t* buf) {
     memcpy(e + 26, &cl, 2);    
     memcpy(e + 28, &len, 4);    
     // Дата/время из epoch — поля 14..17 (время/дата создания), FAT-формат    
-    extern void lr_epoch_to_dt(uint32_t, char*, char*);  // уже есть в log_ring.cpp    
+    extern void log_ring_epoch_to_dt(uint32_t, char*, char*);    // уже есть в log_ring.cpp    
     char d[12], t[10];    
-    lr_epoch_to_dt(epoch, d, t);           // "YYYY-MM-DD", "HH:MM:SS"    
+    log_ring_epoch_to_dt(epoch, d, t);           // "YYYY-MM-DD", "HH:MM:SS"    
     uint16_t ftime = (uint16_t)(((t[0]-'0')*10+(t[1]-'0')) << 11)    
                    | (uint16_t)(((t[3]-'0')*10+(t[4]-'0')) << 5)    
                    | (uint16_t)(((t[6]-'0')*10+(t[7]-'0')) >> 1);    

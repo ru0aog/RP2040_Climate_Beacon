@@ -74,3 +74,5 @@ void log_ring_report(uint32_t t0, uint32_t t1, int16_t thr_x10,
 
 // Парсинг даты/времени в epoch (для REPORT и др.)  
 uint32_t lr_dt_to_epoch_pub(int y, int mo, int d, int h, int mi, int s);  
+
+void log_ring_epoch_to_dt(uint32_t epoch, char* date, char* tim);  // date[12], tim[10]  

@@ -96,7 +96,8 @@ void cfg_defaults(HwConfig* hw, TxConfig* tx) {
   hw->led_enable     = true;  
   hw->xosc_corr_ppb  = 0;  
   hw->clim_sample_min = 10;  
-  hw->log_format      = 0;          // CSV  
+  hw->log_format      = 0;          // CSV    
+  hw->report_thr_x10  = 0;          // 0.0 °C — порог эпизодов авто-отчёта    
 
   tx->callsign = "NOCALL";  
   tx->qth      = "XX00XX";  
@@ -136,10 +137,12 @@ bool cfg_parse_set(const uint8_t* data, uint32_t len, HwConfig* hw) {
     hw->xosc_corr_ppb = constrain(s.toInt(), -100000, 100000);  
   if (find_tag(t, len, "CLIM_SAMPLE_MIN", &s))  
     hw->clim_sample_min = (uint8_t)constrain(s.toInt(), 1, 60);  
-  if (find_tag(t, len, "LOG_FORMAT", &s))  
-    hw->log_format = (uint8_t)constrain(s.toInt(), 0, 1);   // 0=CSV 1=таблица  
-  
-  return true;  
+  if (find_tag(t, len, "LOG_FORMAT", &s))    
+    hw->log_format = (uint8_t)constrain(s.toInt(), 0, 1);   // 0=CSV 1=таблица    
+  if (find_tag(t, len, "REPORT_THR", &s))    
+    hw->report_thr_x10 = (int16_t)constrain(s.toInt(), -500, 500); // x10 °C    
+    
+  return true;    
 }  
   
 // ----------------------------------------------------------------------------  
@@ -220,8 +223,9 @@ void fm_default_set_txt(uint8_t* buf, uint32_t* out_len) {
     "[DEBUG]=1\r\n"  
     "[LED_ENABLE]=1\r\n"  
     "[XOSC_PPB]=0\r\n"  
-    "[CLIM_SAMPLE_MIN]=10\r\n"  
-    "[LOG_FORMAT]=0\r\n");          // 0=CSV, 1=таблица  
+    "[CLIM_SAMPLE_MIN]=10\r\n"    
+    "[LOG_FORMAT]=0\r\n"            // 0=CSV, 1=таблица    
+    "[REPORT_THR]=0\r\n");          // порог эпизодов авто-отчёта, x10 °C    
 }  
   
 void fm_default_tx_txt(uint8_t* buf, uint32_t* out_len) {  

@@ -61,8 +61,8 @@ static uint8_t  s_q_head, s_q_tail;   // кольцевая очередь RAM
 static uint8_t  s_last_fmt = 0xFF;    // последний применённый log_format  
 static uint32_t s_last_dt_len = 0;    // длина таблицы устройств в шапке  
 
-// Адаптер к lr_fmt_epoch: отчётный код зовёт lr_epoch_to_dt(epoch, d, t)    
-static void lr_epoch_to_dt(uint32_t epoch, char* date, char* tim);
+// Адаптер к lr_fmt_epoch: отчётный код зовёт log_ring_epoch_to_dt(epoch, d, t)    
+void log_ring_epoch_to_dt(uint32_t epoch, char* date, char* tim);  
 
 // Смена LOG_FORMAT или состава устройств меняет длину синтеза → инвалидировать.  
 // Вызывать в начале log_ring_synth_len()/log_ring_synth().      
@@ -296,7 +296,7 @@ static void lr_fmt_epoch(char* d_out, size_t dn, char* t_out, size_t tn,
            (uint8_t)(rem / 3600), (uint8_t)((rem % 3600) / 60), (uint8_t)(rem % 60));  
 }  
 
-static void lr_epoch_to_dt(uint32_t epoch, char* date, char* tim) {  
+void log_ring_epoch_to_dt(uint32_t epoch, char* date, char* tim) {  
   lr_fmt_epoch(date, 12, tim, 10, epoch);  
 }  
 
@@ -512,7 +512,7 @@ static void lr_emit_episode(void (*emit)(const char*),
   if (ep_end - ep_start < MIN_EP) { (*ep_short)++; return; }    
   
   char ln[128], d1[12], t1[10], dd[12], tt[10], te[10];    
-  lr_epoch_to_dt(ep_start, d1, t1);    
+  log_ring_epoch_to_dt(ep_start, d1, t1);    
   uint16_t day_key = ((uint8_t)d1[8] << 8) | (uint8_t)d1[9];   // "DD" целиком    
   if (day_key != *ep_day) {      
     *ep_day = day_key;      
@@ -520,8 +520,8 @@ static void lr_emit_episode(void (*emit)(const char*),
     emit(ln);    
   }    
   (*ep_count)++;    
-  lr_epoch_to_dt(ep_tmin, dd, tt);    
-  lr_epoch_to_dt(ep_end,  dd, te);    
+  log_ring_epoch_to_dt(ep_tmin, dd, tt);    
+  log_ring_epoch_to_dt(ep_end,  dd, te);    
   // Скорости в сотых °C/час, градусо-часы в десятых — целочисленно, без %f  
   long appr_x100 = (ep_tmin > ep_start)  
     ? (long)(ep_start_v - ep_min) * 360 / (long)(ep_tmin - ep_start) : 0;  
@@ -561,7 +561,7 @@ void log_ring_report(uint32_t t0, uint32_t t1, int16_t thr_x10,
   if (t0 == 0 && t1 == UINT32_MAX) {  
     emit(" Отчёт за период: весь лог\r\n");  
   } else {  
-    lr_epoch_to_dt(t0, d1, t_); lr_epoch_to_dt(t1, d2, t2);  
+    log_ring_epoch_to_dt(t0, d1, t_); log_ring_epoch_to_dt(t1, d2, t2);  
     snprintf(ln, sizeof(ln), " Отчёт за период: %s %s .. %s %s\r\n", d1, t_, d2, t2);  
     emit(ln);  
   }  
@@ -611,12 +611,12 @@ void log_ring_report(uint32_t t0, uint32_t t1, int16_t thr_x10,
   if (cnt) {    
     double avg = sum / cnt;    
     double var = sumsq / cnt - avg * avg;    
-    lr_epoch_to_dt(t_vmin, d1, t_); lr_epoch_to_dt(t_vmax, d2, t2);    
+    log_ring_epoch_to_dt(t_vmin, d1, t_); log_ring_epoch_to_dt(t_vmax, d2, t2);    
     if (t0 == 0) {  
       // ALL: покрытие в абсолютном времени — first_e/last_e реальные epoch  
       char df[12], tf[10], dl[12], tl[10];  
-      lr_epoch_to_dt(first_e, df, tf);  
-      lr_epoch_to_dt(last_e,  dl, tl);  
+      log_ring_epoch_to_dt(first_e, df, tf);  
+      log_ring_epoch_to_dt(last_e,  dl, tl);  
       snprintf(ln, sizeof(ln),  
         "  записей=%lu  NA=%lu  покрытие %s %s .. %s %s\r\n",  
         (unsigned long)cnt, (unsigned long)na, df, tf, dl, tl);  
