@@ -33,7 +33,8 @@
 #include "src/storage/report_store.h"  // кольцо отчётов RPT_*  
 #include "src/trx/core_sync.h"  
 #include "src/vfo/vfo_iface.h"    
-#include "src/vfo/vfo.h"  
+#include "src/vfo/vfo.h"
+#include "src/vfo/vfo_vhf.h"
 #include "src/vfo/tonegen.h"      // tg_poll — итерация DDS-дизера на Core 1   
 #include "hardware/watchdog.h"   // watchdog_hw->scratch — маркер OCTEST    
 
@@ -422,5 +423,6 @@ void setup1() {}
 
 void loop1()  {  
   core_sync_core1_poll();   // парковка Flash-операций — первой  
-  tg_poll();                // одна итерация DDS-дизера (no-op, если !tg_running)  
+  tg_poll();                // одна итерация DDS-дизера (no-op, если !tg_running)
+  vhf_poll();               // дизер-конвейер УКВ (no-op, если !vhf_running)
 }  

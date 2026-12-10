@@ -18,7 +18,8 @@
 //   WIPEDEV       — стереть DEVICES.TBL (следующий старт = первый)    
 //   SETTIME       — установка RTC: SETTIME YYYY-MM-DD HH:MM:SS DOW      
 //   TIME          — текущее время RTC
-//   CARRIER       — несущая: CARRIER <clk 0..2> <freq_hz> | CARRIER OFF
+//   CARRIER       — несущая: CARRIER <clk 0..2> <freq_hz> | CARRIER OFF  
+//   VHFTUNE       — сухой расчёт УКВ-несущей: VHFTUNE <freq_hz> (30..150 МГц)  
 //   TXLOOP        — непрерывная JTTY-посылка до TXSTOP  
 //   RTTYTX        — RTTY-45 посылка: RTTYTX <freq_hz> [INV] <текст>
 //   RTTYLOOP      — RTTY-45 по кольцу: RTTYLOOP <freq_hz> [INV] <текст>
@@ -41,7 +42,8 @@
 #include "storage/report_store.h"   // кольцо отчётов RPT_*    
 #include "modes/mode_iface.h"      // MODE_RTTY/MODE_RSID  
 #include "vfo/vfo.h"  
-#include "vfo/si5351_driver.h"  
+#include "vfo/si5351_driver.h"
+#include "vfo/vfo_vhf.h"        // vfo_vhf_calc — сухой расчёт УКВ-несущей
 #include "scheduler.h"   // TaskItem, scheduler_tasks, MAX_SCHEDULE_TASKS
 #include <hardware/flash.h>    
 #include <pico/platform.h>   // XIP_BASE   
@@ -79,7 +81,9 @@ static void cmd_help() {
   Serial.println(F("CLIMATE SCHED CAL EXTREME TXTEST REBOOT WIPEDEV"));
   Serial.println(F("SETTIME YYYY-MM-DD HH:MM:SS DOW — установка RTC (1=Пн..7=Вс)"));
   Serial.println(F("TIME — текущее время RTC"));
-  Serial.println(F("CARRIER <clk> <freq_hz> | CARRIER OFF — тестовая несущая"));
+  Serial.println(F("CARRIER <clk> <freq_hz> | CARRIER OFF — тестовая несущая"));  
+  Serial.println(F("VHFTUNE <freq_hz> — сухой расчёт УКВ-несущей 30..150 МГц"));    
+  Serial.println(F("VHFON <freq_hz> — несущая на pin_freq_out, VHFOFF — стоп"));    
   Serial.println(F("TXLOOP [freq_hz] — непрерывная JTTY-посылка, TXSTOP — стоп"));    
   Serial.println(F("RTTYTX <freq_hz> [INV] <текст> — RTTY-45 посылка"));    
   Serial.println(F("RTTYLOOP <freq_hz> [INV] <текст> — RTTY-45 по кольцу до TXSTOP"));
@@ -485,9 +489,80 @@ static void cmd_rptlist() {
   }    
 }    
 
-static void cmd_logtest(const char* arg);   // определена ниже 
-
-static void serial_cmd_exec(char* cmd) {  
+static void cmd_logtest(const char* arg);   // определена ниже   
+  
+// VHFTUNE <freq_hz> — сухой расчёт УКВ-несущей (30..150 МГц, CW).  
+// Только математика: clk_sys/pio_int/frac/step/err — ВЧ не включается.  
+// Пример: VHFTUNE 144500000  
+static void cmd_vhftune(const char* arg) {  
+  unsigned long f = 0;  
+  if (sscanf(arg, "%lu", &f) != 1 ||  
+      f < VHF_FREQ_MIN_HZ || f > VHF_FREQ_MAX_HZ) {  
+    Serial.printf("Формат: VHFTUNE <freq_hz %lu..%lu>\r\n",  
+                  (unsigned long)VHF_FREQ_MIN_HZ,  
+                  (unsigned long)VHF_FREQ_MAX_HZ);  
+    return;  
+  }  
+  VhfPlan p = vfo_vhf_calc((uint32_t)f);  
+  if (!p.valid) {  
+    Serial.println(F("VHFTUNE: нет решения (clk_sys вне диапазона)"));  
+    return;  
+  }  
+  Serial.printf("f=%lu Hz -> clk_sys=%lu Hz (fbdiv=%lu p1=%lu p2=%lu vsel=%lu oc=%lu)\r\n",  
+                f,  
+                (unsigned long)p.pll.clk_sys_hz,  
+                (unsigned long)p.pll.fbdiv,  
+                (unsigned long)p.pll.p1,  
+                (unsigned long)p.pll.p2,  
+                (unsigned long)p.pll.vsel,  
+                (unsigned long)p.pll.is_oc);  
+  Serial.printf("  pio_int=%lu frac=%lu dds_step=0x%08lX metric=%lu %s\r\n",  
+                (unsigned long)p.tone.pio_int,  
+                (unsigned long)p.tone.pio_frac,  
+                (unsigned long)p.tone.dds_step,  
+                (unsigned long)p.pll.metric,  
+                p.clean ? "CLEAN" : "dither");  
+  // фактическая частота после квантования делителя  
+  double f_act = (double)p.pll.clk_sys_hz /  
+                 (2.0 * ((double)p.tone.pio_int + (double)p.tone.pio_frac / 256.0));  
+  long err_mhz = lround((f_act - (double)f) * 1000.0);  
+  Serial.printf("  f_act=%ld Hz err=%ld mHz\r\n",    
+                (long)f_act, err_mhz);    
+}    
+    
+// VHFON <freq_hz> — реальная несущая на pin_freq_out (30..150 МГц, CW).    
+// Включает boost clk_sys + PIO; несущая сразу ВКЛ (key=true).    
+// VHFOFF — погасить и вернуть clk_sys на номинал.    
+// Пример: VHFON 144500000    
+static void cmd_vhfon(const char* arg) {    
+  unsigned long f = 0;    
+  if (sscanf(arg, "%lu", &f) != 1 ||    
+      f < VHF_FREQ_MIN_HZ || f > VHF_FREQ_MAX_HZ) {    
+    Serial.printf("Формат: VHFON <freq_hz %lu..%lu>\r\n",    
+                  (unsigned long)VHF_FREQ_MIN_HZ,    
+                  (unsigned long)VHF_FREQ_MAX_HZ);    
+    return;    
+  }    
+  if (vfo_vhf_running()) {    
+    Serial.println(F("VHFON: уже работает — сначала VHFOFF"));    
+    return;    
+  }    
+  if (!vfo_vhf_tune(hw_cfg.pin_freq_out, (uint32_t)f)) {    
+    Serial.println(F("VHFON: нет решения (clk_sys вне диапазона)"));    
+    return;    
+  }    
+  vfo_vhf_key(true);   // пин излучает    
+  Serial.printf("VHF on: pin=%u f=%lu Hz f_act=%ld Hz (VHFOFF для остановки)\r\n",    
+                (unsigned)hw_cfg.pin_freq_out, f,    
+                (long)vfo_vhf_carrier_hz());    
+}    
+    
+static void cmd_vhfoff() {    
+  vfo_vhf_off();    
+  Serial.println(F("VHF off: clk_sys -> номинал"));    
+}    
+    
+static void serial_cmd_exec(char* cmd) {      
   // обрезка пробелов, верхний регистр  
   while (*cmd == ' ') cmd++;  
   for (char* p = cmd; *p; p++) *p = toupper(*p);  
@@ -557,10 +632,19 @@ static void serial_cmd_exec(char* cmd) {
             while (*a == ' ') a++;      
             cmd_settime(a); }      
   else if (!strcmp(cmd, "TIME"))    cmd_time();    
-  else if (!strncmp(cmd, "CARRIER", 7)) {    
+  else if (!strncmp(cmd, "CARRIER", 7)) {      
+            const char* a = cmd + 7;      
+            while (*a == ' ') a++;      
+            cmd_carrier(a); }      
+  else if (!strncmp(cmd, "VHFTUNE", 7)) {    
             const char* a = cmd + 7;    
             while (*a == ' ') a++;    
-            cmd_carrier(a); }    
+            cmd_vhftune(a); }    
+  else if (!strncmp(cmd, "VHFON", 5)) {    
+            const char* a = cmd + 5;    
+            while (*a == ' ') a++;    
+            cmd_vhfon(a); }    
+  else if (!strcmp(cmd, "VHFOFF")) cmd_vhfoff();    
   else if (!strcmp(cmd, "REBOOT"))  { Serial.println("reboot..."); delay(100);  
                                       rp2040.reboot(); }  
   else if (!strcmp(cmd, "WIPEDEV")) { static const uint8_t z = 0;  
