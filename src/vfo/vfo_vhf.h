@@ -43,14 +43,15 @@ typedef enum {
     
 /* Конфигурация PLL (клон TgPllConfig) */    
 struct VhfPllConfig {        
-    uint32_t fbdiv;      // множитель VCO (16..320)        
-    uint32_t refdiv;        
+    uint32_t fbdiv;        
     uint32_t p1;        
     uint32_t p2;        
-    uint32_t clk_sys_hz;        
+    uint32_t refdiv;  
+    uint64_t clk_sys_hz;        
     uint32_t vsel;        
-    uint32_t is_oc;      // clk_sys > номинала (разгон)        
+    uint32_t is_oc;        
     uint32_t metric;        
+    uint32_t clk_sys_div_q8;  // делитель CLK_SYS в 24.8; 256 = 1.0 (выкл)  
 };        
     
 /* Параметры тона (клон TgToneParams) */    
