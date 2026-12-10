@@ -1189,11 +1189,16 @@ bool vfo_vhf_init(uint8_t pin, uint32_t base_hz, double step_hz,
     Serial.printf("-------------------------------\n");  
 #endif  
   
-    // Пуск дизер-конвейера: loop1() на Core 1 крутит vhf_poll()      
-    if (vhf_engine == vfo_vhf_ENGINE_DITHER) {      
-        tone_changed = true;      
-        vhf_running = true;      
-    } else {      
+    // Пуск дизер-конвейера: loop1() на Core 1 крутит vhf_poll()        
+    if (vhf_engine == vfo_vhf_ENGINE_DITHER) {        
+        // Стартовый clkdiv — грубый делитель до первого тика дизера;  
+        // без него при незапущенном vhf_poll несущей нет вообще (clkdiv=0)  
+        vhf_pio->sm[vhf_sm].clkdiv =  
+            ((uint32_t)vhf_tones[0].pio_int << 16) |  
+            ((uint32_t)vhf_tones[0].pio_frac << 8);  
+        tone_changed = true;        
+        vhf_running = true;        
+    } else {        
         // SIMPLE: одно ядро — пишем clkdiv напрямую    
         uint32_t save = spin_lock_blocking(vhf_spin_lock);    
         uint32_t div_q8 = (vhf_tones[0].pio_int << 8) | vhf_tones[0].pio_frac;    

@@ -35,6 +35,7 @@
 #include "src/vfo/vfo_iface.h"    
 #include "src/vfo/vfo.h"
 #include "src/vfo/vfo_vhf.h"
+#include "src/vfo/vhf_cw.h"
 #include "src/vfo/tonegen.h"      // tg_poll — итерация DDS-дизера на Core 1   
 #include "hardware/watchdog.h"   // watchdog_hw->scratch — маркер OCTEST    
 
@@ -413,6 +414,7 @@ void loop() {
   // съели часть слота — тон выдаётся в этом же цикле, а не в следующем    
   if (rt.state == ST_TX_ACTIVE) st_tx_active();    
     
+  vhf_cw_poll();            // CW-автомат: ключевание по millis(), неблокирующий
   wd_service();    
 }    
 

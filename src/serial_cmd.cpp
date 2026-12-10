@@ -44,6 +44,7 @@
 #include "vfo/vfo.h"  
 #include "vfo/si5351_driver.h"
 #include "vfo/vfo_vhf.h"        // vfo_vhf_calc — сухой расчёт УКВ-несущей
+#include "vfo/vhf_cw.h"         // циклическая CW-посылка на УКВ
 #include "scheduler.h"   // TaskItem, scheduler_tasks, MAX_SCHEDULE_TASKS
 #include <hardware/flash.h>    
 #include <pico/platform.h>   // XIP_BASE   
@@ -83,7 +84,8 @@ static void cmd_help() {
   Serial.println(F("TIME — текущее время RTC"));
   Serial.println(F("CARRIER <clk> <freq_hz> | CARRIER OFF — тестовая несущая"));  
   Serial.println(F("VHFTUNE <freq_hz> — сухой расчёт УКВ-несущей 30..150 МГц"));    
-  Serial.println(F("VHFON <freq_hz> — несущая на pin_freq_out, VHFOFF — стоп"));    
+  Serial.println(F("VHFON <freq_hz> — несущая на pin_freq_out, VHFOFF — стоп"));      
+  Serial.println(F("VHFCW <freq_hz> <wpm> <period_s> <текст> — циклическая CW, VHFCW OFF — стоп"));      
   Serial.println(F("TXLOOP [freq_hz] — непрерывная JTTY-посылка, TXSTOP — стоп"));    
   Serial.println(F("RTTYTX <freq_hz> [INV] <текст> — RTTY-45 посылка"));    
   Serial.println(F("RTTYLOOP <freq_hz> [INV] <текст> — RTTY-45 по кольцу до TXSTOP"));
@@ -557,12 +559,50 @@ static void cmd_vhfon(const char* arg) {
                 (long)vfo_vhf_carrier_hz());    
 }    
     
-static void cmd_vhfoff() {    
-  vfo_vhf_off();    
-  Serial.println(F("VHF off: clk_sys -> номинал"));    
-}    
-    
-static void serial_cmd_exec(char* cmd) {      
+static void cmd_vhfoff() {      
+  vfo_vhf_off();      
+  Serial.println(F("VHF off: clk_sys -> номинал"));      
+}      
+      
+// VHFCW <freq_hz> <wpm> <period_s> <текст> — циклическая CW-посылка.      
+// VHFCW OFF — стоп и clk_sys на номинал.      
+// Пример: VHFCW 144500000 15 10 RU0AOG TEST      
+static void cmd_vhfcw(const char* arg) {      
+  if (!strncasecmp(arg, "OFF", 3)) {      
+    vhf_cw_stop();      
+    Serial.println(F("VHFCW off"));      
+    return;      
+  }      
+  unsigned long f = 0; unsigned wpm = 0, period = 0;      
+  int n = sscanf(arg, "%lu %u %u", &f, &wpm, &period);      
+  if (n != 3 || f < VHF_FREQ_MIN_HZ || f > VHF_FREQ_MAX_HZ ||      
+      wpm < 5 || wpm > 60 || period < 2 || period > 3600) {      
+    Serial.println(F("Формат: VHFCW <freq_hz> <wpm 5..60> <period_s 2..3600> <текст> | VHFCW OFF"));      
+    return;      
+  }      
+  // текст — после третьего числа      
+  for (uint8_t i = 0; i < 3 && *arg; i++) {      
+    while (*arg && *arg != ' ') arg++;      
+    while (*arg == ' ') arg++;      
+  }      
+  if (!*arg) {      
+    Serial.println(F("VHFCW: пустой текст"));      
+    return;      
+  }      
+  if (vhf_cw_active()) {      
+    Serial.println(F("VHFCW: уже работает — сначала VHFCW OFF"));      
+    return;      
+  }      
+  if (!vhf_cw_start(hw_cfg.pin_freq_out, (uint32_t)f, arg,      
+                    (uint8_t)wpm, (uint16_t)period)) {      
+    Serial.println(F("VHFCW: нет решения (clk_sys вне диапазона)"));      
+    return;      
+  }      
+  Serial.printf("VHFCW on: pin=%u f=%lu Hz %u wpm period=%u s text='%s'\r\n",      
+                (unsigned)hw_cfg.pin_freq_out, f, wpm, period, arg);      
+}      
+      
+static void serial_cmd_exec(char* cmd) {        
   // обрезка пробелов, верхний регистр  
   while (*cmd == ' ') cmd++;  
   for (char* p = cmd; *p; p++) *p = toupper(*p);  
@@ -644,7 +684,11 @@ static void serial_cmd_exec(char* cmd) {
             const char* a = cmd + 5;    
             while (*a == ' ') a++;    
             cmd_vhfon(a); }    
-  else if (!strcmp(cmd, "VHFOFF")) cmd_vhfoff();    
+  else if (!strcmp(cmd, "VHFOFF")) cmd_vhfoff();      
+  else if (!strncmp(cmd, "VHFCW", 5)) {      
+            const char* a = cmd + 5;      
+            while (*a == ' ') a++;      
+            cmd_vhfcw(a); }      
   else if (!strcmp(cmd, "REBOOT"))  { Serial.println("reboot..."); delay(100);  
                                       rp2040.reboot(); }  
   else if (!strcmp(cmd, "WIPEDEV")) { static const uint8_t z = 0;  
