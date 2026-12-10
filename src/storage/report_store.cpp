@@ -20,6 +20,7 @@
 #include "../trx/core_sync.h"  
 #include "../diagnostics.h"
 #include "../rtc.h"          // rtc_epoch()
+#include "../watchdog.h"     // wd_service()
 #include <hardware/flash.h>  
 #include <hardware/sync.h>  
 #include <string.h>  
@@ -145,8 +146,11 @@ uint8_t report_store_count() { return s_count; }
 bool report_store_dirty() { return s_dirty; }  
 void report_store_clear_dirty() { s_dirty = false; }  
   
-void report_store_wipe() {  
-  for (uint8_t s = 0; s < RPT_SECTORS; s++) rs_erase_sec(s);  
-  s_count = 0; s_next_seq = 0; s_write_sec = 0; s_dirty = true;  
-}
+void report_store_wipe() {    
+  for (uint8_t s = 0; s < RPT_SECTORS; s++) {    
+    rs_erase_sec(s);    
+    wd_service();          // 64 erase × ~50 мс > таймаут WD — кормим каждый сектор    
+  }    
+  s_count = 0; s_next_seq = 0; s_write_sec = 0; s_dirty = true;    
+}  
 

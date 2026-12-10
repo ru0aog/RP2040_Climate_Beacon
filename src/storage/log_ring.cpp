@@ -501,17 +501,20 @@ uint32_t lr_dt_to_epoch_pub(int y, int mo, int d, int h, int mi, int s) {
 }
 
 // Печать одного эпизода ниже порога; короче 10 мин — в счётчик отброшенных.    
-static void lr_emit_episode(void (*emit)(const char*),    
-                            uint32_t ep_start, uint32_t ep_end,    
-                            int16_t ep_min, uint32_t ep_tmin,    
-                            int16_t ep_start_v, int16_t ep_end_v,    
-                            double ep_degmin,    
-                            uint8_t* ep_day, uint16_t* ep_count,    
-                            uint16_t* ep_short) {    
-  const uint32_t MIN_EP = 600;   // 10 мин    
-  if (ep_end - ep_start < MIN_EP) { (*ep_short)++; return; }    
+static void lr_emit_episode(void (*emit)(const char*),      
+                            uint32_t ep_start, uint32_t ep_end,      
+                            int16_t ep_min, uint32_t ep_tmin,      
+                            int16_t ep_start_v, int16_t ep_end_v,      
+                            double ep_degmin,      
+                            uint16_t* ep_day, uint16_t* ep_count,      
+                            uint16_t* ep_short) {      
+  const uint32_t MIN_EP = 600;   // 10 мин      
+  // Немонотонный epoch (тест-записи "в будущем"): ep_end < ep_start даёт    
+  // unsigned-wrap и мусорную длительность — пропускаем такой эпизод    
+  if (ep_end <= ep_start) { (*ep_short)++; return; }    
+  if (ep_end - ep_start < MIN_EP) { (*ep_short)++; return; }      
   
-  char ln[128], d1[12], t1[10], dd[12], tt[10], te[10];    
+  char ln[160], d1[12], t1[10], dd[12], tt[10], te[10];      
   log_ring_epoch_to_dt(ep_start, d1, t1);    
   uint16_t day_key = ((uint8_t)d1[8] << 8) | (uint8_t)d1[9];   // "DD" целиком    
   if (day_key != *ep_day) {      
@@ -554,7 +557,7 @@ void log_ring_report(uint32_t t0, uint32_t t1, int16_t thr_x10,
   uint32_t ep_start = 0, ep_tmin = 0, ep_end = 0;    
   int16_t ep_min = INT16_MAX, ep_start_v = 0, ep_end_v = 0;    
   double ep_degmin = 0;    
-  uint8_t ep_day = 0xFF;    
+  uint16_t ep_day = 0xFFFF;      
   uint16_t ep_count = 0, ep_short = 0;    
     
   emit("=======================================================================\r\n");  

@@ -11,8 +11,8 @@
 //   LBA 166..421 SHEM.GIF     (256 кл = 128 КБ, rodata)    
 //   LBA 422..425 DEVICES.TBL  (4 кл = 2 КБ)    
 //   LBA 426..3497 LOG.TXT     (3072 кл = 1.5 МБ, синтез из кольца)    
-//   LBA 3498..3561 RPT_*.TXT  (64 кл = 32 КБ, по 1 кл на отчёт, из flash-кольца)    
-//   LBA 3562..   свободный пул ~8.3 МБ (записи проглатываются)    
+//   LBA 3498..4009 RPT_*.TXT  (512 кл = 256 КБ, по 8 кл = 4 КБ на отчёт)      
+//   LBA 4010..   свободный пул ~8 МБ (записи проглатываются)      
 // ============================================================================  
   
 #include "file_manager.h"
@@ -50,9 +50,9 @@ static void fm_load_files();
 #define FM_GIF_LBA     (FM_README_LBA + FM_README_CLUSTERS)            // 162  
 #define FM_DEVICES_LBA (FM_GIF_LBA + FM_GIF_CLUSTERS)                  // 418  
 #define FM_LOG_LBA     (FM_DEVICES_LBA + FM_DEVICES_CLUSTERS)          // 426    
-#define FM_RPT_LBA     (FM_LOG_LBA + FM_LOG_CLUSTERS)                  // 3498    
-#define FM_RPT_CLUSTERS RPT_SECTORS                                  // 64 — по кластеру на отчёт  
-#define FM_FREE_LBA    (FM_RPT_LBA + FM_RPT_CLUSTERS)                  // 3562    
+#define FM_RPT_LBA     (FM_LOG_LBA + FM_LOG_CLUSTERS)                  // 3498      
+#define FM_RPT_CLUSTERS (RPT_SECTORS * 8u)                           // 512 — 8 кл (4 КБ) на отчёт    
+#define FM_FREE_LBA    (FM_RPT_LBA + FM_RPT_CLUSTERS)                  // 4010      
   
 // Первые кластеры (нумерация с 2):  
 #define CL_SET     2u  
@@ -116,8 +116,12 @@ static uint16_t fat_entry(uint16_t n) {
     if (n >= cl && n < cl + s_files[i].clusters)    
       return (n == cl + s_files[i].clusters - 1) ? 0xFFFF : (uint16_t)(n + 1);    
   }    
-  // Отчёты: k-й отчёт (от старейшего) занимает кластер CL_RPT+k, всегда EOC    
-  if (n >= CL_RPT && n < CL_RPT + report_store_count()) return 0xFFFF;    
+  // Отчёты: k-й отчёт (от старейшего) занимает 8 кластеров CL_RPT+k*8..+7  
+  // (1 flash-сектор 4 КБ = 8 кластеров по 512 Б), цепочка линейная  
+  if (n >= CL_RPT && n < CL_RPT + report_store_count() * 8u) {  
+    uint16_t rel = n - CL_RPT;  
+    return ((rel & 7) == 7) ? 0xFFFF : (uint16_t)(n + 1);  
+  }  
   return 0;                               // свободный пул    
 }  
   
@@ -192,7 +196,7 @@ static void fm_rpt_dir_sector(uint8_t sec_idx, uint8_t* buf) {
     for (uint8_t c = 0; c < 8 && name[c] != '.'; c++) e[p++] = name[c];      
     memcpy(e + 8, name + 9, 3);              // "TXT"      
     e[11] = 0x20;                          // archive    
-    uint16_t cl = (uint16_t)(CL_RPT + k);    
+    uint16_t cl = (uint16_t)(CL_RPT + k * 8u);   // 8 кластеров на отчёт  
     memcpy(e + 26, &cl, 2);    
     memcpy(e + 28, &len, 4);    
     // Дата/время из epoch — поля 14..17 (время/дата создания), FAT-формат    
@@ -314,16 +318,19 @@ static int32_t msc_read_cb(uint32_t lba, void* buffer, uint32_t bufsize) {
     return FM_SECTOR_SIZE;  
   }  
   // Отчёты: LBA → k-й отчёт, текст из flash-окна (заголовок 32 Б + текст)    
-  if (lba >= FM_RPT_LBA && lba < FM_RPT_LBA + FM_RPT_CLUSTERS) {    
-    uint8_t k = (uint8_t)(lba - FM_RPT_LBA);    
-    char name[12]; uint32_t epoch, len; const uint8_t* text;    
-    if (report_store_get(k, name, &epoch, &text, &len)) {    
-      uint32_t n = len > FM_SECTOR_SIZE ? FM_SECTOR_SIZE : len;    
-      memcpy(buf, text, n);    
-      memset(buf + n, 0, FM_SECTOR_SIZE - n);    
-    } else memset(buf, 0, FM_SECTOR_SIZE);    
-    return FM_SECTOR_SIZE;    
-  }    
+  if (lba >= FM_RPT_LBA && lba < FM_RPT_LBA + FM_RPT_CLUSTERS) {  
+    uint32_t rel = lba - FM_RPT_LBA;  
+    uint8_t  k   = (uint8_t)(rel / 8);          // номер отчёта  
+    uint32_t off = (rel % 8) * FM_SECTOR_SIZE;  // смещение внутри текста  
+    char name[12]; uint32_t epoch, len; const uint8_t* text;  
+    if (report_store_get(k, name, &epoch, &text, &len) && off < len) {  
+      uint32_t n = len - off;  
+      if (n > FM_SECTOR_SIZE) n = FM_SECTOR_SIZE;  
+      memcpy(buf, text + off, n);  
+      memset(buf + n, 0, FM_SECTOR_SIZE - n);  
+    } else memset(buf, 0, FM_SECTOR_SIZE);  
+    return FM_SECTOR_SIZE;  
+  }  
   memset(buf, 0, FM_SECTOR_SIZE);         // свободный пул / зазоры    
   return FM_SECTOR_SIZE;    
 }    
