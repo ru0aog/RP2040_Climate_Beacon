@@ -177,15 +177,16 @@ static void fm_build_dir() {
 static void fm_rpt_dir_sector(uint8_t sec_idx, uint8_t* buf) {    
   memset(buf, 0, FM_SECTOR_SIZE);    
   for (uint8_t i = 0; i < 16; i++) {    
-    uint8_t k = sec_idx * 16 + i - 16;    // записи RPT начинаются с 16-й    
+    uint8_t k = (uint8_t)((sec_idx - 1) * 16 + i);   // записи 16..79 → k 0..63      
     char name[12]; uint32_t epoch, len; const uint8_t* text;    
     if (!report_store_get(k, name, &epoch, &text, &len)) break;    
-    uint8_t* e = buf + i * 32;    
-    memset(e, ' ', 11);    
-    uint8_t p = 0;    
-    for (uint8_t c = 0; c < 11 && name[c] && name[c] != '.'; c++) e[p++] = name[c];    
-    const char* dot = strchr(name, '.');    
-    if (dot) memcpy(e + 8, dot + 1, 3);    
+    uint8_t* e = buf + i * 32;      
+    memset(e, ' ', 11);      
+    // Имя 12 байт БЕЗ NUL, формат фиксированный "MM-DD_AA.TXT":      
+    // базовое имя — байты 0..7 (до точки на поз. 8), расширение — 9..11      
+    uint8_t p = 0;      
+    for (uint8_t c = 0; c < 8 && name[c] != '.'; c++) e[p++] = name[c];      
+    memcpy(e + 8, name + 9, 3);              // "TXT"      
     e[11] = 0x20;                          // archive    
     uint16_t cl = (uint16_t)(CL_RPT + k);    
     memcpy(e + 26, &cl, 2);    

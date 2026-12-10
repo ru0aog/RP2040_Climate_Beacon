@@ -401,41 +401,44 @@ static void emit_ser_buf(const char* s) {
     
 // Имя отчёта "MM-DD_TT.TXT": TT = "AA" (авто) или "00".."99" (ручной за сутки).    
 // Ручной номер — max(NN среди сегодняшних)+1, чтобы пережить ребут.    
-static void rpt_make_name(char name[12], bool auto_rpt) {    
-  char d[12], t[10];    
-  log_ring_epoch_to_dt(rtc_epoch(), d, t);   // "YYYY-MM-DD", "HH:MM:SS"    
-  if (auto_rpt) {    
-    snprintf(name, 12, "%c%c-%c%c_AA.TXT", d[5], d[6], d[8], d[9]);    
-    return;    
-  }    
-  // ищем max NN среди отчётов этого дня    
-  int max_nn = -1;    
-  char nm[12]; uint32_t ep; const uint8_t* tx; uint32_t ln;    
-  for (uint8_t k = 0; report_store_get(k, nm, &ep, &tx, &ln); k++) {    
-    if (nm[0] == d[5] && nm[1] == d[6] && nm[3] == d[8] && nm[4] == d[9] &&    
-        nm[6] >= '0' && nm[6] <= '9' && nm[7] >= '0' && nm[7] <= '9') {    
-      int nn = (nm[6] - '0') * 10 + (nm[7] - '0');    
-      if (nn > max_nn) max_nn = nn;    
-    }    
-  }    
-  if (max_nn >= 99) { name[0] = 0; return; }   // лимит ручных за сутки    
-  snprintf(name, 12, "%c%c-%c%c_%02d.TXT", d[5], d[6], d[8], d[9], max_nn + 1);    
-}    
+// name — буфер минимум 13 байт: 12 символов имени + NUL для snprintf.  
+// В report_store уйдут ровно первые 12 байт (без NUL).  
+static void rpt_make_name(char name[13], bool auto_rpt) {      
+  char d[12], t[10];      
+  log_ring_epoch_to_dt(rtc_epoch(), d, t);   // "YYYY-MM-DD", "HH:MM:SS"      
+  if (auto_rpt) {      
+    snprintf(name, 13, "%c%c-%c%c_AA.TXT", d[5], d[6], d[8], d[9]);      
+    return;      
+  }      
+  // ищем max NN среди отчётов этого дня      
+  int max_nn = -1;      
+  char nm[12]; uint32_t ep; const uint8_t* tx; uint32_t ln;      
+  for (uint8_t k = 0; report_store_get(k, nm, &ep, &tx, &ln); k++) {      
+    if (nm[0] == d[5] && nm[1] == d[6] && nm[3] == d[8] && nm[4] == d[9] &&      
+        nm[6] >= '0' && nm[6] <= '9' && nm[7] >= '0' && nm[7] <= '9') {      
+      int nn = (nm[6] - '0') * 10 + (nm[7] - '0');      
+      if (nn > max_nn) max_nn = nn;      
+    }      
+  }      
+  if (max_nn >= 99) { name[0] = 0; return; }   // лимит ручных за сутки      
+  snprintf(name, 13, "%c%c-%c%c_%02d.TXT", d[5], d[6], d[8], d[9], max_nn + 1);      
+}      
     
 // Общая генерация+сохранение: вызывается из REPORT SAVE и авто-триггера    
-bool report_generate_save(uint32_t t0, uint32_t t1, int16_t thr, bool auto_rpt) {    
-  char name[12];    
-  rpt_make_name(name, auto_rpt);    
-  if (!name[0]) { Serial.println(F("REPORT SAVE: лимит 99 ручных отчётов/сутки")); return false; }    
-  s_rpt_len = 0;    
-  log_ring_report(t0, t1, thr, emit_ser_buf);    
-  if (!report_store_append(name, (const uint8_t*)s_rpt_buf, s_rpt_len)) {    
-    Serial.println(F("REPORT SAVE: ошибка записи во flash"));    
-    return false;    
-  }    
-  Serial.printf("REPORT SAVE: %s (%lu байт)\r\n", name, (unsigned long)s_rpt_len);    
-  return true;    
-}    
+bool report_generate_save(uint32_t t0, uint32_t t1, int16_t thr, bool auto_rpt) {      
+  char name[13];      
+  rpt_make_name(name, auto_rpt);      
+  if (!name[0]) { Serial.println(F("REPORT SAVE: лимит 99 ручных отчётов/сутки")); return false; }      
+  s_rpt_len = 0;      
+  log_ring_report(t0, t1, thr, emit_ser_buf);      
+  if (!report_store_append(name, (const uint8_t*)s_rpt_buf, s_rpt_len)) {      
+    Serial.println(F("REPORT SAVE: ошибка записи во flash"));      
+    return false;      
+  }      
+  Serial.print(F("REPORT SAVE: ")); Serial.write(name, 12);   // имя без NUL    
+  Serial.printf(" (%lu байт)\r\n", (unsigned long)s_rpt_len);      
+  return true;      
+}      
       
 // REPORT [YYYY-MM-DD HH:MM YYYY-MM-DD HH:MM] [порогx10] [SAVE] | ALL [SAVE]      
 static void cmd_report(const char* arg) {      
@@ -477,7 +480,8 @@ static void cmd_rptlist() {
     if (!report_store_get(k, nm, &ep, &tx, &ln)) break;    
     char d[12], t[10];    
     log_ring_epoch_to_dt(ep, d, t);    
-    Serial.printf("  %-12s %s %s  %lu байт\r\n", nm, d, t, (unsigned long)ln);    
+    Serial.print("  "); Serial.write(nm, 12);  
+    Serial.printf(" %s %s  %lu байт\r\n", d, t, (unsigned long)ln);      
   }    
 }    
 
