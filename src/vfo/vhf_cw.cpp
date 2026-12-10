@@ -73,12 +73,13 @@ static void cw_advance(void) {
         s_tpos++;  
         const cw_sym_t* s = cw_lookup(c);  
         if (!s) continue;                   // неизвестный символ — пропуск  
-        if (s->len == 0) {                  // пробел: межсловная пауза 7  
-            cw_set_key(false);              // (3 уже дала прошлая буква → +4)  
-            s_ph = PH_GAP;  
-            s_phase_end = millis() + 4 * s_dot_ms;  
-            return;  
-        }  
+        if (s->len == 0) {                  // пробел: межсловная пауза 7    
+            cw_set_key(false);              // (3 уже дала прошлая буква → +4)    
+            s_blen = 0xFF;                  // маркер: GAP уже финальная, не добивать +2    
+            s_ph = PH_GAP;    
+            s_phase_end = millis() + 4 * s_dot_ms;    
+            return;    
+        }    
         s_bits = s->bits; s_blen = s->len; s_bpos = 0;  
         // межэлементная пауза уже учтена в PH_GAP после элемента  
     }  
@@ -115,23 +116,24 @@ void vhf_cw_poll(void) {
         s_ph = PH_GAP;  
         s_phase_end = millis() + s_dot_ms;  
         break;  
-    case PH_GAP:  
-        // пауза отыграна: если это была межбуквенная — уже 1+2=3? Нет:  
-        // после элемента GAP=1 (межэлемент). Межбуквенная = ещё +2.  
-        // Реализуем: GAP всегда 1 после элемента; перед новым символом +2.  
-        if (s_bpos >= s_blen) {   // символ закончен — добить до межбуквенной 3  
-            s_phase_end = millis() + 2 * s_dot_ms;  
-            s_blen = 0xFF;        // маркер «межбуквенная отыграна»  
-            return;               // остаёмся в PH_GAP  
-        }  
-        cw_advance();  
-        break;  
-    case PH_PERIOD:  
-        s_tpos = 0; s_bpos = 0; s_blen = 0;  
-        cw_advance();             // новый цикл посылки  
-        break;  
-    }  
-    if (s_blen == 0xFF) { s_blen = 0; cw_advance(); }  
-}  
+    case PH_GAP:    
+        if (s_blen == 0xFF) {     // межбуквенная/межсловная пауза отыграна    
+            s_blen = 0; s_bpos = 0;    
+            cw_advance();    
+            break;    
+        }    
+        if (s_bpos >= s_blen) {   // символ закончен — добить до межбуквенной 3    
+            s_phase_end = millis() + 2 * s_dot_ms;    
+            s_blen = 0xFF;        // маркер «межбуквенная отыграна»    
+            return;               // остаёмся в PH_GAP    
+        }    
+        cw_advance();             // межэлементная 1 отыграна — следующий элемент    
+        break;    
+    case PH_PERIOD:    
+        s_tpos = 0; s_bpos = 0; s_blen = 0;    
+        cw_advance();             // новый цикл посылки    
+        break;    
+    }    
+}    
   
 bool vhf_cw_active(void) { return s_active; }
