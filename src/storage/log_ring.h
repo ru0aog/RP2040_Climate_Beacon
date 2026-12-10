@@ -58,4 +58,13 @@ uint32_t log_ring_synth_len();
 // Возвращает число скопированных байт. Чистая функция чтения — без Flash-оп.  
 uint32_t log_ring_synth(uint32_t offset, uint8_t* buf, uint32_t len);
 
-uint32_t log_ring_seq_next(void);   // следующий seq (для диагностики/LOGTEST)  
+uint32_t log_ring_seq_next(void);   // следующий seq (для диагностики/LOGTEST)
+
+// Отчёт за период [t0,t1] (epoch UTC): статистика + эпизоды ниже порога.    
+// thr_x10 — порог в °C×10 (0 = 0.0°C). emit вызывается построчно (CRLF в строках).    
+// Потоково по кольцу, RAM ~200 Б независимо от объёма.    
+void log_ring_report(uint32_t t0, uint32_t t1, int16_t thr_x10,    
+                     void (*emit)(const char*));
+                     
+// Парсинг даты/времени в epoch (для REPORT и др.)  
+uint32_t lr_dt_to_epoch_pub(int y, int mo, int d, int h, int mi, int s);  

@@ -72,7 +72,8 @@ static void cmd_help() {
   Serial.println(F("--- Команды ---"));
   Serial.println(F("HELP STATS SCAN DEVICES DEVTABLE FMTEST FMAP FMTABLE LOGDUMP"));  
   Serial.println(F("LOGTEST [n] — записать n тестовых записей в кольцевой лог"));  
-  Serial.println(F("REENUM      — пере-энумерация USB-диска (обновить LOG.TXT у хоста)"));      
+  Serial.println(F("REENUM      — пере-энумерация USB-диска (обновить LOG.TXT у хоста)"));
+  Serial.println(F("REPORT [нач кон] [порогx10] — статистика+эпизоды (ALL=всё, 300=30.0C)"));
   Serial.println(F("CLIMATE SCHED CAL EXTREME TXTEST REBOOT WIPEDEV"));
   Serial.println(F("SETTIME YYYY-MM-DD HH:MM:SS DOW — установка RTC (1=Пн..7=Вс)"));
   Serial.println(F("TIME — текущее время RTC"));
@@ -380,6 +381,31 @@ static void cmd_rsidtx(const char* args) {
 // ----------------------------------------------------------------------------  
 // Диспетчер  
 // ----------------------------------------------------------------------------  
+
+static void emit_ser(const char* s) { Serial.print(s); }    
+    
+// REPORT [YYYY-MM-DD HH:MM YYYY-MM-DD HH:MM] [порог_C] | ALL | (пусто=24ч)    
+static void cmd_report(const char* arg) {    
+  while (arg && *arg == ' ') arg++;   // срезать пробел после REPORT    
+  uint32_t t1 = rtc_epoch(), t0 = t1 - 86400;      
+  int16_t thr = 0;      
+  int y,mo,d,h,mi, y2,mo2,d2,h2,mi2;      
+  int thr_x10 = 0;   // порог в десятых °C: 300 = 30.0, -50 = -5.0    
+                    // (%f в sscanf не слинкован на этой коре — только целые)    
+  if (!arg || !*arg) { /* дефолт 24ч */ }      
+  else if (strncmp(arg, "ALL", 3) == 0) { t0 = 0; t1 = UINT32_MAX; }      
+  else if (sscanf(arg, "%d-%d-%d %d:%d %d-%d-%d %d:%d %d",      
+                  &y,&mo,&d,&h,&mi, &y2,&mo2,&d2,&h2,&mi2, &thr_x10) >= 10) {      
+    t0 = lr_dt_to_epoch_pub(y,mo,d,h,mi,0);      
+    t1 = lr_dt_to_epoch_pub(y2,mo2,d2,h2,mi2,0);      
+    thr = (int16_t)thr_x10;      
+  } else {      
+    Serial.println(F("REPORT [YYYY-MM-DD HH:MM YYYY-MM-DD HH:MM] [порогx10] | ALL"));      
+    return;      
+  }      
+  log_ring_report(t0, t1, thr, emit_ser);      
+}      
+
 static void cmd_logtest(const char* arg);   // определена ниже 
 
 static void serial_cmd_exec(char* cmd) {  
@@ -399,7 +425,8 @@ static void serial_cmd_exec(char* cmd) {
                      " COM-порт упадёт на ~1 с"));}
   else if (!strcmp(cmd, "FMAP"))    cmd_fmap();
   else if (!strcmp(cmd, "FMTABLE")) cmd_fmtable();  
-  else if (!strcmp(cmd, "LOGDUMP")) cmd_logdump();    
+  else if (!strcmp(cmd, "LOGDUMP")) cmd_logdump();
+  else if (strncmp(cmd, "REPORT", 6) == 0) cmd_report(cmd + 6);
   else if (!strncmp(cmd, "LOGTEST", 7)) {    
             const char* a = cmd + 7;    
             while (*a == ' ') a++;    

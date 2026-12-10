@@ -60,7 +60,10 @@ static LogRec   s_queue[LR_QUEUE_LEN];
 static uint8_t  s_q_head, s_q_tail;   // кольцевая очередь RAM    
 static uint8_t  s_last_fmt = 0xFF;    // последний применённый log_format  
 static uint32_t s_last_dt_len = 0;    // длина таблицы устройств в шапке  
-      
+
+// Адаптер к lr_fmt_epoch: отчётный код зовёт lr_epoch_to_dt(epoch, d, t)    
+static void lr_epoch_to_dt(uint32_t epoch, char* date, char* tim);
+
 // Смена LOG_FORMAT или состава устройств меняет длину синтеза → инвалидировать.  
 // Вызывать в начале log_ring_synth_len()/log_ring_synth().      
 static void lr_check_fmt() {  
@@ -285,7 +288,11 @@ static void lr_fmt_epoch(char* d_out, size_t dn, char* t_out, size_t tn,
   snprintf(t_out, tn, "%02u:%02u:%02u",  
            (uint8_t)(rem / 3600), (uint8_t)((rem % 3600) / 60), (uint8_t)(rem % 60));  
 }  
-  
+
+static void lr_epoch_to_dt(uint32_t epoch, char* date, char* tim) {  
+  lr_fmt_epoch(date, 12, tim, 10, epoch);  
+}  
+
 // Одна строка записи в buf: CSV или таблица по hw_cfg.log_format.  
 static uint32_t lr_rec_to_line(const LogRec* r, char* buf, uint32_t cap) {  
   char dt[12], tm[10], tc[12], tr[12], tl[12], pr[12], hu[12];  
@@ -470,5 +477,162 @@ uint32_t log_ring_synth(uint32_t offset, uint8_t* buf, uint32_t len) {
   }  
   return copied;  
 }
+
+// ----------------------------------------------------------------------------    
+// Отчёт за период: avg/σ/min/max/trend + эпизоды ниже порога (заморозки).    
+// Сглаживание — скользящее среднее по 5 замерам; гистерезис 0.3°C;    
+// эпизод короче 10 мин отбрасывается как шум.    
+// ----------------------------------------------------------------------------    
+uint32_t lr_dt_to_epoch_pub(int y, int mo, int d, int h, int mi, int s) {      
+  int yy = y - (mo <= 2);    
+  int era = (yy >= 0 ? yy : yy - 399) / 400;    
+  unsigned yoe = (unsigned)(yy - era * 400);    
+  unsigned doy = (153u * (mo + (mo > 2 ? -3 : 9)) + 2) / 5 + d - 1;    
+  unsigned doe = yoe * 365 + yoe/4 - yoe/100 + doy;    
+  long days = era * 146097L + (long)doe - 719468L;    
+  return (uint32_t)(days * 86400L + h*3600L + mi*60L + s);    
+}
+
+// Печать одного эпизода ниже порога; короче 10 мин — в счётчик отброшенных.    
+static void lr_emit_episode(void (*emit)(const char*),    
+                            uint32_t ep_start, uint32_t ep_end,    
+                            int16_t ep_min, uint32_t ep_tmin,    
+                            int16_t ep_start_v, int16_t ep_end_v,    
+                            double ep_degmin,    
+                            uint8_t* ep_day, uint16_t* ep_count,    
+                            uint16_t* ep_short) {    
+  const uint32_t MIN_EP = 600;   // 10 мин    
+  if (ep_end - ep_start < MIN_EP) { (*ep_short)++; return; }    
+  
+  char ln[128], d1[12], t1[10], dd[12], tt[10], te[10];    
+  lr_epoch_to_dt(ep_start, d1, t1);    
+  uint16_t day_key = ((uint8_t)d1[8] << 8) | (uint8_t)d1[9];   // "DD" целиком    
+  if (day_key != *ep_day) {      
+    *ep_day = day_key;      
+    snprintf(ln, sizeof(ln), "\r\n -- %s --\r\n", d1);    
+    emit(ln);    
+  }    
+  (*ep_count)++;    
+  lr_epoch_to_dt(ep_tmin, dd, tt);    
+  lr_epoch_to_dt(ep_end,  dd, te);    
+  // Скорости в сотых °C/час, градусо-часы в десятых — целочисленно, без %f  
+  long appr_x100 = (ep_tmin > ep_start)  
+    ? (long)(ep_start_v - ep_min) * 360 / (long)(ep_tmin - ep_start) : 0;  
+  long dep_x100 = (ep_end > ep_tmin)  
+    ? (long)(ep_end_v - ep_min) * 360 / (long)(ep_end - ep_tmin) : 0;  
+  long gh_x10 = lround(ep_degmin / 6.0);   // градусо-минуты → градусо-часы x10  
+  snprintf(ln, sizeof(ln),  
+    " %s %s..%s  %lu мин  min %d.%dC в %s  %s%ld.%ld град.ч  подход %s%ld.%02ld/ч отход %s%ld.%02ld/ч\r\n",  
+    d1, t1, te, (unsigned long)((ep_end - ep_start) / 60),  
+    ep_min / 10, abs(ep_min % 10), tt,  
+    gh_x10 >= 0 ? "+" : "-", labs(gh_x10)/10, labs(gh_x10%10),  
+    appr_x100 >= 0 ? "+" : "-", labs(appr_x100)/100, labs(appr_x100%100),  
+    dep_x100 >= 0 ? "+" : "-", labs(dep_x100)/100, labs(dep_x100%100));  
+  emit(ln);  
+}    
+
+void log_ring_report(uint32_t t0, uint32_t t1, int16_t thr_x10,    
+                     void (*emit)(const char*)) {    
+  char ln[110], d1[12], t_ [10], d2[12], t2[10];    
+  const int16_t HYST = 3;              // 0.3°C    
+  const uint32_t MIN_EP = 600;         // 10 мин    
+    
+  int16_t win[5]; uint8_t wn = 0, wp = 0;    
+  uint32_t cnt = 0, na = 0, first_e = 0, last_e = 0;    
+  double sum = 0, sumsq = 0;    
+  int16_t vmin = INT16_MAX, vmax = INT16_MIN, first_v = 0, last_v = 0;    
+  uint32_t t_vmin = 0, t_vmax = 0;    
+    
+  bool in_ep = false;    
+  uint32_t ep_start = 0, ep_tmin = 0, ep_end = 0;    
+  int16_t ep_min = INT16_MAX, ep_start_v = 0, ep_end_v = 0;    
+  double ep_degmin = 0;    
+  uint8_t ep_day = 0xFF;    
+  uint16_t ep_count = 0, ep_short = 0;    
+    
+  emit("=======================================================================\r\n");  
+  if (t0 == 0 && t1 == UINT32_MAX) {  
+    emit(" Отчёт за период: весь лог\r\n");  
+  } else {  
+    lr_epoch_to_dt(t0, d1, t_); lr_epoch_to_dt(t1, d2, t2);  
+    snprintf(ln, sizeof(ln), " Отчёт за период: %s %s .. %s %s\r\n", d1, t_, d2, t2);  
+    emit(ln);  
+  }  
+  emit("=======================================================================\r\n");    
+    
+  LogRec r;    
+  for (uint32_t i = 0; i < s_count; i++) {    
+    if (!lr_kth_rec(i, &r)) continue;    
+    if (r.epoch < t0 || r.epoch > t1) continue;    
+    cnt++;      
+    if (r.t_clim_x10 == INT16_MIN) { na++; continue; }      
+    int16_t v = r.t_clim_x10;      
+    if (!first_e) { first_e = r.epoch; first_v = v; }      
+    last_e = r.epoch; last_v = v;      
+    sum += v; sumsq += (double)v * v;    
+    if (v < vmin) { vmin = v; t_vmin = r.epoch; }    
+    if (v > vmax) { vmax = v; t_vmax = r.epoch; }    
+    // скользящее окно 5    
+    win[wp] = v; wp = (wp + 1) % 5; if (wn < 5) wn++;    
+    if (wn < 5) continue;    
+    int32_t acc = 0; for (uint8_t j = 0; j < 5; j++) acc += win[j];    
+    int16_t sm = (int16_t)(acc / 5);    
+    // эпизоды ниже порога с гистерезисом    
+    if (!in_ep && sm < thr_x10 - HYST) {    
+      in_ep = true; ep_start = r.epoch; ep_start_v = sm;    
+      ep_min = sm; ep_tmin = r.epoch; ep_degmin = 0;    
+    }    
+    if (in_ep) {      
+      if (sm < ep_min) { ep_min = sm; ep_tmin = r.epoch; }      
+      if (sm < thr_x10) ep_degmin += (thr_x10 - sm) / 10.0;  // градусо-минуты      
+      if (sm > thr_x10 + HYST) {      
+        in_ep = false; ep_end = r.epoch; ep_end_v = sm;      
+        lr_emit_episode(emit, ep_start, ep_end, ep_min, ep_tmin,      
+                        ep_start_v, ep_end_v, ep_degmin,      
+                        &ep_day, &ep_count, &ep_short);      
+      }      
+    }      
+  }      
+  if (in_ep) {   // незакрытый эпизод — конец = последняя запись периода    
+    ep_end = last_e; ep_end_v = last_v;      
+    lr_emit_episode(emit, ep_start, ep_end, ep_min, ep_tmin,      
+                    ep_start_v, ep_end_v, ep_degmin,      
+                    &ep_day, &ep_count, &ep_short);      
+  }      
+    
+  emit("\r\n Статистика периода:\r\n");    
+  if (cnt) {    
+    double avg = sum / cnt;    
+    double var = sumsq / cnt - avg * avg;    
+    lr_epoch_to_dt(t_vmin, d1, t_); lr_epoch_to_dt(t_vmax, d2, t2);    
+    if (t0 == 0) {  
+      // ALL: покрытие в абсолютном времени — first_e/last_e реальные epoch  
+      char df[12], tf[10], dl[12], tl[10];  
+      lr_epoch_to_dt(first_e, df, tf);  
+      lr_epoch_to_dt(last_e,  dl, tl);  
+      snprintf(ln, sizeof(ln),  
+        "  записей=%lu  NA=%lu  покрытие %s %s .. %s %s\r\n",  
+        (unsigned long)cnt, (unsigned long)na, df, tf, dl, tl);  
+    } else {  
+      snprintf(ln, sizeof(ln), "  записей=%lu  NA=%lu  покрытие %lu..%lu мин\r\n",  
+        (unsigned long)cnt, (unsigned long)na,  
+        (unsigned long)((first_e - t0)/60), (unsigned long)((last_e - t0)/60));  
+    }  
+    emit(ln);  
+    // Без %f — float-printf не слинкован. Форматируем целочисленно.  
+    long avg_x10 = lround(avg);                       // avg уже в десятых  
+    long sig_x100 = var > 0 ? lround(sqrt(var) * 10.0) : 0;  // sigma в сотых °C  
+    long tr_x10 = last_v - first_v;  
+    snprintf(ln, sizeof(ln), "  avg=%ld.%ld C  sigma=%ld.%02ld  min=%d.%d (%s %s)  max=%d.%d (%s %s)\r\n",  
+      avg_x10/10, labs(avg_x10%10),  
+      sig_x100/100, labs(sig_x100%100),  
+      vmin/10, abs(vmin%10), d1, t_, vmax/10, abs(vmax%10), d2, t2);  
+    emit(ln);  
+    snprintf(ln, sizeof(ln), "  trend=%s%ld.%ld C  эпизодов=%u (отброшено <10мин: %u)\r\n",  
+      tr_x10 >= 0 ? "+" : "-", labs(tr_x10)/10, labs(tr_x10%10),  
+      ep_count, ep_short);  
+    emit(ln);    
+  } else emit("  нет записей в периоде\r\n");    
+}    
 
 uint32_t log_ring_seq_next() { return s_next_seq; }  
