@@ -235,16 +235,17 @@ bool log_ring_append(int16_t t_cpu_x10, int16_t t_rtc_x10, int16_t t_clim_x10,
   return true;  
 }  
   
-void log_ring_flush_deferred() {  
-  while (s_q_tail != s_q_head) {  
-    if (rt.is_transmitting) return;              // TX начался — ждём дальше  
-    if (!lr_write_rec(&s_queue[s_q_tail])) {  
-      diag_event(EV_FLASH_ERROR, 6);  
-      return;                                    // повторим в следующем цикле  
-    }  
-    s_q_tail = (s_q_tail + 1) % LR_QUEUE_LEN;  
-  }  
-}  
+void log_ring_flush_deferred() {    
+  while (s_q_tail != s_q_head) {    
+    if (rt.is_transmitting) return;              // TX начался — ждём дальше    
+    if (!lr_write_rec(&s_queue[s_q_tail])) {    
+      diag_event(EV_FLASH_ERROR, 6);    
+      return;                                    // повторим в следующем цикле    
+    }    
+    s_q_tail = (s_q_tail + 1) % LR_QUEUE_LEN;    
+  }    
+  s_synth_dirty = true;   // страховка: любой путь записи → пересчёт размера    
+}    
   
 uint32_t log_ring_count() { return s_count; }  
   
@@ -434,14 +435,15 @@ uint32_t log_ring_synth_len() {
   return s_synth_len;    
 }    
     
-uint32_t log_ring_synth(uint32_t offset, uint8_t* buf, uint32_t len) {    
-  lr_check_fmt();    
-  if (s_synth_dirty) lr_recalc_synth_len();    
-  if (offset >= s_synth_len) return 0;  
-  if (offset + len > s_synth_len) len = s_synth_len - offset;  
-  
-  // Потоковая сборка: генерируем строки и копируем пересечение с [offset, +len)  
-  const char* hdr = lr_header();  
+uint32_t log_ring_synth(uint32_t offset, uint8_t* buf, uint32_t len) {      
+  lr_check_fmt();      
+  if (s_synth_dirty) lr_recalc_synth_len();      
+  // НЕ обрезаем по s_synth_len: он может отставать от s_count    
+  // (запись добавилась после пересчёта, dirty ещё не обработан).    
+  // Генерируем пока есть записи — конец данных = конец итератора.    
+    
+  // Потоковая сборка: генерируем строки и копируем пересечение с [offset, +len)    
+  const char* hdr = lr_header();    
   uint32_t pos = 0, copied = 0;  
   uint32_t hdr_len = strlen(hdr);  
   if (offset < hdr_len) {  

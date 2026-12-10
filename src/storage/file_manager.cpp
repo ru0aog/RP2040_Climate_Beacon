@@ -10,8 +10,8 @@
 //   LBA 114..161 README.TXT   (48 кл = 24 КБ, rodata)  
 //   LBA 162..417 SHEM.GIF     (256 кл = 128 КБ, rodata)  
 //   LBA 418..421 DEVICES.TBL  (4 кл = 2 КБ)  
-//   LBA 422..1445 LOG.TXT     (1024 кл = 512 КБ, flash-окно)  
-//   LBA 1446..   свободный пул ~9.3 МБ (записи проглатываются)  
+//   LBA 422..3493 LOG.TXT     (3072 кл = 1.5 МБ, синтез из кольца)    
+//   LBA 3494..   свободный пул ~8.3 МБ (записи проглатываются)    
 // ============================================================================  
   
 #include "file_manager.h"
@@ -38,7 +38,8 @@ static void fm_load_files();
 #define FM_README_CLUSTERS  48u    // 24 КБ  
 #define FM_GIF_CLUSTERS     256u   // 128 КБ — реальная схема ~103 КБ  
 #define FM_DEVICES_CLUSTERS 4u     // 2 КБ  
-#define FM_LOG_CLUSTERS     1024u  // 512 КБ = flash-окно FS_LOG_FLASH_LEN  
+#define FM_LOG_CLUSTERS     3072u  // 1.5 МБ — вся таблица при полном кольце  
+                                   // (16384 записей x ~78 Б + шапка ~1.3 МБ)  
   
 #define FM_SET_LBA     FM_DATA_START                                   // 82  
 #define FM_TX_LBA      (FM_SET_LBA + FM_SET_CLUSTERS)                  // 98  
@@ -78,7 +79,7 @@ static uint8_t  s_devices[FM_DEVICES_CLUSTERS * FM_SECTOR_SIZE];
   
 static Adafruit_USBD_MSC usb_msc;    
 static bool     s_ready = false;    
-static uint32_t s_vid = 0x20261209;   // bump при смене геометрии — иначе Windows кэширует
+static uint32_t s_vid = 0x20261210;   // bump при смене геометрии — иначе Windows кэширует  
 static bool     s_media_changed  = false;  // размер LOG изменился → medium-changed
 static bool     s_reenum_pending = false;  // команда REENUM → полный detach/attach
 

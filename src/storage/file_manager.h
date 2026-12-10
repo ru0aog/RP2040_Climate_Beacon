@@ -5,7 +5,7 @@
 //  - диск 10 МБ FAT16 (по образцу af_fm.cpp RP2040_audio_dsp):    
 //    boot/FAT/каталог синтезируются, данные файлов — RAM-буферы и XIP;    
 //  - файлы: SET.TXT, TX.TXT, README.TXT, SHEM.GIF, DEVICES.TBL, LOG.TXT;    
-//  - LOG.TXT — окно 512 КБ (1024 кластера), содержимое в append-окне Flash;    
+//  - LOG.TXT — окно 1.5 МБ (3072 кластера), синтез из кольцевого лога Flash;      
 //  - MSC callback только копирует сектора и ставит флаги — коммит из loop();    
 //  - поколения конфигурации: применение после SYNCHRONIZE CACHE + покоя.    
 // ============================================================================    
@@ -48,7 +48,7 @@ enum FmFileId : uint8_t {
   FM_README,    // README.TXT— инструкция (read-only)    
   FM_SHEM,      // SHEM.GIF  — схема подключения (read-only, ≤128 КБ)    
   FM_DEVICES,   // DEVICES.TBL — таблица устройств    
-  FM_LOG,       // LOG.TXT   — климат-лог, окно до 1 МБ (данные во Flash)      
+  FM_LOG,       // LOG.TXT   — климат-лог, окно до 1.5 МБ (данные во Flash)        
   FM_COUNT      
 };      
   
