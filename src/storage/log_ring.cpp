@@ -26,6 +26,8 @@
 #include "../diagnostics.h"       // diag_event  
 #include "../trx/core_sync.h"     // core_sync_park_core1
 #include "config_parser.h"        // hw_cfg.log_format
+#include "../config.h"            // BCN_NAME, BCN_VER, BCN_DAT  
+#include "../board_init.h"        // board_devices_table(), board_devices_table_len()
 #include <hardware/flash.h>       // flash_range_erase/program, FLASH_PAGE_SIZE  
 #include <hardware/sync.h>        // save_and_disable_interrupts  
 #include <string.h>  
@@ -56,16 +58,19 @@ static bool     s_synth_dirty;    // кэш размера требует пер
   
 static LogRec   s_queue[LR_QUEUE_LEN];    
 static uint8_t  s_q_head, s_q_tail;   // кольцевая очередь RAM    
-static uint8_t  s_last_fmt = 0xFF;    // последний применённый log_format    
-    
-// Смена LOG_FORMAT в SET.TXT меняет длину синтеза → инвалидировать кэш.    
-// Вызывать в начале log_ring_synth_len()/log_ring_synth().    
-static void lr_check_fmt() {    
-  if (hw_cfg.log_format != s_last_fmt) {    
-    s_last_fmt = hw_cfg.log_format;    
-    s_synth_dirty = true;    
-  }    
-}    
+static uint8_t  s_last_fmt = 0xFF;    // последний применённый log_format  
+static uint32_t s_last_dt_len = 0;    // длина таблицы устройств в шапке  
+      
+// Смена LOG_FORMAT или состава устройств меняет длину синтеза → инвалидировать.  
+// Вызывать в начале log_ring_synth_len()/log_ring_synth().      
+static void lr_check_fmt() {  
+  uint32_t dtl = board_devices_table_len();  
+  if (hw_cfg.log_format != s_last_fmt || dtl != s_last_dt_len) {  
+    s_last_fmt = hw_cfg.log_format;  
+    s_last_dt_len = dtl;  
+    s_synth_dirty = true;  
+  }  
+}  
   
 // ----------------------------------------------------------------------------  
 // CRC32 (та же полиномиальная таблица, что в flash_store.cpp)  
@@ -296,7 +301,7 @@ static uint32_t lr_rec_to_line(const LogRec* r, char* buf, uint32_t cap) {
     if (r->press_x10 == UINT16_MAX) {    
       snprintf(mm, sizeof(mm), "NA");    
     } else {    
-      uint32_t mm_x10 = ((uint32_t)r->press_x10 * 75006 + 5000) / 10000;    
+      uint32_t mm_x10 = ((uint32_t)r->press_x10 * 75006 + 50000) / 100000;
       char tmp[12];    
       dtostrf(mm_x10 / 10.0f, 0, 1, tmp);    
       snprintf(mm, sizeof(mm), "%s", tmp);    
@@ -342,13 +347,70 @@ static bool lr_kth_rec(uint32_t k, LogRec* out) {
   return false;    
 }    
   
-// Заголовок LOG.TXT по формату  
+// Заголовок LOG.TXT: плата/версия + конфигурация + легенда + шапка таблицы.  
+// Собирается в статический буфер; пересобирается при смене log_format  
+// (вызывается из lr_recalc_synth_len/log_ring_synth после lr_check_fmt).  
+static char s_hdr[1024];  
+  
 static const char* lr_header() {  
-  return (hw_cfg.log_format == 1)  
-    ? "+------------+----------+--------+--------+--------+---------+--------+\r\n"  
-      "| date       | time     | t_cpu  | t_rtc  | t_clim | mmHg    | humid  |\r\n"    
+  char* p = s_hdr;  
+  char* end = s_hdr + sizeof(s_hdr);  
+  int n;  
+  
+  // --- Блок 1: идентификация ---  
+  n = snprintf(p, end - p,  
+    "================================================================================\r\n"  
+    " %s  v%s  (%s)\r\n"  
+    " Meteo-beacon JTTY: climate log, ring buffer in Flash\r\n"  
+    "================================================================================\r\n"  
+    "\r\n",  
+    BCN_NAME, BCN_VER, BCN_DAT);  
+  if (n > 0) p += (n < end - p) ? n : (end - p - 1);  
+  
+  // --- Блок 2: подключённые устройства (та же таблица, что DEVICES.TBL) ---  
+  n = snprintf(p, end - p, " Devices:\r\n");  
+  if (n > 0) p += n;  
+  const uint8_t* dt = board_devices_table();  
+  uint32_t dt_len = board_devices_table_len();  
+  bool any = false;  
+  for (uint32_t i = 0; i + 4 < dt_len; i += 5) {   // записи по 5 байт: slot,pins,addr,...  
+    if (dt[i] == 0 && dt[i + 1] == 0 && dt[i + 2] == 0) continue;  
+    any = true;  
+    n = snprintf(p, end - p, "   slot %u: pins %u/%u  addr 0x%02X\r\n",  
+                 dt[i], dt[i + 1], dt[i + 2], dt[i + 3]);  
+    if (n > 0) p += (n < end - p) ? n : (end - p - 1);  
+  }  
+  if (!any) {  
+    n = snprintf(p, end - p, "   (none detected)\r\n");  
+    if (n > 0) p += n;  
+  }  
+  n = snprintf(p, end - p, "\r\n");  
+  if (n > 0) p += n;  
+  
+  // --- Блок 3: легенда столбцов + шапка таблицы ---  
+  if (hw_cfg.log_format == 1) {  
+    snprintf(p, end - p,  
+      " Columns: date,time - UTC sample time (DS3231)\r\n"  
+      "          t_cpu  - RP2040 internal sensor, C\r\n"  
+      "          t_rtc  - DS3231 die temperature, C\r\n"  
+      "          t_clim - climate sensor (AHT20/BMP280), C\r\n"  
+      "          mmHg   - pressure, mm Hg (stored as hPa x10)\r\n"  
+      "          humid  - relative humidity, %%\r\n"  
+      "          NA     - sensor absent / read error\r\n"  
+      "\r\n"  
+      " Climate log (%lu records):\r\n"  
       "+------------+----------+--------+--------+--------+---------+--------+\r\n"  
-    : "# date,time,t_cpu_c,t_rtc_c,t_clim_c,press_hpa,humid_pct\r\n";  
+      "| date       | time     | t_cpu  | t_rtc  | t_clim | mmHg    | humid  |\r\n"  
+      "+------------+----------+--------+--------+--------+---------+--------+\r\n",  
+      (unsigned long)s_count);  
+  } else {  
+    snprintf(p, end - p,  
+      " Columns: date,time - UTC; t_cpu/t_rtc/t_clim - C; press_hpa; humid_pct - %%\r\n"  
+      " NA = sensor absent / read error\r\n"  
+      "\r\n"  
+      "# date,time,t_cpu_c,t_rtc_c,t_clim_c,press_hpa,humid_pct\r\n");  
+  }  
+  return s_hdr;  
 }  
   
 // Точный размер синтеза: заголовок + сумма длин строк (пересчёт по dirty)  

@@ -185,13 +185,19 @@ static uint8_t* file_data_ptr(FmFileId id) {
 static void fm_load_files() {    
   uint32_t len;      
   
-  len = flash_store_read(FOBJ_SET, s_set, sizeof(s_set));    
-  if (len == 0) fm_default_set_txt(s_set, &len);    
-  fm_dir_set_size(FM_SET, len);      
-  
-  len = flash_store_read(FOBJ_TX, s_tx, sizeof(s_tx));    
-  if (len == 0) fm_default_tx_txt(s_tx, &len);    
-  fm_dir_set_size(FM_TX, len);      
+  len = flash_store_read(FOBJ_SET, s_set, sizeof(s_set));      
+  if (len == 0) fm_default_set_txt(s_set, &len);      
+  fm_dir_set_size(FM_SET, len);        
+  cfg_parse_set(s_set, len, &hw_cfg);   // применить сохранённый конфиг при boot:  
+                                        // LOG_FORMAT и др. влияют на synth_len  
+                                        // до первой энумерации (BUG: LOG.TXT  
+                                        // показывал CSV-размер при таблице)  
+    
+  len = flash_store_read(FOBJ_TX, s_tx, sizeof(s_tx));      
+  if (len == 0) fm_default_tx_txt(s_tx, &len);      
+  fm_dir_set_size(FM_TX, len);        
+  cfg_parse_tx(s_tx, len, &tx_cfg);     // расписание/частоты — сразу, не ждать  
+                                        // записи хоста  
   
   len = flash_store_read(FOBJ_DEVICES, s_devices, sizeof(s_devices));    
   if (len == 0) fm_default_devices(s_devices, &len);    
