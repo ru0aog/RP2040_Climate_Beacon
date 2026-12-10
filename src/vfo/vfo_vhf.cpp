@@ -84,9 +84,9 @@ static uint64_t vhf_base_mhz = 0;   // базовый тон сетки, мГц
 static uint64_t vhf_step_mhz = 0;   // шаг сетки, мГц  
   
 // Глобальные профили тактирования  
-VhfPllConfig vhf_pll_nominal   = { 133, 6, 2, 133000000ULL, (uint32_t)VREG_VOLTAGE_DEFAULT, false, 1 };  
-VhfPllConfig vhf_pll_overclock = { 69,  3, 2, 138004025ULL, (uint32_t)VREG_VOLTAGE_DEFAULT, false, 1 };  
-VhfPllConfig vhf_pll_ceiling   = { 95,  3, 1, 380011083ULL, (uint32_t)VREG_VOLTAGE_1_30,    true,  1 };  
+VhfPllConfig vhf_pll_nominal   = { 133, 6, 2, 1, 133000000ULL, (uint32_t)VREG_VOLTAGE_DEFAULT, false, 1 };    
+VhfPllConfig vhf_pll_overclock = { 69,  3, 2, 1, 138004025ULL, (uint32_t)VREG_VOLTAGE_DEFAULT, false, 1 };    
+VhfPllConfig vhf_pll_ceiling   = { 95,  3, 1, 1, 380011083ULL, (uint32_t)VREG_VOLTAGE_1_30,    true,  1 };    
   
 volatile bool vhf_clk_boosted = false;  
   
@@ -366,7 +366,7 @@ void vfo_vhf_clk_boost_enter(unsigned int target_freq_hz) {
         // Микропауза: Core 1 гарантированно увидит флаг и применит шаг    
         // БЕЗ перезапуска ядра.    
         busy_wait_us(10);    
-        if (vhf_engine == vfo_vhf_ENGINE_DITHER) vhf_running = true;    
+    // дизер-конвейер снят — vhf_running не взводим    
         return;    
     }    
   
@@ -1189,22 +1189,14 @@ bool vfo_vhf_init(uint8_t pin, uint32_t base_hz, double step_hz,
     Serial.printf("-------------------------------\n");  
 #endif  
   
-    // Пуск дизер-конвейера: loop1() на Core 1 крутит vhf_poll()        
-    if (vhf_engine == vfo_vhf_ENGINE_DITHER) {        
-        // Стартовый clkdiv — грубый делитель до первого тика дизера;  
-        // без него при незапущенном vhf_poll несущей нет вообще (clkdiv=0)  
-        vhf_pio->sm[vhf_sm].clkdiv =  
-            ((uint32_t)vhf_tones[0].pio_int << 16) |  
-            ((uint32_t)vhf_tones[0].pio_frac << 8);  
-        tone_changed = true;        
-        vhf_running = true;        
-    } else {        
-        // SIMPLE: одно ядро — пишем clkdiv напрямую    
-        uint32_t save = spin_lock_blocking(vhf_spin_lock);    
+    // Дизер-конвейер снят (vhf_poll убран из loop1): оба движка пишут    
+    // clkdiv напрямую. На нечистом узле несущая встанет на грубом    
+    // делителе int+frac8 — остаток dds_step не применяется.    
+    {    
         uint32_t div_q8 = (vhf_tones[0].pio_int << 8) | vhf_tones[0].pio_frac;    
-        spin_unlock(vhf_spin_lock, save);    
         vhf_pio->sm[vhf_sm].clkdiv = div_q8 << 8;    
     }    
+    vhf_running = false;   // конвейера нет — флаг не взводим    
     
     // ---- Диагностика подобранной конфигурации ----  
     // newlib-nano: %f и %llu не печатаются — только целые.  
@@ -1287,12 +1279,10 @@ void __not_in_flash_func(vfo_vhf_set_tone)(uint8_t tone_index) {
   
     current_active_tone = tone_index;  
   
-    // SIMPLE-режим без Core 1: пишем делитель сразу  
-    if (vhf_engine == vfo_vhf_ENGINE_SIMPLE) {  
-        uint32_t div_q8 = (vhf_tones[tone_index].pio_int << 8) |  
-                          vhf_tones[tone_index].pio_frac;  
-        vhf_pio->sm[vhf_sm].clkdiv = div_q8 << 8;  
-    }  
+    // Core 1 не участвует — делитель пишем сразу в любом режиме    
+    uint32_t div_q8 = (vhf_tones[tone_index].pio_int << 8) |    
+                      vhf_tones[tone_index].pio_frac;    
+    vhf_pio->sm[vhf_sm].clkdiv = div_q8 << 8;    
 }  
   
 /**  
@@ -1328,8 +1318,8 @@ void vfo_vhf_wait_us(uint32_t us) {
 double vfo_vhf_actual_hz(uint8_t tone_index) {  
     if (tone_index >= vhf_ntones) return 0.0;  
     VhfToneParams p = vhf_tones[tone_index];  
-    double div = (double)p.pio_int + (double)p.pio_frac / 256.0  
-               + (double)p.dds_step / 4294967296.0 / 256.0;  
+    // дизер снят: реальная частота = clk/(2·(int+frac/256)), остаток не применяется  
+    double div = (double)p.pio_int + (double)p.pio_frac / 256.0;  
     return (double)current_clk_sys_hz / (2.0 * div);  
 }  
   
@@ -1361,25 +1351,33 @@ VhfPlan vfo_vhf_calc(uint32_t freq_hz) {
     VhfMetricBreakdown brk;  
     vhf_pll_metric_verbose(p.pll.clk_sys_hz, target_mhz, &brk, &p.tone);  
   
-    // фактическая частота и ошибка  
-    double div = (double)p.tone.pio_int + (double)p.tone.pio_frac / 256.0  
-               + (double)p.tone.dds_step / 4294967296.0 / 256.0;  
-    double f_act = (double)p.pll.clk_sys_hz / (2.0 * div);  
-    p.err_mhz = (int32_t)lrint((f_act - (double)freq_hz) * 1000.0);    
-    p.clean   = (p.tone.pio_frac == 0 && p.tone.dds_step == 0);    
-    // clk_sys < 2·f → даже D=1 не вытянет несущую: скан уперся в лимит    
-    p.valid   = (p.pll.clk_sys_hz >= 2ULL * freq_hz);    
-    return p;    
+    // Реальная достижимая частота: дизер снят, dds_step НЕ применяется —  
+    // несущая встанет на грубом делителе int + frac/256.  
+    double div = (double)p.tone.pio_int + (double)p.tone.pio_frac / 256.0;  
+    double f_snap = (div > 0.0) ? (double)p.pll.clk_sys_hz / (2.0 * div) : 0.0;  
+    p.snap_hz = (uint32_t)lrint(f_snap);  
+    p.err_mhz = (int32_t)lrint((f_snap - (double)freq_hz) * 1000.0);  
+    p.clean   = (p.tone.pio_frac == 0 && p.tone.dds_step == 0);  
+    // clk_sys < 2·f → даже D=1 не вытянет несущую: скан уперся в лимит  
+    p.valid   = (p.pll.clk_sys_hz >= 2ULL * freq_hz);  
+    return p;  
 }  
   
 bool vfo_vhf_tune(uint8_t pin, uint32_t freq_hz) {  
     VhfPlan p = vfo_vhf_calc(freq_hz);  
     if (!p.valid) return false;  
-    // один тон, шаг 0; дизер нужен только если узел не чистый  
+    // Притяжка к ближайшей достижимой частоте: init встаёт на snap_hz,  
+    // чтобы таблица тонов и логи показывали реальную несущую.  
+    if (p.snap_hz != freq_hz) {  
+        Serial.printf("[VHF] притяжка: %lu Hz -> %lu Hz (err %+ld Hz)%s\n",  
+                      (unsigned long)freq_hz,  
+                      (unsigned long)p.snap_hz,  
+                      (long)(p.err_mhz / 1000),  
+                      p.clean ? "" : "  (!CLEAN)");  
+    }  
+    // один тон, шаг 0; дизер снят — всегда SIMPLE  
     vfo_vhf_clk_boost_arm();  
-    return vfo_vhf_init(pin, freq_hz, 0.0, 1,    
-                        p.clean ? vfo_vhf_ENGINE_SIMPLE : vfo_vhf_ENGINE_DITHER,    
-                        0);    
+    return vfo_vhf_init(pin, p.snap_hz, 0.0, 1, vfo_vhf_ENGINE_SIMPLE, 0);  
 }  
   
 void vfo_vhf_off(void) {  

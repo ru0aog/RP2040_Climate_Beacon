@@ -528,8 +528,10 @@ static void cmd_vhftune(const char* arg) {
   double f_act = (double)p.pll.clk_sys_hz /  
                  (2.0 * ((double)p.tone.pio_int + (double)p.tone.pio_frac / 256.0));  
   long err_mhz = lround((f_act - (double)f) * 1000.0);  
-  Serial.printf("  f_act=%ld Hz err=%ld mHz\r\n",    
-                (long)f_act, err_mhz);    
+  Serial.printf("  snap=%lu Hz err=%+ld mHz%s\r\n",    
+                (unsigned long)p.snap_hz,    
+                (long)p.err_mhz,    
+                (p.snap_hz != f) ? "  <- притяжка" : "");    
 }    
     
 // VHFON <freq_hz> — реальная несущая на pin_freq_out (30..150 МГц, CW).    

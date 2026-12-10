@@ -64,13 +64,14 @@ struct VhfToneParams {
 };      
     
 /* Результат расчёта частотного плана */    
-struct VhfPlan {    
-    VhfPllConfig  pll;    
-    VhfToneParams tone;    
-    int32_t  err_mhz;    
-    bool     clean;         // frac=0 && step=0 — чистый узел    
-    bool     valid;    
-};    
+struct VhfPlan {  
+    VhfPllConfig  pll;  
+    VhfToneParams tone;  
+    uint32_t snap_hz;    // ближайшая достижимая частота (без дизера), Гц  
+    int32_t  err_mhz;    // ошибка в мГц (snap_hz - f_target)  
+    bool     clean;      // frac=0 && step=0 — чистый узел  
+    bool     valid;  
+};  
     
 /* Калиброванная частота XOSC с учётом ppb-коррекции */      
 uint64_t vhf_calibrated_xosc_hz(void);      
