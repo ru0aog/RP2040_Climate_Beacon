@@ -54,8 +54,18 @@ static uint32_t s_count;          // число валидных записей 
 static uint32_t s_synth_len;      // кэш размера CSV  
 static bool     s_synth_dirty;    // кэш размера требует пересчёта  
   
-static LogRec   s_queue[LR_QUEUE_LEN];  
-static uint8_t  s_q_head, s_q_tail;   // кольцевая очередь RAM  
+static LogRec   s_queue[LR_QUEUE_LEN];    
+static uint8_t  s_q_head, s_q_tail;   // кольцевая очередь RAM    
+static uint8_t  s_last_fmt = 0xFF;    // последний применённый log_format    
+    
+// Смена LOG_FORMAT в SET.TXT меняет длину синтеза → инвалидировать кэш.    
+// Вызывать в начале log_ring_synth_len()/log_ring_synth().    
+static void lr_check_fmt() {    
+  if (hw_cfg.log_format != s_last_fmt) {    
+    s_last_fmt = hw_cfg.log_format;    
+    s_synth_dirty = true;    
+  }    
+}    
   
 // ----------------------------------------------------------------------------  
 // CRC32 (та же полиномиальная таблица, что в flash_store.cpp)  
@@ -344,13 +354,15 @@ static void lr_recalc_synth_len() {
   s_synth_dirty = false;  
 }  
   
-uint32_t log_ring_synth_len() {  
-  if (s_synth_dirty) lr_recalc_synth_len();  
-  return s_synth_len;  
-}  
-  
-uint32_t log_ring_synth(uint32_t offset, uint8_t* buf, uint32_t len) {  
-  if (s_synth_dirty) lr_recalc_synth_len();  
+uint32_t log_ring_synth_len() {    
+  lr_check_fmt();    
+  if (s_synth_dirty) lr_recalc_synth_len();    
+  return s_synth_len;    
+}    
+    
+uint32_t log_ring_synth(uint32_t offset, uint8_t* buf, uint32_t len) {    
+  lr_check_fmt();    
+  if (s_synth_dirty) lr_recalc_synth_len();    
   if (offset >= s_synth_len) return 0;  
   if (offset + len > s_synth_len) len = s_synth_len - offset;  
   
