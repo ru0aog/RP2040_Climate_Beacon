@@ -71,7 +71,7 @@ static uint8_t s_len = 0;
 static void cmd_help() {
   Serial.println(F("--- Команды ---"));
   Serial.println(F("HELP STATS SCAN DEVICES DEVTABLE FMTEST FMAP FMTABLE LOGDUMP"));  
-  Serial.println(F("LOGTEST [n] — записать n тестовых записей в кольцевой лог"));  
+  Serial.println(F("LOGTEST [n] [t0_x10] [step_min] — тест-записи (40 -50 2 = мороз)"));
   Serial.println(F("REENUM      — пере-энумерация USB-диска (обновить LOG.TXT у хоста)"));
   Serial.println(F("REPORT [нач кон] [порогx10] — статистика+эпизоды (ALL=всё, 300=30.0C)"));
   Serial.println(F("CLIMATE SCHED CAL EXTREME TXTEST REBOOT WIPEDEV"));
@@ -550,28 +550,33 @@ static const char* fmap_name(fmap_class_t c) {
     }    
 }    
 
-// LOGTEST [n] — записать n тестовых записей в кольцевой лог (по умолчанию 1).  
-// Для проверки: LOGTEST 130 — переход через границу сектора (erase-ahead);  
-// TXLOOP → LOGTEST 5 → TXSTOP — deferred-очередь во время передачи.  
-static void cmd_logtest(const char* arg) {  
-  uint32_t n = 1;  
-  if (arg && *arg) n = (uint32_t)strtoul(arg, nullptr, 10);  
-  if (n == 0) n = 1;  
-  if (n > 200) n = 200;   // защита от случайного "LOGTEST 99999"  
-  
-  uint32_t queued = 0, written = 0, failed = 0;  
-  for (uint32_t i = 0; i < n; i++) {  
-    bool ok = log_ring_append(  
-      (int16_t)(250 + i),          // t_cpu: 25.0+i — видно, что тестовые  
-      (int16_t)(240 + i),          // t_rtc  
-      (int16_t)(230 + i),          // t_clim  
-      (uint16_t)(10000 + i),       // press: 1000.0+i  
-      (uint16_t)(200 + i));        // humid: 20.0+i  
-    if (ok) {  
-      if (rt.is_transmitting) queued++; else written++;  
-    } else failed++;  
-    if ((i & 0x1F) == 0x1F) delay(1);   // не душить loop на больших n  
-  }  
+// LOGTEST [n] [t0_x10] [step_min] — тестовые записи в кольцевой лог.    
+//   LOGTEST 130        — как раньше: t=23.0+i/10, epoch=now (erase-ahead)    
+//   LOGTEST 40 -50 2   — 40 записей: t_clim от -5.0°C, epoch=now+i*2мин    
+//                        → эпизод "заморозков" для проверки REPORT    
+// TXLOOP → LOGTEST 5 → TXSTOP — deferred-очередь во время передачи.    
+static void cmd_logtest(const char* arg) {    
+  int n = 1, t0_x10 = 230, step_min = 0;    
+  if (arg && *arg) sscanf(arg, "%d %d %d", &n, &t0_x10, &step_min);    
+  if (n <= 0) n = 1;    
+  if (n > 200) n = 200;   // защита от случайного "LOGTEST 99999"    
+  if (step_min < 0) step_min = 0;    
+    
+  uint32_t ep0 = rtc_epoch();    
+  uint32_t queued = 0, written = 0, failed = 0;    
+  for (int i = 0; i < n; i++) {    
+    bool ok = log_ring_append_at(    
+      ep0 + (uint32_t)i * (uint32_t)step_min * 60UL,  // 0 → rtc_epoch() внутри    
+      (int16_t)(t0_x10 + 20 + i),    // t_cpu: t0+2.0+i — видно, что тестовые    
+      (int16_t)(t0_x10 + 10 + i),    // t_rtc: t0+1.0+i    
+      (int16_t)(t0_x10 + i),         // t_clim: t0+i — профиль эпизода    
+      (uint16_t)(10000 + i),         // press: 1000.0+i    
+      (uint16_t)(200 + i));          // humid: 20.0+i    
+    if (ok) {    
+      if (rt.is_transmitting) queued++; else written++;    
+    } else failed++;    
+    if ((i & 0x1F) == 0x1F) delay(1);   // не душить loop на больших n    
+  }    
   Serial.printf("LOGTEST: запрошено=%lu записано=%lu в_очередь=%lu ошибок=%lu\r\n",  
                 (unsigned long)n, (unsigned long)written,  
                 (unsigned long)queued, (unsigned long)failed);  

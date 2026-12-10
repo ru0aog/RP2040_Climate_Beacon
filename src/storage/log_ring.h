@@ -44,7 +44,13 @@ void log_ring_init();
 // log_ring_flush_deferred(). Возвращает false только если очередь переполнена.    
 bool log_ring_append(int16_t t_cpu_x10, int16_t t_rtc_x10, int16_t t_clim_x10,    
                      uint16_t press_x10, uint16_t humid_x10);    
-  
+
+// Вариант с явным epoch — для LOGTEST (синтетика с разнесённым временем).  
+// epoch=0 → подставляется rtc_epoch(), поведение как у log_ring_append.  
+bool log_ring_append_at(uint32_t epoch,  
+                        int16_t t_cpu_x10, int16_t t_rtc_x10, int16_t t_clim_x10,  
+                        uint16_t press_x10, uint16_t humid_x10);
+
 // Сбросить отложенные записи во Flash. Вызывать из st_idle() каждый цикл.  
 void log_ring_flush_deferred();  
   
@@ -65,6 +71,6 @@ uint32_t log_ring_seq_next(void);   // следующий seq (для диагн
 // Потоково по кольцу, RAM ~200 Б независимо от объёма.    
 void log_ring_report(uint32_t t0, uint32_t t1, int16_t thr_x10,    
                      void (*emit)(const char*));
-                     
+
 // Парсинг даты/времени в epoch (для REPORT и др.)  
 uint32_t lr_dt_to_epoch_pub(int y, int mo, int d, int h, int mi, int s);  

@@ -206,12 +206,19 @@ static bool lr_write_rec(const LogRec* rec) {
 // ----------------------------------------------------------------------------    
 // Публичный append: собрать LogRec, во Flash или в очередь    
 // ----------------------------------------------------------------------------    
-bool log_ring_append(int16_t t_cpu_x10, int16_t t_rtc_x10, int16_t t_clim_x10,    
-                     uint16_t press_x10, uint16_t humid_x10) {    
-  LogRec rec;    
-  memset(&rec, 0xFF, sizeof(rec));      // padding/reserved = 0xFF    
-  rec.seq        = s_next_seq;    
-  rec.epoch      = rtc_epoch();    
+bool log_ring_append(int16_t t_cpu_x10, int16_t t_rtc_x10, int16_t t_clim_x10,      
+                     uint16_t press_x10, uint16_t humid_x10) {      
+  return log_ring_append_at(0, t_cpu_x10, t_rtc_x10, t_clim_x10,  
+                            press_x10, humid_x10);  
+}  
+  
+bool log_ring_append_at(uint32_t epoch,  
+                        int16_t t_cpu_x10, int16_t t_rtc_x10, int16_t t_clim_x10,  
+                        uint16_t press_x10, uint16_t humid_x10) {  
+  LogRec rec;      
+  memset(&rec, 0xFF, sizeof(rec));      // padding/reserved = 0xFF      
+  rec.seq        = s_next_seq;      
+  rec.epoch      = epoch ? epoch : rtc_epoch();      
   rec.t_cpu_x10  = t_cpu_x10;    
   rec.t_rtc_x10  = t_rtc_x10;    
   rec.t_clim_x10 = t_clim_x10;    
