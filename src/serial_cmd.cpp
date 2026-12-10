@@ -127,19 +127,20 @@ static void cmd_fmtest() {
   cmd_fmtable();  
 }  
   
-static void cmd_logdump() {    
-  uint32_t n = log_ring_synth_len();    
-  Serial.printf("--- LOG.TXT (%lu байт, %lu записей) ---\r\n",    
-    (unsigned long)n, (unsigned long)log_ring_count());    
-  uint8_t buf[512];    
-  for (uint32_t off = 0; off < n; ) {    
-    uint32_t got = log_ring_synth(off, buf, sizeof(buf));    
-    if (!got) break;    
-    Serial.write(buf, got);    
-    off += got;    
-  }    
-  Serial.println();    
-}    
+static void cmd_logdump() {      
+  Serial.printf("--- LOG.TXT (%lu байт, %lu записей) ---\r\n",      
+    (unsigned long)log_ring_synth_len(), (unsigned long)log_ring_count());      
+  uint8_t buf[512];      
+  // synth_len читаем в условии цикла: если во время печати прошёл замер    
+  // (ST_MEASURE → log_ring_append), новая запись допечатается, а не обрежется    
+  for (uint32_t off = 0; off < log_ring_synth_len(); ) {      
+    uint32_t got = log_ring_synth(off, buf, sizeof(buf));      
+    if (!got) break;      
+    Serial.write(buf, got);      
+    off += got;      
+  }      
+  Serial.println();      
+}      
   
 static void cmd_climate() {  
   const ClimateStats* st = climate_stats();  

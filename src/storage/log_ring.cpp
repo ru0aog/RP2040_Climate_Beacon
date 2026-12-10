@@ -352,58 +352,68 @@ static bool lr_kth_rec(uint32_t k, LogRec* out) {
 // (вызывается из lr_recalc_synth_len/log_ring_synth после lr_check_fmt).  
 static char s_hdr[2048];   // шапка: баннер + устройства + легенда + заголовок таблицы    
     
-static const char* lr_header() {    
-  static const char* names[6] =  
-    {"Si5351", "DS3231", "BME/BMP", "AHT20", "AT24Cxx", "резерв"};  
-  
-  int n = snprintf(s_hdr, sizeof(s_hdr),  
-    "=======================================================================\r\n"  
-    " %s  v%s  (%s)\r\n"  
-    " Метео-маяк JTTY/RTTY: климатический лог, кольцевой буфер во Flash\r\n"  
-    "=======================================================================\r\n"  
-    "\r\n"  
-    " Подключённые устройства:\r\n",  
-    BCN_NAME, BCN_VER, BCN_DAT);  
-  
-  // DEVICES.TBL: 6 слотов по 5 байт [found, bus, sda, scl, addr]  
-  const uint8_t* dt = board_devices_table();  
-  uint32_t dlen = board_devices_table_len();  
-  uint8_t shown = 0;  
-  for (uint8_t i = 0; i < 6 && i * 5 + 5 <= dlen; i++) {  
-    const uint8_t* d = dt + i * 5;  
-    if (d[0] == 0) continue;   // слот пуст  
-    n += snprintf(s_hdr + n, sizeof(s_hdr) - n,  
-      "   %-8s  SDA=%-2u SCL=%-2u Wire%u  addr 0x%02X\r\n",  
-      names[i], d[2], d[3], d[1], d[4]);  
-    shown++;  
-  }  
-  if (!shown)  
-    n += snprintf(s_hdr + n, sizeof(s_hdr) - n, "   (нет)\r\n");  
-  
-  if (hw_cfg.log_format == 1) {  
-    snprintf(s_hdr + n, sizeof(s_hdr) - n,  
-      "\r\n"  
-      " Столбцы: дата, время - время выполенния замера (DS3231)\r\n"  
-      "          t_cpu  - встроенный датчик RP2040, C\r\n"  
-      "          t_rtc  - температура кристалла DS3231, C\r\n"  
-      "          t_clim - климатический датчик (AHT20/BMP280), C\r\n"  
-      "          mmHg   - давление, мм рт.ст. (хранится гПа x10)\r\n"  
-      "          humid  - относительная влажность, %%\r\n"  
-      "          NA     - датчик отсутствует / ошибка чтения\r\n"  
-      "\r\n"  
-      " Климатический лог (%lu записей):\r\n"  
-      "+------------+----------+--------+--------+--------+---------+--------+\r\n"  
-      "| дата       | время    | t_cpu  | t_rtc  | t_clim | mmHg    | humid  |\r\n"  
-      "+------------+----------+--------+--------+--------+---------+--------+\r\n",  
-      (unsigned long)s_count);  
-  } else {  
-    snprintf(s_hdr + n, sizeof(s_hdr) - n,  
-      "\r\n Климатический лог (%lu записей):\r\n"  
-      "# date,time,t_cpu_c,t_rtc_c,t_clim_c,press_hpa,humid_pct\r\n",  
-      (unsigned long)s_count);  
-  }  
-  return s_hdr;  
-}  
+// Безопасное дописывание в шапку: snprintf возвращает "сколько ХОТЕЛИ    
+// записать", а не "сколько записали" — при переполнении n убегал бы за    
+// sizeof(s_hdr) и следующий snprintf писал в чужую RAM (обрезка данных,    
+// перезапуски). Макрос клампит n к реально записанному.    
+#define HDR_APPEND(...) do { \
+    size_t rem_ = sizeof(s_hdr) - (size_t)n; \
+    int w_ = snprintf(s_hdr + n, rem_, __VA_ARGS__); \
+    if (w_ > 0) n += ((size_t)w_ < rem_) ? w_ : (int)rem_ - 1; \
+  } while (0)    
+    
+static const char* lr_header() {      
+  static const char* names[6] =    
+    {"Si5351", "DS3231", "BME/BMP", "AHT20", "AT24Cxx", "резерв"};    
+    
+  int n = 0;    
+  HDR_APPEND(    
+    "=======================================================================\r\n"    
+    " %s  v%s  (%s)\r\n"    
+    " Метео-маяк JTTY/RTTY: климатический лог, кольцевой буфер во Flash\r\n"    
+    "=======================================================================\r\n"    
+    "\r\n"    
+    " Подключённые устройства:\r\n",    
+    BCN_NAME, BCN_VER, BCN_DAT);    
+    
+  // DEVICES.TBL: 6 слотов по 5 байт [found, bus, sda, scl, addr]    
+  const uint8_t* dt = board_devices_table();    
+  uint32_t dlen = board_devices_table_len();    
+  uint8_t shown = 0;    
+  for (uint8_t i = 0; i < 6 && i * 5 + 5 <= dlen; i++) {    
+    const uint8_t* d = dt + i * 5;    
+    if (d[0] == 0) continue;   // слот пуст    
+    HDR_APPEND("   %-8s  SDA=%-2u SCL=%-2u Wire%u  addr 0x%02X\r\n",    
+               names[i], d[2], d[3], d[1], d[4]);    
+    shown++;    
+  }    
+  if (!shown)    
+    HDR_APPEND("   (нет)\r\n");    
+    
+  if (hw_cfg.log_format == 1) {    
+    HDR_APPEND(    
+      "\r\n"    
+      " Столбцы: дата, время - время выполнения замера (DS3231)\r\n"    
+      "          t_cpu  - встроенный датчик RP2040, C\r\n"    
+      "          t_rtc  - температура кристалла DS3231, C\r\n"    
+      "          t_clim - климатический датчик (AHT20/BMP280), C\r\n"    
+      "          mmHg   - давление, мм рт.ст. (хранится гПа x10)\r\n"    
+      "          humid  - относительная влажность, %%\r\n"    
+      "          NA     - датчик отсутствует / ошибка чтения\r\n"    
+      "\r\n"    
+      " Климатический лог (%lu записей):\r\n"    
+      "+------------+----------+--------+--------+--------+---------+--------+\r\n"    
+      "| дата       | время    | t_cpu  | t_rtc  | t_clim | mmHg    | humid  |\r\n"    
+      "+------------+----------+--------+--------+--------+---------+--------+\r\n",    
+      (unsigned long)s_count);    
+  } else {    
+    HDR_APPEND(    
+      "\r\n Климатический лог (%lu записей):\r\n"    
+      "# date,time,t_cpu_c,t_rtc_c,t_clim_c,press_hpa,humid_pct\r\n",    
+      (unsigned long)s_count);    
+  }    
+  return s_hdr;    
+}    
   
 // Точный размер синтеза: заголовок + сумма длин строк (пересчёт по dirty)  
 static void lr_recalc_synth_len() {  
