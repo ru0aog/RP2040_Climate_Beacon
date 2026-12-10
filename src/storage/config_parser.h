@@ -36,6 +36,7 @@ struct HwConfig {
   bool    led_enable;         // светодиод разрешён        [LED_ENABLE]  
   int32_t xosc_corr_ppb;      // коррекция кварца, ppb     [XOSC_PPB]  
   uint8_t clim_sample_min;    // интервал климат-замера    [CLIM_SAMPLE_MIN]  
+  uint8_t log_format;         // формат LOG.TXT: 0=CSV, 1=таблица [LOG_FORMAT]  
 };  
   
 // ----------------------------------------------------------------------------  

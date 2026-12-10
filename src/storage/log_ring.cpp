@@ -24,7 +24,8 @@
 #include "../rtc.h"               // rtc_epoch, rtc_temperature_x10  
 #include "../beacon_state.h"      // rt.is_transmitting  
 #include "../diagnostics.h"       // diag_event  
-#include "../trx/core_sync.h"     // core_sync_park_core1  
+#include "../trx/core_sync.h"     // core_sync_park_core1
+#include "config_parser.h"        // hw_cfg.log_format
 #include <hardware/flash.h>       // flash_range_erase/program, FLASH_PAGE_SIZE  
 #include <hardware/sync.h>        // save_and_disable_interrupts  
 #include <string.h>  
@@ -245,10 +246,12 @@ static void lr_fmt_x10(char* out, size_t n, int32_t v_x10, bool neg_na) {
   snprintf(out, n, "%s", tmp);  
 }  
   
-// Дата/время из epoch; 0 или нефизичное → "NA"  
-static void lr_fmt_epoch(char* out, size_t n, uint32_t epoch) {  
+// Дата и время из epoch в два буфера; 0 или нефизичное → "NA"  
+static void lr_fmt_epoch(char* d_out, size_t dn, char* t_out, size_t tn,  
+                         uint32_t epoch) {  
   if (epoch < 1704067200UL || epoch > 4102444800UL) {  // 2024..2100  
-    snprintf(out, n, "NA,NA");  
+    snprintf(d_out, dn, "NA");  
+    snprintf(t_out, tn, "NA");  
     return;  
   }  
   uint32_t days = epoch / 86400, rem = epoch % 86400;  
@@ -262,21 +265,28 @@ static void lr_fmt_epoch(char* out, size_t n, uint32_t epoch) {
   uint8_t mo = 0;  
   uint8_t dim = ((y % 4 == 0 && y % 100 != 0) || y % 400 == 0) ? 29 : 28;  
   while (days >= (mo == 1 ? dim : md[mo])) { days -= (mo == 1 ? dim : md[mo]); mo++; }  
-  snprintf(out, n, "%04u-%02u-%02u,%02u:%02u:%02u",  
-           y, mo + 1, (uint8_t)days + 1,  
+  snprintf(d_out, dn, "%04u-%02u-%02u", y, mo + 1, (uint8_t)days + 1);  
+  snprintf(t_out, tn, "%02u:%02u:%02u",  
            (uint8_t)(rem / 3600), (uint8_t)((rem % 3600) / 60), (uint8_t)(rem % 60));  
 }  
   
-// Одна CSV-строка записи в buf. Возвращает длину.  
-static uint32_t lr_rec_to_csv(const LogRec* r, char* buf, uint32_t cap) {  
-  char dt[24], tc[12], tr[12], tl[12], pr[12], hu[12];  
-  lr_fmt_epoch(dt, sizeof(dt), r->epoch);  
+// Одна строка записи в buf: CSV или таблица по hw_cfg.log_format.  
+static uint32_t lr_rec_to_line(const LogRec* r, char* buf, uint32_t cap) {  
+  char dt[12], tm[10], tc[12], tr[12], tl[12], pr[12], hu[12];  
+  lr_fmt_epoch(dt, sizeof(dt), tm, sizeof(tm), r->epoch);  
   lr_fmt_x10(tc, sizeof(tc), r->t_cpu_x10,  true);  
   lr_fmt_x10(tr, sizeof(tr), r->t_rtc_x10,  true);  
   lr_fmt_x10(tl, sizeof(tl), r->t_clim_x10, true);  
   lr_fmt_x10(pr, sizeof(pr), r->press_x10,  true);  
   lr_fmt_x10(hu, sizeof(hu), r->humid_x10,  true);  
-  int n = snprintf(buf, cap, "%s,%s,%s,%s,%s,%s\r\n", dt, tc, tr, tl, pr, hu);  
+  int n;  
+  if (hw_cfg.log_format == 1) {  
+    n = snprintf(buf, cap, "| %-10s | %-8s | %6s | %6s | %6s | %7s | %6s |\r\n",  
+                 dt, tm, tc, tr, tl, pr, hu);  
+  } else {  
+    n = snprintf(buf, cap, "%s,%s,%s,%s,%s,%s,%s\r\n",  
+                 dt, tm, tc, tr, tl, pr, hu);  
+  }  
   return (n > 0) ? (uint32_t)n : 0;  
 }  
   
@@ -312,17 +322,24 @@ static bool lr_kth_rec(uint32_t k, LogRec* out) {
   return false;    
 }    
   
+// Заголовок LOG.TXT по формату  
+static const char* lr_header() {  
+  return (hw_cfg.log_format == 1)  
+    ? "+------------+----------+--------+--------+--------+---------+--------+\r\n"  
+      "| date       | time     | t_cpu  | t_rtc  | t_clim | press   | humid  |\r\n"  
+      "+------------+----------+--------+--------+--------+---------+--------+\r\n"  
+    : "# date,time,t_cpu_c,t_rtc_c,t_clim_c,press_hpa,humid_pct\r\n";  
+}  
+  
 // Точный размер синтеза: заголовок + сумма длин строк (пересчёт по dirty)  
 static void lr_recalc_synth_len() {  
-  uint32_t len = 0;  
+  uint32_t len = strlen(lr_header());  
   char line[96];  
-  len = snprintf(line, sizeof(line),  
-                 "# date,time,t_cpu_c,t_rtc_c,t_clim_c,press_hpa,humid_pct\r\n");  
   LogRec r;  
-  for (uint32_t i = 0; i < s_count; i++) {    
-    if (!lr_kth_rec(i, &r)) continue;    
-    len += lr_rec_to_csv(&r, line, sizeof(line));    
-  }    
+  for (uint32_t i = 0; i < s_count; i++) {  
+    if (!lr_kth_rec(i, &r)) continue;  
+    len += lr_rec_to_line(&r, line, sizeof(line));  
+  }  
   s_synth_len = len;  
   s_synth_dirty = false;  
 }  
@@ -338,7 +355,7 @@ uint32_t log_ring_synth(uint32_t offset, uint8_t* buf, uint32_t len) {
   if (offset + len > s_synth_len) len = s_synth_len - offset;  
   
   // Потоковая сборка: генерируем строки и копируем пересечение с [offset, +len)  
-  const char* hdr = "# date,time,t_cpu_c,t_rtc_c,t_clim_c,press_hpa,humid_pct\r\n";  
+  const char* hdr = lr_header();  
   uint32_t pos = 0, copied = 0;  
   uint32_t hdr_len = strlen(hdr);  
   if (offset < hdr_len) {  
@@ -353,7 +370,7 @@ uint32_t log_ring_synth(uint32_t offset, uint8_t* buf, uint32_t len) {
   LogRec r;  
   for (uint32_t i = 0; i < s_count && copied < len; i++) {    
     if (!lr_kth_rec(i, &r)) continue;    
-    uint32_t llen = lr_rec_to_csv(&r, line, sizeof(line));  
+    uint32_t llen = lr_rec_to_line(&r, line, sizeof(line));
     if (offset + copied < pos + llen) {  
       uint32_t start = (offset + copied > pos) ? (offset + copied - pos) : 0;  
       uint32_t n = llen - start;  
