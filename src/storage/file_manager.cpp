@@ -78,9 +78,9 @@ static uint8_t  s_devices[FM_DEVICES_CLUSTERS * FM_SECTOR_SIZE];
   
 static Adafruit_USBD_MSC usb_msc;    
 static bool     s_ready = false;    
-static uint32_t s_vid = 0x20261209;   // bump при смене геометрии — иначе Windows кэширует    
-static bool     s_reenum_pending = false;  // размер LOG изменился → medium-changed    
-static bool     s_log_hdr_pending = false; // пустой лог → дописать заголовок после boot  
+static uint32_t s_vid = 0x20261209;   // bump при смене геометрии — иначе Windows кэширует
+static bool     s_media_changed  = false;  // размер LOG изменился → medium-changed
+static bool     s_reenum_pending = false;  // команда REENUM → полный detach/attach
 
 // Флаги активности ПК (extern в file_manager.h)    
 volatile bool     pc_file_written = false;      // SET/TX изменены → стоп TX + парсер    
@@ -92,7 +92,6 @@ extern void           fm_default_set_txt(uint8_t* buf, uint32_t* out_len);
 extern void           fm_default_tx_txt(uint8_t* buf, uint32_t* out_len);    
 extern void           fm_default_readme_txt(uint8_t* buf, uint32_t* out_len);    
 extern void           fm_default_devices(uint8_t* buf, uint32_t* out_len);    
-extern void           fm_default_log(uint8_t* buf, uint32_t* out_len);    
 extern const uint8_t* fm_readme_data(uint32_t* len);    
 extern bool           cfg_parse_set(const uint8_t* data, uint32_t len, HwConfig* hw);    
 extern bool           cfg_parse_tx (const uint8_t* data, uint32_t len, TxConfig* tx);    
@@ -390,27 +389,39 @@ void fm_msc_register() {
     
 // Периодика из loop(): дебаунс записи хоста → парсер + FREQ_CONFIG      
 void fm_update() {      
-  // Размер LOG.TXT = длина синтеза кольца; изменился → обновить каталог        
-  // и сообщить хосту medium-changed (он держит старый dir в кэше).      
-  {    
-    uint32_t llen = log_ring_synth_len();    
-    if (llen > s_files[FM_LOG].max_size) llen = s_files[FM_LOG].max_size;    
-    if (llen != fm_file_size(FM_LOG)) {    
-      fm_dir_set_size(FM_LOG, llen);    
-      s_reenum_pending = true;    
-    }    
-  }    
-  
-  // Смена размера LOG.TXT → medium-changed: NOT READY на один опрос,    
-  // затем READY. Хост получает UNIT ATTENTION и перечитывает dir/FAT —    
-  // без detach/attach, поэтому CDC (COM-порт) не падает.    
-  if (s_reenum_pending && !pc_file_written &&      
-      (uint32_t)(millis() - last_msc_write_time) > 2000) {      
-    s_reenum_pending = false;      
-    usb_msc.setUnitReady(false);   // следующий TEST UNIT READY → NOT READY    
-    delay(50);                     // дать хосту успеть опросить    
-    usb_msc.setUnitReady(true);    // READY → sense "medium changed"    
-  }    
+  // Размер LOG.TXT = длина синтеза кольца; изменился → обновить каталог          
+  // и сообщить хосту medium-changed (он держит старый dir в кэше).        
+  {      
+    uint32_t llen = log_ring_synth_len();      
+    if (llen > s_files[FM_LOG].max_size) llen = s_files[FM_LOG].max_size;      
+    if (llen != fm_file_size(FM_LOG)) {      
+      fm_dir_set_size(FM_LOG, llen);      
+      s_media_changed = true;      
+    }      
+  }      
+    
+  // Смена размера LOG.TXT → medium-changed: NOT READY на один опрос,      
+  // затем READY. Хост получает UNIT ATTENTION и перечитывает dir/FAT —      
+  // без detach/attach, поэтому CDC (COM-порт) не падает.      
+  if (s_media_changed && !pc_file_written &&        
+      (uint32_t)(millis() - last_msc_write_time) > 2000) {        
+    s_media_changed = false;        
+    usb_msc.setUnitReady(false);   // следующий TEST UNIT READY → NOT READY      
+    delay(50);                     // дать хосту успеть опросить      
+    usb_msc.setUnitReady(true);    // READY → sense "medium changed"      
+  }      
+    
+  // Команда REENUM: полный detach/attach — сбрасывает кэш Windows,      
+  // COM-порт падает на ~1 с. Та же защита от записи хоста.      
+  if (s_reenum_pending && !pc_file_written &&        
+      (uint32_t)(millis() - last_msc_write_time) > 2000) {        
+    s_reenum_pending = false;        
+    if (TinyUSBDevice.mounted()) {      
+      TinyUSBDevice.detach();      
+      delay(100);      
+      TinyUSBDevice.attach();      
+    }      
+  }      
   
   if (!pc_file_written) return;      
   if ((uint32_t)(millis() - last_msc_write_time) < 1000) return;  // покой 1 с      
