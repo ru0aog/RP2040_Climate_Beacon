@@ -287,13 +287,23 @@ static uint32_t lr_rec_to_line(const LogRec* r, char* buf, uint32_t cap) {
   lr_fmt_x10(tc, sizeof(tc), r->t_cpu_x10,  true);  
   lr_fmt_x10(tr, sizeof(tr), r->t_rtc_x10,  true);  
   lr_fmt_x10(tl, sizeof(tl), r->t_clim_x10, true);  
-  lr_fmt_x10(pr, sizeof(pr), r->press_x10,  true);  
-  lr_fmt_x10(hu, sizeof(hu), r->humid_x10,  true);  
-  int n;  
-  if (hw_cfg.log_format == 1) {  
-    n = snprintf(buf, cap, "| %-10s | %-8s | %6s | %6s | %6s | %7s | %6s |\r\n",  
-                 dt, tm, tc, tr, tl, pr, hu);  
-  } else {  
+  lr_fmt_x10(pr, sizeof(pr), r->press_x10,  true);    
+  lr_fmt_x10(hu, sizeof(hu), r->humid_x10,  true);    
+  int n;    
+  if (hw_cfg.log_format == 1) {    
+    // Таблица — человеческий вид: давление в мм рт.ст. (гПа × 0.750062)    
+    char mm[12];    
+    if (r->press_x10 == UINT16_MAX) {    
+      snprintf(mm, sizeof(mm), "NA");    
+    } else {    
+      uint32_t mm_x10 = ((uint32_t)r->press_x10 * 75006 + 5000) / 10000;    
+      char tmp[12];    
+      dtostrf(mm_x10 / 10.0f, 0, 1, tmp);    
+      snprintf(mm, sizeof(mm), "%s", tmp);    
+    }    
+    n = snprintf(buf, cap, "| %-10s | %-8s | %6s | %6s | %6s | %7s | %6s |\r\n",    
+                 dt, tm, tc, tr, tl, mm, hu);    
+  } else {    
     n = snprintf(buf, cap, "%s,%s,%s,%s,%s,%s,%s\r\n",  
                  dt, tm, tc, tr, tl, pr, hu);  
   }  
@@ -336,7 +346,7 @@ static bool lr_kth_rec(uint32_t k, LogRec* out) {
 static const char* lr_header() {  
   return (hw_cfg.log_format == 1)  
     ? "+------------+----------+--------+--------+--------+---------+--------+\r\n"  
-      "| date       | time     | t_cpu  | t_rtc  | t_clim | press   | humid  |\r\n"  
+      "| date       | time     | t_cpu  | t_rtc  | t_clim | mmHg    | humid  |\r\n"    
       "+------------+----------+--------+--------+--------+---------+--------+\r\n"  
     : "# date,time,t_cpu_c,t_rtc_c,t_clim_c,press_hpa,humid_pct\r\n";  
 }  
