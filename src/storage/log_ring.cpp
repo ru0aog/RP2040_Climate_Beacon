@@ -350,65 +350,57 @@ static bool lr_kth_rec(uint32_t k, LogRec* out) {
 // Заголовок LOG.TXT: плата/версия + конфигурация + легенда + шапка таблицы.  
 // Собирается в статический буфер; пересобирается при смене log_format  
 // (вызывается из lr_recalc_synth_len/log_ring_synth после lr_check_fmt).  
-static char s_hdr[1024];  
+static char s_hdr[2048];   // шапка: баннер + устройства + легенда + заголовок таблицы    
+    
+static const char* lr_header() {    
+  static const char* names[6] =  
+    {"Si5351", "DS3231", "BME/BMP", "AHT20", "AT24Cxx", "резерв"};  
   
-static const char* lr_header() {  
-  char* p = s_hdr;  
-  char* end = s_hdr + sizeof(s_hdr);  
-  int n;  
-  
-  // --- Блок 1: идентификация ---  
-  n = snprintf(p, end - p,  
-    "================================================================================\r\n"  
+  int n = snprintf(s_hdr, sizeof(s_hdr),  
+    "=======================================================================\r\n"  
     " %s  v%s  (%s)\r\n"  
-    " Meteo-beacon JTTY: climate log, ring buffer in Flash\r\n"  
-    "================================================================================\r\n"  
-    "\r\n",  
+    " Метео-маяк JTTY/RTTY: климатический лог, кольцевой буфер во Flash\r\n"  
+    "=======================================================================\r\n"  
+    "\r\n"  
+    " Подключённые устройства:\r\n",  
     BCN_NAME, BCN_VER, BCN_DAT);  
-  if (n > 0) p += (n < end - p) ? n : (end - p - 1);  
   
-  // --- Блок 2: подключённые устройства (та же таблица, что DEVICES.TBL) ---  
-  n = snprintf(p, end - p, " Devices:\r\n");  
-  if (n > 0) p += n;  
+  // DEVICES.TBL: 6 слотов по 5 байт [found, bus, sda, scl, addr]  
   const uint8_t* dt = board_devices_table();  
-  uint32_t dt_len = board_devices_table_len();  
-  bool any = false;  
-  for (uint32_t i = 0; i + 4 < dt_len; i += 5) {   // записи по 5 байт: slot,pins,addr,...  
-    if (dt[i] == 0 && dt[i + 1] == 0 && dt[i + 2] == 0) continue;  
-    any = true;  
-    n = snprintf(p, end - p, "   slot %u: pins %u/%u  addr 0x%02X\r\n",  
-                 dt[i], dt[i + 1], dt[i + 2], dt[i + 3]);  
-    if (n > 0) p += (n < end - p) ? n : (end - p - 1);  
+  uint32_t dlen = board_devices_table_len();  
+  uint8_t shown = 0;  
+  for (uint8_t i = 0; i < 6 && i * 5 + 5 <= dlen; i++) {  
+    const uint8_t* d = dt + i * 5;  
+    if (d[0] == 0) continue;   // слот пуст  
+    n += snprintf(s_hdr + n, sizeof(s_hdr) - n,  
+      "   %-8s  SDA=%-2u SCL=%-2u Wire%u  addr 0x%02X\r\n",  
+      names[i], d[2], d[3], d[1], d[4]);  
+    shown++;  
   }  
-  if (!any) {  
-    n = snprintf(p, end - p, "   (none detected)\r\n");  
-    if (n > 0) p += n;  
-  }  
-  n = snprintf(p, end - p, "\r\n");  
-  if (n > 0) p += n;  
+  if (!shown)  
+    n += snprintf(s_hdr + n, sizeof(s_hdr) - n, "   (нет)\r\n");  
   
-  // --- Блок 3: легенда столбцов + шапка таблицы ---  
   if (hw_cfg.log_format == 1) {  
-    snprintf(p, end - p,  
-      " Columns: date,time - UTC sample time (DS3231)\r\n"  
-      "          t_cpu  - RP2040 internal sensor, C\r\n"  
-      "          t_rtc  - DS3231 die temperature, C\r\n"  
-      "          t_clim - climate sensor (AHT20/BMP280), C\r\n"  
-      "          mmHg   - pressure, mm Hg (stored as hPa x10)\r\n"  
-      "          humid  - relative humidity, %%\r\n"  
-      "          NA     - sensor absent / read error\r\n"  
+    snprintf(s_hdr + n, sizeof(s_hdr) - n,  
       "\r\n"  
-      " Climate log (%lu records):\r\n"  
+      " Столбцы: дата, время - время выполенния замера (DS3231)\r\n"  
+      "          t_cpu  - встроенный датчик RP2040, C\r\n"  
+      "          t_rtc  - температура кристалла DS3231, C\r\n"  
+      "          t_clim - климатический датчик (AHT20/BMP280), C\r\n"  
+      "          mmHg   - давление, мм рт.ст. (хранится гПа x10)\r\n"  
+      "          humid  - относительная влажность, %%\r\n"  
+      "          NA     - датчик отсутствует / ошибка чтения\r\n"  
+      "\r\n"  
+      " Климатический лог (%lu записей):\r\n"  
       "+------------+----------+--------+--------+--------+---------+--------+\r\n"  
-      "| date       | time     | t_cpu  | t_rtc  | t_clim | mmHg    | humid  |\r\n"  
+      "| дата       | время    | t_cpu  | t_rtc  | t_clim | mmHg    | humid  |\r\n"  
       "+------------+----------+--------+--------+--------+---------+--------+\r\n",  
       (unsigned long)s_count);  
   } else {  
-    snprintf(p, end - p,  
-      " Columns: date,time - UTC; t_cpu/t_rtc/t_clim - C; press_hpa; humid_pct - %%\r\n"  
-      " NA = sensor absent / read error\r\n"  
-      "\r\n"  
-      "# date,time,t_cpu_c,t_rtc_c,t_clim_c,press_hpa,humid_pct\r\n");  
+    snprintf(s_hdr + n, sizeof(s_hdr) - n,  
+      "\r\n Климатический лог (%lu записей):\r\n"  
+      "# date,time,t_cpu_c,t_rtc_c,t_clim_c,press_hpa,humid_pct\r\n",  
+      (unsigned long)s_count);  
   }  
   return s_hdr;  
 }  
