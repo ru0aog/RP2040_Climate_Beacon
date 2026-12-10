@@ -996,9 +996,10 @@ VhfPllConfig vfo_vhf_find_optimal_pll(unsigned int target_frequency_hz, uint64_t
                         uint64_t m = vhf_pll_metric_verbose(clk_eff, target_mhz, &brk, &test);  
                         if (test.pio_int < 1) continue;  
   
-                        // штраф за дробный делитель: джиттер ~frac/256 периода  
-                        uint64_t frac_pen = ((d_q8 & 0xFFu) != 0) ? (1ULL << 34) : 0;  
-                        uint64_t arb = m + frac_pen;  
+                        // штраф за дробный делитель — только тай-брейкер при равной    
+                        // ошибке (~эквивалент 1 кГц), иначе проход 2 никогда не выиграет    
+                        uint64_t frac_pen = ((d_q8 & 0xFFu) != 0) ? 1000000ULL : 0;    
+                        uint64_t arb = m + frac_pen;    
                         if (test.pio_frac == 0u && test.dds_step != 0u)  
                             arb += (1ULL << 42);  
   
