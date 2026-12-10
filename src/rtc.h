@@ -57,8 +57,16 @@ bool rtc_set_datetime(uint16_t year, uint8_t mon, uint8_t day,
 // Сброс OSF у DS3231 после установки времени.    
 bool rtc_clear_osf(void);    
   
-// Минуты от полуночи — для планировщика.  
-uint16_t rtc_minute_of_day();  
+// Минуты от полуночи — для планировщика.    
+uint16_t rtc_minute_of_day();    
+    
+// Unix time (секунды от 1970-01-01) — для LogRec.epoch кольцевого лога.    
+// 0 — RTC недоступен или время невалидно.    
+uint32_t rtc_epoch();    
+    
+// Температура DS3231 (регистры 0x11/0x12), °C×10.    
+// INT16_MIN — чип не DS3231 / шина занята / ошибка чтения.    
+int16_t rtc_temperature_x10();    
   
 // Текущий статус (копия в rt при init; обновляется rtc_poll()).  
 const RtcStatus* rtc_status();  

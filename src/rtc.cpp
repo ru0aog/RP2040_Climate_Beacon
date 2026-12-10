@@ -331,3 +331,46 @@ void rtc_poll() {
     diag_event(EV_RECOVERY_OK, 0);  
   }  
 }  
+
+// ----------------------------------------------------------------------------    
+// Unix time — для LogRec.epoch кольцевого лога    
+// ----------------------------------------------------------------------------    
+uint32_t rtc_epoch() {    
+  uint16_t y; uint8_t mo, d, h, mi, se, wd;    
+  if (!rtc_get_datetime(&y, &mo, &d, &h, &mi, &se, &wd)) return 0;    
+  if (!rtc_plausible(y, mo, d)) return 0;    
+    
+  // Дни от epoch: полные годы + полные месяцы + дни    
+  static const uint8_t mdays[12] = {31,28,31,30,31,30,31,31,30,31,30,31};    
+  uint32_t days = 0;    
+  for (uint16_t yy = 1970; yy < y; yy++)    
+    days += 365 + ((yy % 4 == 0 && (yy % 100 != 0 || yy % 400 == 0)) ? 1 : 0);    
+  for (uint8_t m = 1; m < mo; m++) {    
+    days += mdays[m - 1];    
+    if (m == 2 && (y % 4 == 0 && (y % 100 != 0 || y % 400 == 0))) days++;    
+  }    
+  days += d - 1;    
+  return days * 86400UL + (uint32_t)h * 3600 + (uint32_t)mi * 60 + se;    
+}    
+    
+// ----------------------------------------------------------------------------    
+// Температура DS3231: 0x11 = целая часть (signed), 0x12 старшие 2 бита =    
+// дробная (0.25°C шаг). Возврат °C×10; INT16_MIN при недоступности.    
+// ----------------------------------------------------------------------------    
+int16_t rtc_temperature_x10() {    
+  if (s_st.type != RTC_DS3231 || !s_wire || !s_st.responding) return INT16_MIN;    
+  if (beacon_i2c_busy()) return INT16_MIN;    
+    
+  rtc_bus_restart();    
+  s_wire->beginTransmission(s_addr);    
+  s_wire->write(0x11);    
+  if (s_wire->endTransmission() != 0) return INT16_MIN;    
+  if (s_wire->requestFrom(s_addr, (uint8_t)2) != 2) return INT16_MIN;    
+    
+  int8_t  hi = (int8_t)s_wire->read();          // знаковая целая часть    
+  uint8_t lo = s_wire->read();                  // биты 7..6 = четверти градуса    
+  // °C×10 = hi*10 + (lo>>6)*25/10 → hi*10 + (lo>>6)*2.5;    
+  // точнее: четверть = 0.25°C = 2.5 ед. ×10 — округляем до целых    
+  int16_t frac = (int16_t)((lo >> 6) * 25);     // 0/25/50/75 → ×0.1°C    
+  return (int16_t)(hi * 10 + (frac + 5) / 10);  // округление до 0.1°C    
+}    

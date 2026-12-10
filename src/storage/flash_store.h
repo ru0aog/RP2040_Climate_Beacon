@@ -43,8 +43,8 @@ enum FlashReq : uint8_t {
   FREQ_CONFIG,        // записать SET.TXT + TX.TXT (новое поколение каждого)        
   FREQ_PASSPORT,      // записать аппаратный паспорт      
   FREQ_DEVICES        // записать таблицу устройств    
-  // FREQ_LOG удалён: лог пишется напрямую через flash_log_append(),    
-  // без очереди — append-only окно не требует транзакционности    
+  // FREQ_LOG удалён: лог пишется через log_ring_append() —    
+  // кольцевое окно, без очереди и слотов    
 };      
   
 // ----------------------------------------------------------------------------  
@@ -83,13 +83,9 @@ bool flash_store_write(FlashObjType t, const uint8_t* data, uint32_t len);
 const HwPassport* flash_store_passport();  
 void flash_store_update_passport(const HwPassport* p); // ставит FREQ_PASSPORT  
 
-// Лог — append-only окно 512 КБ во Flash (FS_LOG_FLASH_OFF).  
-// Длина восстанавливается сканом окна в flash_store_init.  
-const uint8_t* flash_store_log_data();              // XIP-указатель на данные  
-uint32_t       flash_store_log_len();  
-uint32_t       flash_store_log_capacity();          // ёмкость окна, байт  
-bool           flash_log_append(const uint8_t* data, uint32_t len);  // дописать (wrap → clear)  
-bool           flash_log_clear();                   // стереть окно + заголовок  
+// Лог-окно (FS_LOG_FLASH_OFF, 512 КБ) обслуживает log_ring —    
+// кольцевой бинарный лог. Прямой доступ отсюда удалён:    
+// чтение/запись только через log_ring.h API.    
 
 // ----------------------------------------------------------------------------    
 // Геометрия Flash    
@@ -100,5 +96,7 @@ bool           flash_log_clear();                   // стереть окно +
   
 // Окно лога: 512 КБ непосредственно перед слотами flash_store    
 #define FS_LOG_FLASH_LEN   (512u * 1024u)                    // 512 КБ → лог ≤ ~500 КБ    
-#define FS_LOG_FLASH_OFF   (PICO_FLASH_SIZE_BYTES - FS_STORE_BYTES - FS_LOG_FLASH_LEN)    
-#define FS_LOG_MAGIC       0x4C4F4731u   // "LOG1" — маркер валидного окна    
+#define FS_LOG_FLASH_OFF   (PICO_FLASH_SIZE_BYTES - FS_STORE_BYTES - FS_LOG_FLASH_LEN)
+
+// FS_LOG_MAGIC удалён: кольцевой лог не использует заголовок окна —    
+// валидность каждой записи определяется её собственным CRC32.    

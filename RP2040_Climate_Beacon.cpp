@@ -29,6 +29,7 @@
 #include "src/storage/flash_store.h"  
 #include "src/storage/file_manager.h"  
 #include "src/storage/config_parser.h"
+#include "src/storage/log_ring.h"      // кольцевой лог LOG.TXT
 #include "src/trx/core_sync.h"
 #include "src/vfo/vfo_iface.h"  
 #include "src/vfo/vfo.h"
@@ -89,12 +90,8 @@ static void st_idle() {
     beacon_set_state(ST_TX_PREPARE);    
     return;    
   }    
-  // 2. Суточный сброс климата    
-  if (climate_flush_due()) {    
-    s_idle_enter_ms = 0;  
-    beacon_set_state(ST_LOG_FLUSH);    
-    return;    
-  }    
+  // 2. Отложенные записи лога (накопились во время TX)      
+  log_ring_flush_deferred();      
   // 3. Климатический замер    
   if (climate_sample_due()) {    
     s_idle_enter_ms = 0;  
@@ -123,10 +120,11 @@ static void st_measure() {
   beacon_set_state(ST_IDLE);  
 }  
   
-static void st_log_flush() {  
-  climate_flush();  
-  beacon_set_state(ST_IDLE);  
-}  
+static void st_log_flush() {    
+  // no-op: запись в лог выполняет log_ring_append() на каждом замере;    
+  // состояние оставлено для совместимости с enum BeaconState    
+  beacon_set_state(ST_IDLE);    
+}    
   
 static void st_config_update() {  
   // Применение новой конфигурации: парсинг + коммит Flash  
@@ -293,6 +291,7 @@ static void st_error_recovery() {
 void setup() {
   core_sync_init();             // ДО flash_store_init/fm_init: append паркует core1    
   flash_store_init();           // ДО fm_init: скан слотов    
+  log_ring_init();              // ДО fm_init: скан кольца → synth_len для каталога
   fm_init();                    // восстановление файлов + fm_set_ready()    
   fm_msc_register();            // MSC-дескрипторы ПЕРВЫМИ — до энумерации    
   Serial.begin(115200);    

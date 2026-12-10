@@ -36,7 +36,8 @@
 #include "sensors.h"
 #include "storage/file_manager.h"
 #include "storage/flash_store.h"
-#include "storage/config_parser.h"  
+#include "storage/config_parser.h"
+#include "storage/log_ring.h"       // log_ring_synth, log_ring_synth_len, log_ring_count
 #include "modes/mode_iface.h"      // MODE_RTTY/MODE_RSID  
 #include "vfo/vfo.h"  
 #include "vfo/si5351_driver.h"  
@@ -124,13 +125,19 @@ static void cmd_fmtest() {
   cmd_fmtable();  
 }  
   
-static void cmd_logdump() {  
-  const uint8_t* p = fm_file_data(FM_LOG);  
-  uint32_t n = fm_file_size(FM_LOG);  
-  Serial.printf("--- LOG.TXT (%lu байт) ---\r\n", (unsigned long)n);  
-  for (uint32_t i = 0; i < n; i++) Serial.write(p[i]);  
-  Serial.println();  
-}  
+static void cmd_logdump() {    
+  uint32_t n = log_ring_synth_len();    
+  Serial.printf("--- LOG.TXT (%lu байт, %lu записей) ---\r\n",    
+    (unsigned long)n, (unsigned long)log_ring_count());    
+  uint8_t buf[512];    
+  for (uint32_t off = 0; off < n; ) {    
+    uint32_t got = log_ring_synth(off, buf, sizeof(buf));    
+    if (!got) break;    
+    Serial.write(buf, got);    
+    off += got;    
+  }    
+  Serial.println();    
+}    
   
 static void cmd_climate() {  
   const ClimateStats* st = climate_stats();  

@@ -52,14 +52,9 @@ static inline uint32_t slot_addr(FlashObjType t, uint8_t slot) {
 static uint32_t  s_seq[FOBJ_COUNT];        // последнее валидное поколение  
 static int8_t    s_cur_slot[FOBJ_COUNT];   // слот последнего валидного, -1 = нет  
 static volatile uint8_t s_requests = 0;    // битовая маска FlashReq    
-static HwPassport s_passport;              // RAM-кэш паспорта    
-// Лог — append-only окно FS_LOG_FLASH_OFF .. FS_STORE_XIP_BASE (512 КБ).  
-// Заголовок окна (первые 8 байт первого сектора): [0..3] magic, [4..7] длина.  
-static uint32_t s_log_len = 0;              // байт данных в окне    
-// FS_LOG_MAGIC — в flash_store.h (единственное определение)    
-#define FS_LOG_HDR_LEN   8    
-#define FS_LOG_XIP_BASE  (XIP_BASE + FS_LOG_FLASH_OFF)  
-#define FS_LOG_CAPACITY  (FS_STORE_XIP_BASE - FS_LOG_XIP_BASE - FS_LOG_HDR_LEN)  
+static HwPassport s_passport;              // RAM-кэш паспорта      
+// Лог-окно FS_LOG_FLASH_OFF обслуживает log_ring.cpp —    
+// здесь состояния лога нет.    
   
 // ----------------------------------------------------------------------------  
 // CRC32 (полином 0xEDB88320, как в V1)  
@@ -106,32 +101,8 @@ void flash_store_init() {
                        sizeof(s_passport)) == 0) {  
     // Паспорта нет — первый старт: нулевой, заполнит OCTEST  
   }  
-  s_passport.boot_count++;    
-  // Лог-окно: magic в заголовке валиден → длину находим сканом    
-  // до первого полностью стёртого (0xFF) сектора.    
-  {    
-    const uint8_t* h = (const uint8_t*)FS_LOG_XIP_BASE;    
-    uint32_t magic;    
-    memcpy(&magic, h, 4);    
-    s_log_len = 0;    
-    if (magic == FS_LOG_MAGIC) {    
-      for (uint32_t off = FS_LOG_HDR_LEN; off < FS_LOG_CAPACITY;    
-           off += FS_SECTOR_SIZE) {    
-        const uint8_t* sec = (const uint8_t*)FS_LOG_XIP_BASE + off;    
-        bool erased = true;    
-        for (uint32_t i = 0; i < FS_SECTOR_SIZE; i++)    
-          if (sec[i] != 0xFF) { erased = false; break; }    
-        if (erased) break;    
-        s_log_len = off + FS_SECTOR_SIZE - FS_LOG_HDR_LEN;    
-      }    
-      // Хвост последнего непустого сектора может быть 0xFF —    
-      // точную длину даёт скан по страницам внутри него:    
-      while (s_log_len > 0 &&    
-             ((const uint8_t*)FS_LOG_XIP_BASE)[FS_LOG_HDR_LEN + s_log_len - 1] == 0xFF)    
-        s_log_len--;   // подрезать 0xFF-хвост (грубая оценка, см. ниже)    
-    }    
-  }    
-  s_requests = 0;    
+  s_passport.boot_count++;      
+  s_requests = 0;      
 }    
   
 // ----------------------------------------------------------------------------  
@@ -267,97 +238,4 @@ const HwPassport* flash_store_passport() { return &s_passport; }
 void flash_store_update_passport(const HwPassport* p) {  
   memcpy(&s_passport, p, sizeof(s_passport));  
   flash_store_request(FREQ_PASSPORT);  
-}  
-
-// Доступ к логу: данные читаются прямо из XIP-окна (RAM-кэша нет).  
-const uint8_t* flash_store_log_data() {  
-  return (const uint8_t*)FS_LOG_XIP_BASE + FS_LOG_HDR_LEN;  
-}  
-uint32_t flash_store_log_len()  { return s_log_len; }  
-uint32_t flash_store_log_capacity() { return FS_LOG_CAPACITY; }  
-  
-// Дозапись страницы (256 байт) в окно — flash-safe, как flash_commit_sector.  
-static void __not_in_flash_func(do_log_program)(uint32_t offs,  
-                                                const uint8_t* page) {  
-  flash_range_program(offs, page, FLASH_PAGE_SIZE);  
-}  
-  
-static bool log_program_page(uint32_t flash_offs, const uint8_t* page) {  
-  if (!core_sync_park_core1(100)) return false;  
-  uint32_t irq = save_and_disable_interrupts();  
-  do_log_program(flash_offs, page);  
-  flash_flush_cache();  
-  restore_interrupts(irq);  
-  core_sync_unpark_core1();  
-  return true;  
-}  
-  
-// Полное стирание окна + заголовок с len=0.  
-bool flash_log_clear() {  
-  static uint8_t img[FLASH_PAGE_SIZE];   // программируется только первая страница  
-  memset(img, 0xFF, sizeof(img));  
-  uint32_t magic = FS_LOG_MAGIC;  
-  memcpy(img, &magic, 4);   // только magic; длина не хранится  
-  // Стираем всё окно по секторам  
-  for (uint32_t off = FS_LOG_FLASH_OFF;  
-       off < FS_STORE_XIP_BASE - XIP_BASE; off += FS_SECTOR_SIZE) {  
-    if (!core_sync_park_core1(100)) return false;  
-    uint32_t irq = save_and_disable_interrupts();  
-    flash_range_erase(off, FS_SECTOR_SIZE);  
-    flash_flush_cache();  
-    restore_interrupts(irq);  
-    core_sync_unpark_core1();  
-  }  
-  // Заголовок в первый сектор  
-  if (!log_program_page(FS_LOG_FLASH_OFF, img)) return false;  
-  s_log_len = 0;  
-  return true;  
-}  
-  
-// Дозапись в конец лога. Пишется целыми страницами 256 байт;  
-// хвост последней страницы добивается 0xFF (flash пишет только 1→0).  
-bool flash_log_append(const uint8_t* data, uint32_t len) {      
-  if (millis() < 5000) {                    // core_sync ещё не готов      
-    diag_event(EV_FLASH_ERROR, 0xFC);      
-    return false;      
-  }      
-  // Окно не инициализировано (чистая Flash / мусор) — создать заголовок.    
-  // Без этого данные пишутся, но после ребута скан не найдёт magic    
-  // и лог будет потерян.    
-  {    
-    uint32_t magic;    
-    memcpy(&magic, (const uint8_t*)FS_LOG_XIP_BASE, 4);    
-    if (magic != FS_LOG_MAGIC) {    
-      if (!flash_log_clear()) return false;    
-    }    
-  }    
-  if (s_log_len + len > FS_LOG_CAPACITY) {      
-    if (!flash_log_clear()) return false;   // окно полное — стереть и начать заново    
-  }    
-  uint8_t page[FLASH_PAGE_SIZE];  
-  uint32_t done = 0;  
-  while (done < len) {  
-    uint32_t pos = FS_LOG_HDR_LEN + s_log_len + done;  
-    uint32_t page_off = pos & ~(FLASH_PAGE_SIZE - 1);  
-    uint32_t in_page  = pos - page_off;  
-    uint32_t n = FLASH_PAGE_SIZE - in_page;  
-    if (n > len - done) n = len - done;  
-    memset(page, 0xFF, sizeof(page));  
-    // Если пишем не с начала страницы — сохранить уже записанное начало  
-    if (in_page)  
-      memcpy(page, (const uint8_t*)(FS_LOG_XIP_BASE + page_off), in_page);  
-    memcpy(page + in_page, data + done, n);  
-    if (!log_program_page(FS_LOG_FLASH_OFF + page_off, page)) {  
-      diag_event(EV_FLASH_ERROR, 0xFD);  
-      diag_count_flash_error();  
-      return false;  
-    }  
-    done += n;    
-  }    
-  s_log_len += len;    
-  // Заголовок НЕ перезаписываем: страница 0 уже запрограммирована,    
-  // повторная запись len невозможна (биты 0→1) и затёрла бы первые    
-  // 248 байт данных. Длина восстанавливается сканом в flash_store_init.    
-  return true;    
-}  
-
+}

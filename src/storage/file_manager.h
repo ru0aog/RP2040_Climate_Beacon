@@ -100,8 +100,3 @@ uint32_t fm_file_max_size(FmFileId id);
 
 void fm_set_ready(void);                 // диск "вставлен" для хоста  
 bool fm_is_ready(void);  
-
-// Дописать блок в климат-лог (append-окно Flash, ≤ ~500 КБ).    
-// Обновляет размер LOG.TXT в каталоге. Единственный способ писать лог —    
-// fm_file_write(FM_LOG) заблокирован (read_only).    
-void fm_log_append(const uint8_t* data, uint32_t len);  

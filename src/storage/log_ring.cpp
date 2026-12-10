@@ -1,0 +1,379 @@
+// ============================================================================  
+// log_ring.cpp — кольцевой бинарный лог LOG.TXT во Flash RP2040 (512 КБ)  
+//  
+// Геометрия окна (FS_LOG_FLASH_OFF, 512 КБ, 128 секторов по 4 КБ):  
+//   - запись 32 Б → 8 записей/страницу 256 Б → 128 записей/сектор;  
+//   - 16384 позиции; при замере раз в 10 мин — ~114 суток истории.  
+//  
+// Erase-ahead (инвариант): сектор (write_sector + 1) % 128 всегда стёрт.  
+// Стирание выполняется СРАЗУ при пересечении границы сектора записью —  
+// в той же flash-safe сессии, не лениво. Запас в один стёртый сектор  
+// (256 записей) даёт время на отсрочку во время TX.  
+//  
+// Восстановление после ребута: скан всех позиций, отброс пустых (0xFF)  
+// и битых (CRC32), write pointer = позиция после записи с max(seq).  
+// Обрыв питания при записи → полузаписанная запись не проходит CRC →  
+// игнорируется, предыдущие целы.  
+//  
+// Flash-операции — только через FLASH-SAFE EXECUTE: Core 1 припаркован,  
+// IRQ off, erase/program из SRAM (__not_in_flash_func), flush cache.  
+// ============================================================================  
+  
+#include "log_ring.h"  
+#include "flash_store.h"          // FS_LOG_FLASH_OFF, FS_LOG_FLASH_LEN, FS_SECTOR_SIZE  
+#include "../rtc.h"               // rtc_epoch, rtc_temperature_x10  
+#include "../beacon_state.h"      // rt.is_transmitting  
+#include "../diagnostics.h"       // diag_event  
+#include "../trx/core_sync.h"     // core_sync_park_core1  
+#include <hardware/flash.h>       // flash_range_erase/program, FLASH_PAGE_SIZE  
+#include <hardware/sync.h>        // save_and_disable_interrupts  
+#include <string.h>  
+#include <stdio.h>  
+#include <math.h>  
+  
+// ----------------------------------------------------------------------------  
+// Геометрия кольца  
+// ----------------------------------------------------------------------------  
+#define LR_WINDOW_BYTES   FS_LOG_FLASH_LEN              // 512 КБ  
+#define LR_SECTORS        (LR_WINDOW_BYTES / FS_SECTOR_SIZE)   // 128  
+#define LR_REC_SIZE       32u  
+#define LR_RECS_PER_SECTOR (FS_SECTOR_SIZE / LR_REC_SIZE)      // 128  
+#define LR_CAPACITY       (LR_SECTORS * LR_RECS_PER_SECTOR)    // 16384  
+#define LR_XIP            (XIP_BASE + FS_LOG_FLASH_OFF)  
+  
+// Очередь отложенных записей (TX / недоступный Core 1)  
+#define LR_QUEUE_LEN      8u  
+  
+// ----------------------------------------------------------------------------  
+// Состояние  
+// ----------------------------------------------------------------------------  
+static uint32_t s_write_pos;      // позиция следующей записи [0..LR_CAPACITY)  
+static uint32_t s_next_seq;       // seq следующей записи  
+static uint32_t s_count;          // число валидных записей (≤ LR_CAPACITY)  
+static uint32_t s_synth_len;      // кэш размера CSV  
+static bool     s_synth_dirty;    // кэш размера требует пересчёта  
+  
+static LogRec   s_queue[LR_QUEUE_LEN];  
+static uint8_t  s_q_head, s_q_tail;   // кольцевая очередь RAM  
+  
+// ----------------------------------------------------------------------------  
+// CRC32 (та же полиномиальная таблица, что в flash_store.cpp)  
+// ----------------------------------------------------------------------------  
+static uint32_t lr_crc32(const uint8_t* d, uint32_t len) {  
+  uint32_t crc = 0xFFFFFFFF;  
+  for (uint32_t i = 0; i < len; i++) {  
+    crc ^= d[i];  
+    for (uint8_t b = 0; b < 8; b++)  
+      crc = (crc >> 1) ^ (0xEDB88320 & -(int32_t)(crc & 1));  
+  }  
+  return ~crc;  
+}  
+  
+// ----------------------------------------------------------------------------  
+// Flash-примитивы — FLASH-SAFE EXECUTE (по образцу flash_store.cpp)  
+// ----------------------------------------------------------------------------  
+static void __not_in_flash_func(lr_do_erase)(uint32_t offs) {  
+  flash_range_erase(offs, FS_SECTOR_SIZE);  
+}  
+static void __not_in_flash_func(lr_do_program)(uint32_t offs,  
+                                               const uint8_t* page) {  
+  flash_range_program(offs, page, FLASH_PAGE_SIZE);  
+}  
+  
+// Стирание сектора окна. offs — смещение от начала окна, кратно 4 КБ.  
+static bool lr_erase_sector(uint32_t offs) {  
+  if (!core_sync_park_core1(100)) return false;  
+  uint32_t irq = save_and_disable_interrupts();  
+  lr_do_erase(FS_LOG_FLASH_OFF + offs);  
+  flash_flush_cache();  
+  restore_interrupts(irq);  
+  core_sync_unpark_core1();  
+  return true;  
+}  
+  
+// Программирование одной страницы 256 Б. page — полный буфер страницы.  
+static bool lr_program_page(uint32_t offs, const uint8_t* page) {  
+  if (!core_sync_park_core1(100)) return false;  
+  uint32_t irq = save_and_disable_interrupts();  
+  lr_do_program(FS_LOG_FLASH_OFF + offs, page);  
+  flash_flush_cache();  
+  restore_interrupts(irq);  
+  core_sync_unpark_core1();  
+  return true;  
+}  
+  
+// ----------------------------------------------------------------------------  
+// Доступ к записям через XIP  
+// ----------------------------------------------------------------------------  
+static const LogRec* lr_rec_at(uint32_t pos) {  
+  return (const LogRec*)(LR_XIP + pos * LR_REC_SIZE);  
+}  
+  
+static bool lr_rec_empty(const LogRec* r) {  
+  return r->seq == 0xFFFFFFFF && r->crc32 == 0xFFFFFFFF;  
+}  
+  
+static bool lr_rec_valid(const LogRec* r) {  
+  if (lr_rec_empty(r)) return false;  
+  return r->crc32 == lr_crc32((const uint8_t*)r, 28);  
+}  
+  
+// ----------------------------------------------------------------------------  
+// Скан кольца: max(seq) → write pointer; проверка инварианта erase-ahead  
+// ----------------------------------------------------------------------------  
+void log_ring_init() {  
+  s_write_pos = 0;  
+  s_next_seq  = 0;  
+  s_count     = 0;  
+  s_q_head = s_q_tail = 0;  
+  s_synth_dirty = true;  
+  
+  uint32_t best_seq = 0, best_pos = 0;  
+  bool have = false;  
+  for (uint32_t i = 0; i < LR_CAPACITY; i++) {  
+    const LogRec* r = lr_rec_at(i);  
+    if (!lr_rec_valid(r)) continue;  
+    s_count++;  
+    if (!have || (int32_t)(r->seq - best_seq) > 0) {  // seq с wraparound  
+      best_seq = r->seq;  
+      best_pos = i;  
+      have = true;  
+    }  
+  }  
+  if (have) {  
+    s_write_pos = (best_pos + 1) % LR_CAPACITY;  
+    s_next_seq  = best_seq + 1;  
+  }  
+  
+  // Инвариант erase-ahead: сектор после write-сектора должен быть стёртым.  
+  // Если обрыв питания случился между записью и erase — дотираем сейчас.  
+  uint32_t next_sec = ((s_write_pos / LR_RECS_PER_SECTOR) + 1) % LR_SECTORS;  
+  const uint32_t* p = (const uint32_t*)(LR_XIP + next_sec * FS_SECTOR_SIZE);  
+  bool erased = true;  
+  for (uint32_t i = 0; i < FS_SECTOR_SIZE / 4; i++)  
+    if (p[i] != 0xFFFFFFFF) { erased = false; break; }  
+  if (!erased) lr_erase_sector(next_sec * FS_SECTOR_SIZE);  
+}  
+  
+// ----------------------------------------------------------------------------  
+// Запись одной записи во Flash (без очереди — вызывать когда Flash доступен)  
+// ----------------------------------------------------------------------------  
+static bool lr_write_rec(const LogRec* rec) {  
+  uint32_t byte_off = s_write_pos * LR_REC_SIZE;  
+  uint32_t page_off = byte_off & ~(FLASH_PAGE_SIZE - 1);  
+  uint32_t in_page  = byte_off - page_off;  
+  
+  // Страница 256 Б = 8 записей: read-modify-write, чтобы не затереть соседей  
+  uint8_t page[FLASH_PAGE_SIZE];  
+  memcpy(page, (const uint8_t*)(LR_XIP + page_off), FLASH_PAGE_SIZE);  
+  memcpy(page + in_page, rec, LR_REC_SIZE);  
+  if (!lr_program_page(page_off, page)) return false;  
+  
+  // Пересекли границу сектора → erase-ahead следующего сектора СРАЗУ  
+  uint32_t new_pos = (s_write_pos + 1) % LR_CAPACITY;  
+  if ((new_pos % LR_RECS_PER_SECTOR) == 0) {  
+    uint32_t next_sec = ((new_pos / LR_RECS_PER_SECTOR) + 1) % LR_SECTORS;  
+    if (!lr_erase_sector(next_sec * FS_SECTOR_SIZE)) {  
+      diag_event(EV_FLASH_ERROR, 4);   // не фатально: запас ещё есть  
+    }  
+  }  
+  
+  s_write_pos = new_pos;  
+  if (s_count < LR_CAPACITY) s_count++;  
+  s_synth_dirty = true;  
+  return true;  
+}  
+  
+// ----------------------------------------------------------------------------  
+// Публичный append: собрать LogRec, во Flash или в очередь  
+// ----------------------------------------------------------------------------  
+static int16_t lr_f_to_x10(float v) {  
+  return isnan(v) ? INT16_MIN : (int16_t)lroundf(v * 10.0f);  
+}  
+static uint16_t lr_f_to_ux10(float v) {  
+  return isnan(v) ? UINT16_MAX : (uint16_t)lroundf(v * 10.0f);  
+}  
+  
+static int16_t lr_cpu_temp_x10() {  
+  // ADC4 — внутренний датчик RP2040; analogReadTemp() ядра earlephilhower  
+  float t = analogReadTemp();  
+  return isnan(t) ? INT16_MIN : (int16_t)lroundf(t * 10.0f);  
+}  
+  
+bool log_ring_append(const SensorData* d) {  
+  LogRec rec;  
+  memset(&rec, 0xFF, sizeof(rec));      // padding/reserved = 0xFF  
+  rec.seq       = s_next_seq;  
+  rec.epoch     = rtc_epoch();  
+  rec.t_cpu_x10 = lr_cpu_temp_x10();  
+  rec.t_rtc_x10 = rtc_temperature_x10();  
+  rec.t_clim_x10 = d ? lr_f_to_x10(d->temp_c)    : INT16_MIN;  
+  rec.press_x10  = d ? lr_f_to_ux10(d->press_hpa) : UINT16_MAX;  
+  rec.humid_x10  = d ? lr_f_to_ux10(d->humid_pct) : UINT16_MAX;  
+  rec.reserved  = 0xFFFF;  
+  rec.crc32     = lr_crc32((const uint8_t*)&rec, 28);  
+  
+  // Flash недоступен во время TX — в очередь  
+  if (rt.is_transmitting) {  
+    uint8_t next = (s_q_head + 1) % LR_QUEUE_LEN;  
+    if (next == s_q_tail) return false;          // очередь полна — замер теряется  
+    s_queue[s_q_head] = rec;  
+    s_q_head = next;  
+    s_next_seq++;                                 // seq выдан — дырок нет  
+    return true;  
+  }  
+  
+  if (!lr_write_rec(&rec)) {  
+    diag_event(EV_FLASH_ERROR, 5);  
+    return false;  
+  }  
+  s_next_seq++;  
+  return true;  
+}  
+  
+void log_ring_flush_deferred() {  
+  while (s_q_tail != s_q_head) {  
+    if (rt.is_transmitting) return;              // TX начался — ждём дальше  
+    if (!lr_write_rec(&s_queue[s_q_tail])) {  
+      diag_event(EV_FLASH_ERROR, 6);  
+      return;                                    // повторим в следующем цикле  
+    }  
+    s_q_tail = (s_q_tail + 1) % LR_QUEUE_LEN;  
+  }  
+}  
+  
+uint32_t log_ring_count() { return s_count; }  
+  
+// ----------------------------------------------------------------------------  
+// Синтез LOG.TXT (CSV) — чистое чтение XIP, без Flash-операций  
+// ----------------------------------------------------------------------------  
+static void lr_fmt_x10(char* out, size_t n, int32_t v_x10, bool neg_na) {  
+  if (neg_na && (v_x10 == INT16_MIN || v_x10 == UINT16_MAX)) {  
+    snprintf(out, n, "NA");  
+    return;  
+  }  
+  char tmp[12];  
+  dtostrf(v_x10 / 10.0f, 0, 1, tmp);  
+  snprintf(out, n, "%s", tmp);  
+}  
+  
+// Дата/время из epoch; 0 или нефизичное → "NA"  
+static void lr_fmt_epoch(char* out, size_t n, uint32_t epoch) {  
+  if (epoch < 1704067200UL || epoch > 4102444800UL) {  // 2024..2100  
+    snprintf(out, n, "NA,NA");  
+    return;  
+  }  
+  uint32_t days = epoch / 86400, rem = epoch % 86400;  
+  uint16_t y = 1970;  
+  while (true) {  
+    uint16_t dy = ((y % 4 == 0 && y % 100 != 0) || y % 400 == 0) ? 366 : 365;  
+    if (days < dy) break;  
+    days -= dy; y++;  
+  }  
+  static const uint8_t md[12] = {31,28,31,30,31,30,31,31,30,31,30,31};  
+  uint8_t mo = 0;  
+  uint8_t dim = ((y % 4 == 0 && y % 100 != 0) || y % 400 == 0) ? 29 : 28;  
+  while (days >= (mo == 1 ? dim : md[mo])) { days -= (mo == 1 ? dim : md[mo]); mo++; }  
+  snprintf(out, n, "%04u-%02u-%02u,%02u:%02u:%02u",  
+           y, mo + 1, (uint8_t)days + 1,  
+           (uint8_t)(rem / 3600), (uint8_t)((rem % 3600) / 60), (uint8_t)(rem % 60));  
+}  
+  
+// Одна CSV-строка записи в buf. Возвращает длину.  
+static uint32_t lr_rec_to_csv(const LogRec* r, char* buf, uint32_t cap) {  
+  char dt[24], tc[12], tr[12], tl[12], pr[12], hu[12];  
+  lr_fmt_epoch(dt, sizeof(dt), r->epoch);  
+  lr_fmt_x10(tc, sizeof(tc), r->t_cpu_x10,  true);  
+  lr_fmt_x10(tr, sizeof(tr), r->t_rtc_x10,  true);  
+  lr_fmt_x10(tl, sizeof(tl), r->t_clim_x10, true);  
+  lr_fmt_x10(pr, sizeof(pr), r->press_x10,  true);  
+  lr_fmt_x10(hu, sizeof(hu), r->humid_x10,  true);  
+  int n = snprintf(buf, cap, "%s,%s,%s,%s,%s,%s\r\n", dt, tc, tr, tl, pr, hu);  
+  return (n > 0) ? (uint32_t)n : 0;  
+}  
+  
+// Позиция i-й по счёту валидной записи в хронологическом порядке (по seq).  
+// Кольцо: старейшая = (write_pos - count + i + CAP) % CAP при полном кольце;  
+// при неполном — записи идут от 0 подряд, но после wrap возможны дыры.  
+// Надёжный путь: собрать валидные позиции и отсортировать по seq вставками  
+// нельзя (16К записей) — поэтому идём от write_pos назад по кольцу.  
+static uint32_t s_iter_idx;     // позиция следующей записи для итератора    
+static uint32_t s_iter_k;       // k, на котором итератор остановился    
+static bool     s_iter_valid;   // итератор инициализирован    
+  
+static bool lr_kth_rec(uint32_t k, LogRec* out) {    
+  if (k >= s_count) return false;    
+    
+  // Последовательное чтение (k = prev+1) — продолжаем с позиции итератора,    
+  // иначе — переинициализация на старейшую запись    
+  if (!s_iter_valid || k != s_iter_k) {    
+    s_iter_idx = (s_write_pos + LR_CAPACITY - s_count) % LR_CAPACITY;    
+    s_iter_valid = true;    
+  }    
+    
+  for (uint32_t tries = 0; tries < LR_CAPACITY; tries++) {    
+    const LogRec* r = lr_rec_at(s_iter_idx);    
+    s_iter_idx = (s_iter_idx + 1) % LR_CAPACITY;    
+    if (lr_rec_valid(r)) {    
+      *out = *r;    
+      s_iter_k = k + 1;    
+      return true;    
+    }    
+  }    
+  s_iter_valid = false;    
+  return false;    
+}    
+  
+// Точный размер синтеза: заголовок + сумма длин строк (пересчёт по dirty)  
+static void lr_recalc_synth_len() {  
+  uint32_t len = 0;  
+  char line[96];  
+  len = snprintf(line, sizeof(line),  
+                 "# date,time,t_cpu_c,t_rtc_c,t_clim_c,press_hpa,humid_pct\r\n");  
+  LogRec r;  
+  for (uint32_t i = 0; i < s_count; i++) {    
+    if (!lr_kth_rec(i, &r)) continue;    
+    len += lr_rec_to_csv(&r, line, sizeof(line));    
+  }    
+  s_synth_len = len;  
+  s_synth_dirty = false;  
+}  
+  
+uint32_t log_ring_synth_len() {  
+  if (s_synth_dirty) lr_recalc_synth_len();  
+  return s_synth_len;  
+}  
+  
+uint32_t log_ring_synth(uint32_t offset, uint8_t* buf, uint32_t len) {  
+  if (s_synth_dirty) lr_recalc_synth_len();  
+  if (offset >= s_synth_len) return 0;  
+  if (offset + len > s_synth_len) len = s_synth_len - offset;  
+  
+  // Потоковая сборка: генерируем строки и копируем пересечение с [offset, +len)  
+  const char* hdr = "# date,time,t_cpu_c,t_rtc_c,t_clim_c,press_hpa,humid_pct\r\n";  
+  uint32_t pos = 0, copied = 0;  
+  uint32_t hdr_len = strlen(hdr);  
+  if (offset < hdr_len) {  
+    uint32_t n = hdr_len - offset;  
+    if (n > len) n = len;  
+    memcpy(buf, hdr + offset, n);  
+    copied = n;  
+  }  
+  pos = hdr_len;  
+  
+  char line[96];  
+  LogRec r;  
+  for (uint32_t i = 0; i < s_count && copied < len; i++) {    
+    if (!lr_kth_rec(i, &r)) continue;    
+    uint32_t llen = lr_rec_to_csv(&r, line, sizeof(line));  
+    if (offset + copied < pos + llen) {  
+      uint32_t start = (offset + copied > pos) ? (offset + copied - pos) : 0;  
+      uint32_t n = llen - start;  
+      if (n > len - copied) n = len - copied;  
+      memcpy(buf + copied, line + start, n);  
+      copied += n;  
+    }  
+    pos += llen;  
+  }  
+  return copied;  
+}

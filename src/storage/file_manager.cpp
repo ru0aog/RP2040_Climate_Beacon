@@ -14,8 +14,9 @@
 //   LBA 1446..   свободный пул ~9.3 МБ (записи проглатываются)  
 // ============================================================================  
   
-#include "file_manager.h"  
-#include "flash_store.h"  
+#include "file_manager.h"
+#include "flash_store.h"
+#include "log_ring.h"
 #include "../diagnostics.h"  
 #include "../beacon_state.h"  
 #include "config_parser.h"
@@ -174,7 +175,7 @@ static uint8_t* file_data_ptr(FmFileId id) {
     case FM_SET:     return s_set;  
     case FM_TX:      return s_tx;  
     case FM_DEVICES: return s_devices;  
-    case FM_LOG:     return (uint8_t*)flash_store_log_data();  // XIP, read-only  
+    case FM_LOG:     return nullptr;    // содержимое синтезируется log_ring_synth()
     default:         return nullptr;      // README/SHEM — rodata  
   }  
 }  
@@ -201,12 +202,11 @@ static void fm_load_files() {
   fm_dir_set_size(FM_README, len);    
   fm_dir_set_size(FM_SHEM, shem_gif_len);      
   
-  // LOG: размер из flash; заголовок пустого лога — отложенно в fm_update()    
-  // (flash_log_append отказывает при millis() < 5000 — на boot он молча падал)    
-  if (flash_store_log_len() == 0) s_log_hdr_pending = true;    
-  uint32_t llen = flash_store_log_len();      
-  if (llen > s_files[FM_LOG].max_size) llen = s_files[FM_LOG].max_size;      
-  fm_dir_set_size(FM_LOG, llen);      
+  // LOG: размер = длина синтезируемого CSV из кольцевого лога.    
+  // log_ring_init() должен быть вызван до fm_init() (в setup()).    
+  uint32_t llen = log_ring_synth_len();    
+  if (llen > s_files[FM_LOG].max_size) llen = s_files[FM_LOG].max_size;    
+  fm_dir_set_size(FM_LOG, llen);    
 }    
   
 // ----------------------------------------------------------------------------  
@@ -226,15 +226,15 @@ static int32_t msc_read_cb(uint32_t lba, void* buffer, uint32_t bufsize) {
       continue;  
     uint32_t off = (lba - s_files[f].lba) * FM_SECTOR_SIZE;  
   
-    if (f == FM_LOG) {  
-      uint32_t llen = flash_store_log_len();  
-      if (off < llen) {  
-        uint32_t n = llen - off;  
-        if (n > FM_SECTOR_SIZE) n = FM_SECTOR_SIZE;  
-        memcpy(buf, flash_store_log_data() + off, n);  
-        memset(buf + n, 0, FM_SECTOR_SIZE - n);  
-      } else memset(buf, 0, FM_SECTOR_SIZE);  
-    } else if (f == FM_README) {  
+    if (f == FM_LOG) {    
+      uint32_t llen = log_ring_synth_len();    
+      if (off < llen) {    
+        uint32_t n = llen - off;    
+        if (n > FM_SECTOR_SIZE) n = FM_SECTOR_SIZE;    
+        log_ring_synth(off, buf, n);    
+        memset(buf + n, 0, FM_SECTOR_SIZE - n);    
+      } else memset(buf, 0, FM_SECTOR_SIZE);    
+    } else if (f == FM_README) {    
       uint32_t rlen; const uint8_t* r = fm_readme_data(&rlen);  
       if (off < rlen) {  
         uint32_t n = rlen - off;  
@@ -351,17 +351,8 @@ void fm_file_write(FmFileId id, const uint8_t* data, uint32_t len) {
   fm_dir_set_size(id, len);  
 }  
   
-// Лог: append-only во flash-окно; размер в каталоге — чтобы хост видел рост.  
-void fm_log_append(const uint8_t* data, uint32_t len) {    
-  if (flash_log_append(data, len)) {    
-    uint32_t llen = flash_store_log_len();    
-    if (llen > s_files[FM_LOG].max_size) llen = s_files[FM_LOG].max_size;    
-    if (llen != fm_file_size(FM_LOG)) {  
-      fm_dir_set_size(FM_LOG, llen);    
-      s_reenum_pending = true;        // хост держит старый dir в кэше  
-    }  
-  }    
-}    
+// Рост LOG.TXT отслеживается в fm_update() — log_ring_append() пишет    
+// в кольцо напрямую, без участия file_manager.    
   
 const uint8_t* fm_file_data(FmFileId id) { return file_data_ptr(id); }  
 uint32_t       fm_file_max_size(FmFileId id) { return s_files[id].max_size; }  
@@ -395,21 +386,25 @@ void fm_msc_register() {
   usb_msc.begin();        
 }    
     
-// Периодика из loop(): дебаунс записи хоста → парсер + FREQ_CONFIG    
+// Периодика из loop(): дебаунс записи хоста → парсер + FREQ_CONFIG      
 void fm_update() {      
-  // Заголовок пустого лога — после boot, когда flash_log_append уже работает  
-  if (s_log_hdr_pending && millis() >= 5000) {  
-    s_log_hdr_pending = false;  
-    uint8_t hdr[128]; uint32_t hlen;  
-    fm_default_log(hdr, &hlen);  
-    fm_log_append(hdr, hlen);         // сам обновит размер + reenum  
-  }  
+  // Размер LOG.TXT = длина синтеза кольца; изменился → обновить каталог      
+  // и перемонтировать (хост держит старый dir в кэше).    
+  {    
+    uint32_t llen = log_ring_synth_len();    
+    if (llen > s_files[FM_LOG].max_size) llen = s_files[FM_LOG].max_size;    
+    if (llen != fm_file_size(FM_LOG)) {    
+      fm_dir_set_size(FM_LOG, llen);    
+      s_reenum_pending = true;    
+    }    
+  }    
   
   // Пере-энумерация при смене размера LOG.TXT: хост перечитывает dir/FAT,  
   // иначе пишет каталог по устаревшей раскладке (как af_usb_reenumerate)  
-  if (s_reenum_pending) {  
-    s_reenum_pending = false;  
-    if (TinyUSBDevice.mounted()) {  
+  if (s_reenum_pending && !pc_file_written &&    
+      (uint32_t)(millis() - last_msc_write_time) > 2000) {    
+    s_reenum_pending = false;    
+    if (TinyUSBDevice.mounted()) {    
       TinyUSBDevice.detach();  
       delay(100);  
       TinyUSBDevice.attach();  
