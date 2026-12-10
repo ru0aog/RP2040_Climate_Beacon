@@ -394,3 +394,5 @@ uint32_t log_ring_synth(uint32_t offset, uint8_t* buf, uint32_t len) {
   }  
   return copied;  
 }
+
+uint32_t log_ring_seq_next() { return s_next_seq; }  

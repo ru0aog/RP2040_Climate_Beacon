@@ -57,3 +57,5 @@ uint32_t log_ring_synth_len();
 // Синтез LOG.TXT: скопировать в buf до len байт CSV, начиная с offset.  
 // Возвращает число скопированных байт. Чистая функция чтения — без Flash-оп.  
 uint32_t log_ring_synth(uint32_t offset, uint8_t* buf, uint32_t len);
+
+uint32_t log_ring_seq_next(void);   // следующий seq (для диагностики/LOGTEST)  

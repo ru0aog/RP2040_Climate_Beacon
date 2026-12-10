@@ -70,8 +70,9 @@ static uint8_t s_len = 0;
 // ----------------------------------------------------------------------------  
 static void cmd_help() {
   Serial.println(F("--- Команды ---"));
-  Serial.println(F("HELP STATS SCAN DEVICES DEVTABLE FMTEST FMAP FMTABLE LOGDUMP"));
-  Serial.println(F("REENUM      — пере-энумерация USB-диска (обновить LOG.TXT у хоста)"));    
+  Serial.println(F("HELP STATS SCAN DEVICES DEVTABLE FMTEST FMAP FMTABLE LOGDUMP"));  
+  Serial.println(F("LOGTEST [n] — записать n тестовых записей в кольцевой лог"));  
+  Serial.println(F("REENUM      — пере-энумерация USB-диска (обновить LOG.TXT у хоста)"));      
   Serial.println(F("CLIMATE SCHED CAL EXTREME TXTEST REBOOT WIPEDEV"));
   Serial.println(F("SETTIME YYYY-MM-DD HH:MM:SS DOW — установка RTC (1=Пн..7=Вс)"));
   Serial.println(F("TIME — текущее время RTC"));
@@ -378,6 +379,8 @@ static void cmd_rsidtx(const char* args) {
 // ----------------------------------------------------------------------------  
 // Диспетчер  
 // ----------------------------------------------------------------------------  
+static void cmd_logtest(const char* arg);   // определена ниже 
+
 static void serial_cmd_exec(char* cmd) {  
   // обрезка пробелов, верхний регистр  
   while (*cmd == ' ') cmd++;  
@@ -395,8 +398,12 @@ static void serial_cmd_exec(char* cmd) {
                      " COM-порт упадёт на ~1 с"));}
   else if (!strcmp(cmd, "FMAP"))    cmd_fmap();
   else if (!strcmp(cmd, "FMTABLE")) cmd_fmtable();  
-  else if (!strcmp(cmd, "LOGDUMP")) cmd_logdump();  
-  else if (!strcmp(cmd, "CLIMATE")) cmd_climate();    
+  else if (!strcmp(cmd, "LOGDUMP")) cmd_logdump();    
+  else if (!strncmp(cmd, "LOGTEST", 7)) {    
+            const char* a = cmd + 7;    
+            while (*a == ' ') a++;    
+            cmd_logtest(a); }    
+  else if (!strcmp(cmd, "CLIMATE")) cmd_climate();      
   else if (!strcmp(cmd, "SCHED"))   cmd_sched();    
   else if (!strcmp(cmd, "CAL"))     board_init(BI_DDS_CAL);  
   else if (!strcmp(cmd, "EXTREME")) board_init(BI_EXTREME);  
@@ -514,7 +521,38 @@ static const char* fmap_name(fmap_class_t c) {
         default:           return "data?";    
     }    
 }    
+
+// LOGTEST [n] — записать n тестовых записей в кольцевой лог (по умолчанию 1).  
+// Для проверки: LOGTEST 130 — переход через границу сектора (erase-ahead);  
+// TXLOOP → LOGTEST 5 → TXSTOP — deferred-очередь во время передачи.  
+static void cmd_logtest(const char* arg) {  
+  uint32_t n = 1;  
+  if (arg && *arg) n = (uint32_t)strtoul(arg, nullptr, 10);  
+  if (n == 0) n = 1;  
+  if (n > 200) n = 200;   // защита от случайного "LOGTEST 99999"  
   
+  uint32_t queued = 0, written = 0, failed = 0;  
+  for (uint32_t i = 0; i < n; i++) {  
+    bool ok = log_ring_append(  
+      (int16_t)(250 + i),          // t_cpu: 25.0+i — видно, что тестовые  
+      (int16_t)(240 + i),          // t_rtc  
+      (int16_t)(230 + i),          // t_clim  
+      (uint16_t)(10000 + i),       // press: 1000.0+i  
+      (uint16_t)(200 + i));        // humid: 20.0+i  
+    if (ok) {  
+      if (rt.is_transmitting) queued++; else written++;  
+    } else failed++;  
+    if ((i & 0x1F) == 0x1F) delay(1);   // не душить loop на больших n  
+  }  
+  Serial.printf("LOGTEST: запрошено=%lu записано=%lu в_очередь=%lu ошибок=%lu\r\n",  
+                (unsigned long)n, (unsigned long)written,  
+                (unsigned long)queued, (unsigned long)failed);  
+  Serial.printf("  кольцо: записей=%lu seq_next=%lu synth=%lu байт\r\n",  
+                (unsigned long)log_ring_count(),  
+                (unsigned long)log_ring_seq_next(),  
+                (unsigned long)log_ring_synth_len());  
+}  
+
 static void cmd_fmap(void) {    
     const uint32_t FSZ  = PICO_FLASH_SIZE_BYTES;    
     const uint32_t SEC  = FLASH_SECTOR_SIZE;    
