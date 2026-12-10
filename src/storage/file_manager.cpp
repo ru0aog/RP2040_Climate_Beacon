@@ -165,11 +165,15 @@ static void dir_entry(uint8_t* e, const char* name83, uint16_t cl, uint32_t size
   memcpy(e + 28, &size, 4);  
 }  
   
-static void fm_build_dir() {    
-  memset(s_dir, 0, sizeof(s_dir));    
-  for (uint8_t i = 0; i < FM_COUNT; i++)    
-    dir_entry(&s_dir[i * 32], s_files[i].name83, s_files[i].first_cluster, 0);    
-}    
+static void fm_build_dir() {      
+  memset(s_dir, 0, sizeof(s_dir));      
+  for (uint8_t i = 0; i < FM_COUNT; i++)      
+    dir_entry(&s_dir[i * 32], s_files[i].name83, s_files[i].first_cluster, 0);      
+  // Записи 6..15 — 0xE5 (удалённые), НЕ 0x00: нулевая запись = конец каталога,    
+  // Windows прекратит скан и не прочитает dir-сектора 1..4 с RPT_*    
+  for (uint8_t i = FM_COUNT; i < 16; i++)      
+    s_dir[i * 32] = 0xE5;      
+}      
   
 // Синтез dir-сектора 1..4: записи RPT_*.TXT из report_store (k-й от старейшего    
 // → кластер CL_RPT+k). Имя из заголовка отчёта уже в формате 8.3 с точкой —    
@@ -195,10 +199,10 @@ static void fm_rpt_dir_sector(uint8_t sec_idx, uint8_t* buf) {
     extern void log_ring_epoch_to_dt(uint32_t, char*, char*);    // уже есть в log_ring.cpp    
     char d[12], t[10];    
     log_ring_epoch_to_dt(epoch, d, t);           // "YYYY-MM-DD", "HH:MM:SS"    
-    uint16_t ftime = (uint16_t)(((t[0]-'0')*10+(t[1]-'0')) << 11)    
-                   | (uint16_t)(((t[3]-'0')*10+(t[4]-'0')) << 5)    
-                   | (uint16_t)(((t[6]-'0')*10+(t[7]-'0')) >> 1);    
-    uint16_t fdate = (uint16_t)((((d[0]-'0')*1000+(d[1]-'0')*100+(d[2]-'0')*10+(d[3]-'0')) - 1980) << 9)    
+    uint16_t ftime = (uint16_t)(((t[0]-'0')*10+(t[1]-'0')) << 11)
+                   | (uint16_t)(((t[3]-'0')*10+(t[4]-'0')) << 5)
+                   | (uint16_t)(((t[6]-'0')*10+(t[7]-'0')) >> 1);
+    uint16_t fdate = (uint16_t)((((d[0]-'0')*1000+(d[1]-'0')*100+(d[2]-'0')*10+(d[3]-'0')) - 1980) << 9)
                    | (uint16_t)(((d[5]-'0')*10+(d[6]-'0')) << 5)    
                    | (uint16_t)((d[8]-'0')*10+(d[9]-'0'));    
     memcpy(e + 14, &ftime, 2);    
@@ -365,17 +369,21 @@ static int32_t msc_write_cb(uint32_t lba, uint8_t* buffer, uint32_t bufsize) {
         }    
         continue;    
       }    
-      e[0] = 0xE5;                                    // чужая запись  
-      // LFN-сироты перед ней (attr 0x0F) — иначе chkdsk "повреждённый  
-      // длинный элемент папки" (как dir_fix_foreign в af_fm.cpp)  
-      for (int k = (int)i - 1; k >= 0; k--) {  
-        uint8_t* l = &s_dir[k * 32];  
-        if (l[0] == 0x00 || l[0] == 0xE5 || l[11] != 0x0F) break;  
-        l[0] = 0xE5;  
-      }  
-    }    
-    return FM_SECTOR_SIZE;    
-  }    
+      e[0] = 0xE5;                                    // чужая запись    
+      // LFN-сироты перед ней (attr 0x0F) — иначе chkdsk "повреждённый    
+      // длинный элемент папки" (как dir_fix_foreign в af_fm.cpp)    
+      for (int k = (int)i - 1; k >= 0; k--) {    
+        uint8_t* l = &s_dir[k * 32];    
+        if (l[0] == 0x00 || l[0] == 0xE5 || l[11] != 0x0F) break;    
+        l[0] = 0xE5;    
+      }    
+    }      
+    // Хвост сектора 0 (записи 6..15): хост мог занулить → вернуть 0xE5,    
+    // иначе 0x00 = конец каталога и RPT_* в секторах 1..4 невидимы    
+    for (uint8_t i = FM_COUNT; i < 16; i++)    
+      if (s_dir[i * 32] == 0x00) s_dir[i * 32] = 0xE5;    
+    return FM_SECTOR_SIZE;      
+  }      
   
   // Данные: пишем только SET/TX/DEVICES; read-only и пул — проглотить с OK  
   for (uint8_t f = 0; f < FM_COUNT; f++) {  

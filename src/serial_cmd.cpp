@@ -602,32 +602,39 @@ void serial_cmd_poll() {
 // Порт cli_fmap() из af_cli.cpp (RP2040_audio_dsp).    
 // ----------------------------------------------------------------------------    
   
-typedef enum {    
-    FM_FW,          // прошивка    
-    FM_FREE,        // пусто (всё 0xFF)    
-    FM_LOG_EMPTY,   // регион лога, пустой    
-    FM_LOG_DATA,    // регион лога, есть данные    
-    FM_STORE,       // слоты flash_store (SET/TX/DEVICES/PASSPORT/LOG-obj)    
-    FM_DATA,        // данные вне известных регионов    
-} fmap_class_t;    
+typedef enum {      
+    FM_FW,          // прошивка      
+    FM_FREE,        // пусто (всё 0xFF)      
+    FM_LOG_EMPTY,   // регион лога, пустой      
+    FM_LOG_DATA,    // регион лога, есть данные      
+    FM_RPT_EMPTY,   // регион отчётов, пустой      
+    FM_RPT_DATA,    // регион отчётов, есть данные      
+    FM_STORE,       // слоты flash_store (SET/TX/DEVICES/PASSPORT/LOG-obj)      
+    FM_DATA,        // данные вне известных регионов      
+} fmap_class_t;      
   
-static fmap_class_t fmap_classify(uint32_t off, bool empty) {    
-    const uint32_t store_off = PICO_FLASH_SIZE_BYTES - FS_STORE_BYTES;    
-    if (off >= store_off) return FM_STORE;    
-    if (off >= FS_LOG_FLASH_OFF &&    
-        off <  FS_LOG_FLASH_OFF + FS_LOG_FLASH_LEN)    
-        return empty ? FM_LOG_EMPTY : FM_LOG_DATA;    
-    if (empty) return FM_FREE;    
-    return (off < FS_LOG_FLASH_OFF) ? FM_FW : FM_DATA;    
-}    
+static fmap_class_t fmap_classify(uint32_t off, bool empty) {      
+    const uint32_t store_off = PICO_FLASH_SIZE_BYTES - FS_STORE_BYTES;      
+    if (off >= store_off) return FM_STORE;      
+    if (off >= FS_LOG_FLASH_OFF &&      
+        off <  FS_LOG_FLASH_OFF + FS_LOG_FLASH_LEN)      
+        return empty ? FM_LOG_EMPTY : FM_LOG_DATA;      
+    if (off >= FS_RPT_FLASH_OFF &&      
+        off <  FS_RPT_FLASH_OFF + FS_RPT_FLASH_LEN)      
+        return empty ? FM_RPT_EMPTY : FM_RPT_DATA;      
+    if (empty) return FM_FREE;      
+    return (off < FS_RPT_FLASH_OFF) ? FM_FW : FM_DATA;      
+}      
   
 static const char* fmap_name(fmap_class_t c) {    
     switch (c) {    
         case FM_FW:        return "firmware";    
         case FM_FREE:      return "free";    
         case FM_LOG_EMPTY: return "log(empty)";    
-        case FM_LOG_DATA:  return "log(DATA)";    
-        case FM_STORE:     return "flash_store";    
+        case FM_LOG_DATA:  return "log(DATA)";      
+        case FM_RPT_EMPTY: return "rpt(empty)";      
+        case FM_RPT_DATA:  return "rpt(DATA)";      
+        case FM_STORE:     return "flash_store";      
         default:           return "data?";    
     }    
 }    
@@ -692,8 +699,8 @@ static void cmd_fmap(void) {
             bool empty = true;    
             for (uint32_t i = 0; i < SEC / 4; i++)    
                 if (w[i] != 0xFFFFFFFFu) { empty = false; break; }    
-            cls = fmap_classify(off, empty);    
-            if (!empty && off < FS_LOG_FLASH_OFF) fw_end = off + SEC;    
+            cls = fmap_classify(off, empty);      
+            if (!empty && off < FS_RPT_FLASH_OFF) fw_end = off + SEC;   // прошивка — только до окна отчётов  
         }    
         if (s == NSEC || cls != run_cls) {    
             if (run_cls != (fmap_class_t)-1)    
@@ -706,8 +713,7 @@ static void cmd_fmap(void) {
         }    
         if ((s & 0x3F) == 0) Serial.flush();    
     }    
-    Serial.printf("# fmap: firmware end ~0x%06lx, free before log ~%lu KB\n",    
-                  (unsigned long)fw_end,    
-                  (unsigned long)((FS_LOG_FLASH_OFF - fw_end) / 1024));    
+    Serial.printf("# fmap: firmware end ~0x%06lx, free before rpt ~%lu KB\n",      
+                  (unsigned long)fw_end,      
+                  (unsigned long)((FS_RPT_FLASH_OFF - fw_end) / 1024));      
 }
-
