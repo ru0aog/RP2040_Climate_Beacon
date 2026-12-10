@@ -10,7 +10,7 @@
   
 #include <Arduino.h>    
 #include <hardware/flash.h>   // PICO_FLASH_SIZE_BYTES, FLASH_SECTOR_SIZE, FLASH_PAGE_SIZE    
-  
+
 // ----------------------------------------------------------------------------  
 // Типы хранимых объектов (каждый — свой набор слотов)  
 // ----------------------------------------------------------------------------  
@@ -94,9 +94,13 @@ void flash_store_update_passport(const HwPassport* p); // ставит FREQ_PASS
 #define FS_SLOTS           8u             // слотов на каждый тип объекта    
 #define FS_STORE_BYTES     (FOBJ_COUNT * FS_SLOTS * FS_SECTOR_SIZE)   // 4×8×4КБ = 128 КБ    
   
-// Окно лога: 512 КБ непосредственно перед слотами flash_store    
-#define FS_LOG_FLASH_LEN   (512u * 1024u)                    // 512 КБ → лог ≤ ~500 КБ    
-#define FS_LOG_FLASH_OFF   (PICO_FLASH_SIZE_BYTES - FS_STORE_BYTES - FS_LOG_FLASH_LEN)
+// Окно отчётов: 256 КБ в свободной области после прошивки (лог не трогаем)  
+#define FS_RPT_FLASH_OFF   0x100000u                          // 1 МБ — с запасом под рост firmware  
+#define FS_RPT_FLASH_LEN   (256u * 1024u)                     // 0x100000..0x13FFFF  
+  
+// Окно лога: без изменений  
+#define FS_LOG_FLASH_LEN   (512u * 1024u)  
+#define FS_LOG_FLASH_OFF   (PICO_FLASH_SIZE_BYTES - FS_STORE_BYTES - FS_LOG_FLASH_LEN)  
 
 // FS_LOG_MAGIC удалён: кольцевой лог не использует заголовок окна —    
 // валидность каждой записи определяется её собственным CRC32.    
