@@ -33,7 +33,7 @@
   
 // ДИАГНОСТИКА  
 #define BOOST_DEBUG              0   // 0 — выключить отладочную печать блока разгона  
-#define vhf_PLL_DEBUG             0   // 0 — выключить отладочную печать подбора кандидатов  
+#define vhf_PLL_DEBUG            1   // 0 — выключить отладочную печать подбора кандидатов  
 #define PLL_RUNTIME_DEBUG        0   // 0 — выключить отладочную печать блока PLL  
   
 // ============================================================================  
@@ -239,18 +239,24 @@ static void __not_in_flash_func(vhf_set_clk_sys)(const VhfPllConfig& cfg_in, uin
     ssi_hw->baudr  = ssi_baud;  
     ssi_hw->ssienr = 1;                 // включить обратно  
   
-    // clk_sys -> PLL_SYS (целевая частота)    
-    clock_configure(clk_sys,    
-                    CLOCKS_CLK_SYS_CTRL_SRC_VALUE_CLKSRC_CLK_SYS_AUX,    
-                    CLOCKS_CLK_SYS_CTRL_AUXSRC_VALUE_CLKSRC_PLL_SYS,    
-                    target_clk_hz, target_clk_hz);    
-    
-    // Дробный делитель CLK_SYS (24.8): 256 = 1.0 (выкл).    
-    // Пишем ПОСЛЕ clock_configure — он сбрасывает div в 1.0.    
-    uint32_t div_q8 = (cfg.clk_sys_div_q8 == 0) ? 256u : cfg.clk_sys_div_q8;    
-    clocks_hw->clk[clk_sys].div = div_q8;    
-    
-    restore_interrupts(ints_status);    
+    // Дробный делитель CLK_SYS (24.8): 256 = 1.0 (выкл).  
+    // Пишем ДО переключения на PLL_SYS: иначе на один такт clk_sys  
+    // получает pll_out без делителя (1164 МГц) — глитч -> зависание.  
+    // Делитель действует на auxsrc-выход, на XOSC-фазу не влияет  
+    // (XOSC 12 МГц / D ~ 4 = 3 МГц — тоже безопасно).  
+    uint32_t div_q8 = (cfg.clk_sys_div_q8 == 0) ? 256u : cfg.clk_sys_div_q8;  
+    clocks_hw->clk[clk_sys].div = div_q8;  
+  
+    // clk_sys -> PLL_SYS (целевая частота)  
+    clock_configure(clk_sys,  
+                    CLOCKS_CLK_SYS_CTRL_SRC_VALUE_CLKSRC_CLK_SYS_AUX,  
+                    CLOCKS_CLK_SYS_CTRL_AUXSRC_VALUE_CLKSRC_PLL_SYS,  
+                    target_clk_hz, target_clk_hz);  
+  
+    // clock_configure сбрасывает div в 1.0 — восстанавливаем  
+    clocks_hw->clk[clk_sys].div = div_q8;  
+  
+    restore_interrupts(ints_status);  
   
     // --- Самопроверка: при промахе повторяем ВЕСЬ цикл переключения ---  
     bool locked_ok = false;  
@@ -274,12 +280,14 @@ static void __not_in_flash_func(vhf_set_clk_sys)(const VhfPllConfig& cfg_in, uin
         pll_init(pll_sys, cfg.refdiv, vco_nominal_hz, cfg.p1, cfg.p2);  
         timeout = 20000;  
         while (!(pll_sys_hw->cs & PLL_CS_LOCK_BITS) && --timeout);  
+        clocks_hw->clk[clk_sys].div = div_q8;   // до переключения — анти-глитч  
         clock_configure(clk_sys,  
                         CLOCKS_CLK_SYS_CTRL_SRC_VALUE_CLKSRC_CLK_SYS_AUX,  
                         CLOCKS_CLK_SYS_CTRL_AUXSRC_VALUE_CLKSRC_PLL_SYS,  
                         target_clk_hz, target_clk_hz);  
+        clocks_hw->clk[clk_sys].div = div_q8;   // после — clock_configure сбросил  
         restore_interrupts(ints2);  
-    }  
+    }    
     uint32_t meas_khz_final = meas_khz;  
   
     if (!locked_ok) {  
@@ -613,14 +621,8 @@ static uint64_t vhf_pll_metric_verbose(uint64_t clk_sys_hz, uint64_t target_mhz,
     }  
     b->total_metric += b->spur_power_pen;           // позиция спура учтена  
   
-    // 2. Цена frac=0: вся дробная работа ложится на MASH  
-    if (test.pio_frac == 0) {  
-        uint64_t act = (test.dds_step <= (0xFFFFFFFFu - test.dds_step))  
-                    ? (uint64_t)test.dds_step  
-                    : (0xFFFFFFFFu - (uint64_t)test.dds_step);  
-        uint64_t frac0_pen = (act >> 4) + (1ULL << 36);  
-        b->total_metric += frac0_pen;  
-    }  
+    // 2. frac=0 без дизера — ЧИСТЫЙ узел, штрафа нет.    
+    // (dds_step — неприменяемый остаток квантования, на спектр не влияет)    
   
     // 2b. Простые дроби FRAC8 → короткий период паттерна → когерентный спур  
     {  
@@ -646,16 +648,7 @@ static uint64_t vhf_pll_metric_verbose(uint64_t clk_sys_hz, uint64_t target_mhz,
         b->total_metric += b->clk_penalty;    
     }    
   
-    // 3b. Близость dds_step к якорям k/8 → idle-тоны MASH  
-    if (test.dds_step != 0) {  
-        uint32_t dist_k8 = dds_step_min_dist_to_k8(test.dds_step);  
-        b->center_dist = dist_k8;  
-        if (dist_k8 < vhf_K8_BELT) {  
-            uint64_t deficit = (uint64_t)(vhf_K8_BELT - dist_k8);  
-            b->mash_penalty = (deficit * deficit) >> 14;  
-        }  
-        b->total_metric += b->mash_penalty;  
-    }  
+    // 3b. MASH-штрафы сняты вместе с дизером: dds_step не применяется.    
   
     // 4. Запрет только pio_int == 0 (неделим). int=1 — штатный режим УКВ.  
     if (test.pio_int < 1) {    
@@ -683,10 +676,23 @@ static uint64_t vhf_pll_metric_verbose(uint64_t clk_sys_hz, uint64_t target_mhz,
         }  
     }  
   
-    return b->total_metric;  
-}  
+    // 5. Ошибка частоты — главный критерий для CW-несущей.  
+    // f_act = clk/(2·(int+frac/256)); вес <<20: 1 кГц ошибки ≈ 1e9,  
+    // перекрывает спур-штрафы (~1e11) начиная со ~100 кГц.  
+    {  
+        double div = (double)test.pio_int + (double)test.pio_frac / 256.0;  
+        if (div > 0.0) {  
+            double f_act = (double)clk_sys_hz / (2.0 * div);  
+            double err = f_act - (double)target_mhz / 1000.0;  
+            if (err < 0) err = -err;  
+            b->total_metric += (uint64_t)(err * 1048576.0);   // err_hz << 20  
+        }  
+    }  
   
-// Метрика кандидата  
+    return b->total_metric;    
+}    
+    
+// Метрика кандидата    
 static uint64_t vhf_pll_metric(uint64_t clk_sys_hz, uint64_t target_mhz, VhfToneParams *out) {  
     VhfMetricBreakdown b;  
     return vhf_pll_metric_verbose(clk_sys_hz, target_mhz, &b, out);  
@@ -940,8 +946,8 @@ VhfPllConfig vfo_vhf_find_optimal_pll(unsigned int target_frequency_hz, uint64_t
                     // кварцевой коррекции — точного целого попадания нет).  
                     // Штраф строго выше запретного пояса FRAC8 (2^42 > 2^40),  
                     // чтобы любой дробный кандидат с фильтруемым спуром побеждал.  
-                    if (test.pio_frac == 0u && test.dds_step != 0u)  
-                        arb_metric += (1ULL << 42);  
+                    // frac=0 && step!=0 — чистый узел с остатком квантования;    
+                    // без дизера остаток не применяется, штрафа нет.    
   
                     bool prefer = (arb_metric < min_dds_metric) ||  
                                   (arb_metric == min_dds_metric &&  
@@ -984,36 +990,49 @@ VhfPllConfig vfo_vhf_find_optimal_pll(unsigned int target_frequency_hz, uint64_t
                         uint64_t pll_out = vco_hz / (uint64_t)pdiv_total;  
                         if (pll_out < f2) continue;          // D < 1.0 нельзя  
                         if (pll_out > f2 * 256ULL) continue; // D > 256 — вне диапазона  
+                        if (pll_out > 800000000ULL) continue; // высокий pll_out:  
+                                                              // глитч при переключении  
+                                                              // + джиттер делителя  
   
-                        // D в 24.8, округление к ближайшему  
-                        uint64_t d_q8 = (pll_out * 256ULL + f2 / 2) / f2;  
-                        if (d_q8 < 256u || d_q8 > 0xFFFFFFu) continue;  
-                        uint64_t clk_eff = (pll_out * 256ULL) / d_q8;  
-                        if (clk_eff < min_allowed_clk || clk_eff > clk_limit) continue;  
-  
-                        VhfToneParams test;  
-                        VhfMetricBreakdown brk;  
-                        uint64_t m = vhf_pll_metric_verbose(clk_eff, target_mhz, &brk, &test);  
-                        if (test.pio_int < 1) continue;  
-  
-                        // штраф за дробный делитель — только тай-брейкер при равной    
-                        // ошибке (~эквивалент 1 кГц), иначе проход 2 никогда не выиграет    
-                        uint64_t frac_pen = ((d_q8 & 0xFFu) != 0) ? 1000000ULL : 0;    
-                        uint64_t arb = m + frac_pen;    
-                        if (test.pio_frac == 0u && test.dds_step != 0u)  
-                            arb += (1ULL << 42);  
-  
-                        if (arb < min_dds_metric) {  
-                            min_dds_metric          = arb;  
-                            best_pll.fbdiv          = fbdiv;  
-                            best_pll.p1             = p1;  
-                            best_pll.p2             = p2;  
-                            best_pll.refdiv         = refdiv;  
-                            best_pll.clk_sys_hz     = clk_eff;  
-                            best_pll.vsel           = (uint32_t)vsel_for(clk_eff);  
-                            best_pll.is_oc          = (clk_eff > vhf_CLK_SYS_NOMINAL_HZ);  
-                            best_pll.clk_sys_div_q8 = (uint32_t)d_q8;  
-                        }  
+                        // Совместный перебор: pio_frac 0..255 × d_q8.    
+                        // f = pll_out·65536 / (2·d_q8·(256+pf)); для каждого pf    
+                        // берём ближайший d_q8 и считаем ФАКТИЧЕСКУЮ ошибку —    
+                        // метрика дизера неприменима (dds_step не работает).    
+                        uint64_t best_err = UINT64_MAX;    
+                        uint32_t best_dq8 = 0;    
+                        for (uint32_t pf = 0; pf < 256; pf++) {    
+                            uint64_t need = f2 * (256ULL + pf) / 256ULL;   // clk_eff для pio=1+pf/256    
+                            if (need == 0) continue;    
+                            uint64_t d_q8 = (pll_out * 256ULL + need / 2) / need;    
+                            if (d_q8 < 256u || d_q8 > 0xFFFFFFu) continue;    
+                            uint64_t clk_eff = (pll_out * 256ULL) / d_q8;    
+                            if (clk_eff < min_allowed_clk || clk_eff > clk_limit) continue;    
+                            // f_act = clk_eff / (2·(1+pf/256)) = clk_eff·128/(256+pf)    
+                            uint64_t f_act = (clk_eff * 128ULL) / (256ULL + pf);    
+                            uint64_t err = (f_act > (uint64_t)target_frequency_hz)    
+                                         ? f_act - target_frequency_hz    
+                                         : (uint64_t)target_frequency_hz - f_act;    
+                            if (err < best_err) { best_err = err; best_dq8 = (uint32_t)d_q8; }    
+                        }    
+                        if (best_dq8 == 0) continue;    
+    
+                        uint64_t clk_eff = (pll_out * 256ULL) / best_dq8;    
+                        // arb: ошибка в Гц << 20 (та же шкала, что в метрике)    
+                        // + тай-брейкер за дробную часть clkdiv    
+                        uint64_t arb = best_err * 1048576ULL    
+                                     + (((best_dq8 & 0xFFu) != 0) ? 1000000ULL : 0);    
+    
+                        if (arb < min_dds_metric) {      
+                            min_dds_metric          = arb;    
+                            best_pll.fbdiv          = fbdiv;    
+                            best_pll.p1             = p1;    
+                            best_pll.p2             = p2;    
+                            best_pll.refdiv         = refdiv;    
+                            best_pll.clk_sys_hz     = clk_eff;    
+                            best_pll.vsel           = (uint32_t)vsel_for(clk_eff);    
+                            best_pll.is_oc          = (clk_eff > vhf_CLK_SYS_NOMINAL_HZ);    
+                            best_pll.clk_sys_div_q8 = best_dq8;    
+                        }    
                     }  
                 }  
             }  
@@ -1091,10 +1110,10 @@ VhfPllConfig vfo_vhf_find_optimal_pll(unsigned int target_frequency_hz, uint64_t
         const char* forbidden_str = top10[i].forbidden ? "[FORB]" : "      ";  
         const char* clean_str     = top10[i].clean     ? "       " : " [DIRTY]";  
   
-        Serial.printf("[PLLDBG] [%2d] | %7.3f MHz | %8.3f MHz | %1u | %3lu | %1lu | %1lu | %11llu | %4u | %5llu kHz | %6.1f dBc | %s%s\n",  
+        Serial.printf("[PLLDBG] [%2d] | %7lu kHz | %8lu MHz | %1u | %3lu | %1lu | %1lu | %11lu | %4u | %5lu kHz | %6ld dBc | %s%s\n",  
                 i,  
-                top10[i].clk / 1000000.0,  
-                top10[i].vco / 1000000.0,  
+                (unsigned long)(top10[i].clk / 1000ULL),  
+                (unsigned long)(top10[i].vco / 1000000ULL),  
                 (unsigned)top10[i].refdiv,  
                 (unsigned long)top10[i].fbdiv,  
                 (unsigned long)top10[i].p1,  
@@ -1193,10 +1212,12 @@ static bool vhf_apply_plan(uint8_t pin, const VhfPlan* plan) {
     uint32_t div_q8 = ((uint32_t)plan->tone.pio_int << 8) | plan->tone.pio_frac;  
     vhf_pio->sm[vhf_sm].clkdiv = div_q8 << 8;  
   
-    Serial.printf("[VHF] init: pin=%u clk_sys=%lu Hz (boost) div=%u+%u/256 -> %lu Hz\n",  
-                  vhf_pin, (unsigned long)current_clk_sys_hz,  
-                  (unsigned)plan->tone.pio_int, (unsigned)plan->tone.pio_frac,  
-                  (unsigned long)plan->snap_hz);  
+    Serial.printf("[VHF] init: pin=%u clk_sys=%lu Hz (boost) clkdiv=%lu.%02lu pio=%u+%u/256 -> %lu Hz\n",    
+                  vhf_pin, (unsigned long)current_clk_sys_hz,    
+                  (unsigned long)(plan->pll.clk_sys_div_q8 >> 8),    
+                  (unsigned long)(((plan->pll.clk_sys_div_q8 & 0xFF) * 100) / 256),    
+                  (unsigned)plan->tone.pio_int, (unsigned)plan->tone.pio_frac,    
+                  (unsigned long)plan->snap_hz);    
     return true;  
 }  
   
@@ -1476,7 +1497,7 @@ VhfPlan vfo_vhf_calc(uint32_t freq_hz) {
     // clk_sys_hz в плане уже эффективная (pll_out/D) — делитель учтён в скане    
     p.snap_hz = (uint32_t)lrint(f_snap);  
     p.err_mhz = (int32_t)lrint((f_snap - (double)freq_hz) * 1000.0);  
-    p.clean   = (p.tone.pio_frac == 0 && p.tone.dds_step == 0);  
+    p.clean   = (p.tone.pio_frac == 0 && p.pll.clk_sys_div_q8 == 256);    
     // clk_sys < 2·f → даже D=1 не вытянет несущую: скан уперся в лимит  
     p.valid   = (p.pll.clk_sys_hz >= 2ULL * freq_hz);  
     return p;  
