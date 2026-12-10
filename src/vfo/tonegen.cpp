@@ -460,7 +460,6 @@ static inline __attribute__((always_inline)) uint32_t __not_in_flash_func(tg_xor
  */    
 void __not_in_flash_func(tg_poll)(void) {    
     if (!tg_running) {  
-        sleep_ms(1);   // IDLE: ядро 1 спит, не гоняет шину — помехи 10–30 МГц  
         return;  
     } 
    

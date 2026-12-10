@@ -423,8 +423,11 @@ void loop() {
 // ============================================================================    
 void setup1() {}
 
-void loop1()  {  
-  core_sync_core1_poll();   // парковка Flash-операций — первой  
-  tg_poll();                // одна итерация DDS-дизера (no-op, если !tg_running)
-  vhf_poll();               // дизер-конвейер УКВ (no-op, если !vhf_running)
+void loop1()  {    
+  core_sync_core1_poll();   // парковка Flash-операций — первой    
+  tg_poll();                // одна итерация DDS-дизера (no-op, если !tg_running)  
+  vhf_poll();               // дизер-конвейер УКВ (no-op, если !vhf_running)  
+  // tg_poll в IDLE спит 1 мс — это душит vhf_poll до ~1 кГц.  
+  // Если ни один дизер не активен — спим здесь один раз вместо двух.  
+  if (!vfo_vhf_running()) sleep_ms(1);   // tg_poll уже поспит сам при tg_running==false  
 }  
