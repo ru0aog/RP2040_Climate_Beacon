@@ -71,6 +71,7 @@ static uint8_t s_len = 0;
 static void cmd_help() {
   Serial.println(F("--- Команды ---"));
   Serial.println(F("HELP STATS SCAN DEVICES DEVTABLE FMTEST FMAP FMTABLE LOGDUMP"));
+  Serial.println(F("REENUM      — пере-энумерация USB-диска (обновить LOG.TXT у хоста)"));    
   Serial.println(F("CLIMATE SCHED CAL EXTREME TXTEST REBOOT WIPEDEV"));
   Serial.println(F("SETTIME YYYY-MM-DD HH:MM:SS DOW — установка RTC (1=Пн..7=Вс)"));
   Serial.println(F("TIME — текущее время RTC"));
@@ -389,6 +390,9 @@ static void serial_cmd_exec(char* cmd) {
   else if (!strcmp(cmd, "DEVTABLE")) cmd_devtable();    
   else if (!strcmp(cmd, "DEVICES")) cmd_devices();  
   else if (!strcmp(cmd, "FMTEST"))  cmd_fmtest();
+  else if (!strcmp(cmd, "REENUM")) {fm_request_reenum();    
+    Serial.println(F("re-enum запрошен: диск отключится и подключится заново,"    
+                     " COM-порт упадёт на ~1 с"));}
   else if (!strcmp(cmd, "FMAP"))    cmd_fmap();
   else if (!strcmp(cmd, "FMTABLE")) cmd_fmtable();  
   else if (!strcmp(cmd, "LOGDUMP")) cmd_logdump();  

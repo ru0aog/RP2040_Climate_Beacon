@@ -79,7 +79,7 @@ static uint8_t  s_devices[FM_DEVICES_CLUSTERS * FM_SECTOR_SIZE];
 static Adafruit_USBD_MSC usb_msc;    
 static bool     s_ready = false;    
 static uint32_t s_vid = 0x20261209;   // bump при смене геометрии — иначе Windows кэширует    
-static bool     s_reenum_pending = false;  // размер LOG изменился → перемонтировать  
+static bool     s_reenum_pending = false;  // размер LOG изменился → medium-changed    
 static bool     s_log_hdr_pending = false; // пустой лог → дописать заголовок после boot  
 
 // Флаги активности ПК (extern в file_manager.h)    
@@ -368,6 +368,8 @@ void fm_set_ready(void) {
 // ready теперь ставится в fm_msc_register() до begin() — отразить в флаге  
 bool fm_is_ready(void) { return s_ready; }
 
+void fm_request_reenum(void) { s_reenum_pending = true; }
+
 // Таблица файлов и размеры — для FMTABLE, flash_store_commit, st_config_update    
 const FmFile* fm_file_table()            { return s_files; }    
 uint32_t      fm_file_size(FmFileId id) {    
@@ -388,8 +390,8 @@ void fm_msc_register() {
     
 // Периодика из loop(): дебаунс записи хоста → парсер + FREQ_CONFIG      
 void fm_update() {      
-  // Размер LOG.TXT = длина синтеза кольца; изменился → обновить каталог      
-  // и перемонтировать (хост держит старый dir в кэше).    
+  // Размер LOG.TXT = длина синтеза кольца; изменился → обновить каталог        
+  // и сообщить хосту medium-changed (он держит старый dir в кэше).      
   {    
     uint32_t llen = log_ring_synth_len();    
     if (llen > s_files[FM_LOG].max_size) llen = s_files[FM_LOG].max_size;    
@@ -399,17 +401,16 @@ void fm_update() {
     }    
   }    
   
-  // Пере-энумерация при смене размера LOG.TXT: хост перечитывает dir/FAT,  
-  // иначе пишет каталог по устаревшей раскладке (как af_usb_reenumerate)  
-  if (s_reenum_pending && !pc_file_written &&    
-      (uint32_t)(millis() - last_msc_write_time) > 2000) {    
-    s_reenum_pending = false;    
-    if (TinyUSBDevice.mounted()) {    
-      TinyUSBDevice.detach();  
-      delay(100);  
-      TinyUSBDevice.attach();  
-    }  
-  }  
+  // Смена размера LOG.TXT → medium-changed: NOT READY на один опрос,    
+  // затем READY. Хост получает UNIT ATTENTION и перечитывает dir/FAT —    
+  // без detach/attach, поэтому CDC (COM-порт) не падает.    
+  if (s_reenum_pending && !pc_file_written &&      
+      (uint32_t)(millis() - last_msc_write_time) > 2000) {      
+    s_reenum_pending = false;      
+    usb_msc.setUnitReady(false);   // следующий TEST UNIT READY → NOT READY    
+    delay(50);                     // дать хосту успеть опросить    
+    usb_msc.setUnitReady(true);    // READY → sense "medium changed"    
+  }    
   
   if (!pc_file_written) return;      
   if ((uint32_t)(millis() - last_msc_write_time) < 1000) return;  // покой 1 с      
