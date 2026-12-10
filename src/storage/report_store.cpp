@@ -26,15 +26,14 @@
   
 #define RS_XIP   (XIP_BASE + FS_RPT_FLASH_OFF)  
   
-typedef struct {          // 32 Б  
-  uint32_t magic;         // RPT_MAGIC  
-  uint32_t seq;           // монотонный номер  
-  uint32_t epoch;         // время генерации  
-  char     name[12];      // "12-10_AA.TXT" (8.3, с NUL)  
-  uint32_t len;           // длина текста ≤ RPT_TEXT_MAX  
-  uint32_t crc32;         // CRC текста  
-  uint32_t rsvd;  
-} RptHdr;  
+typedef struct {          // 32 Б ровно — RPT_HDR_SIZE    
+  uint32_t magic;         // RPT_MAGIC    
+  uint32_t seq;           // монотонный номер    
+  uint32_t epoch;         // время генерации    
+  char     name[12];      // "12-10_AA.TXT" (8.3, 12 символов БЕЗ NUL)    
+  uint32_t len;           // длина текста ≤ RPT_TEXT_MAX    
+  uint32_t crc32;         // CRC текста    
+} RptHdr;    
   
 static uint8_t  s_count;  
 static uint32_t s_next_seq;  
@@ -107,8 +106,7 @@ bool report_store_append(const char name83[12], const uint8_t* text, uint32_t le
   h->magic = RPT_MAGIC;  
   h->seq   = s_next_seq;  
   h->epoch = rtc_epoch();  
-  memset(h->name, 0, sizeof(h->name));  
-  strncpy(h->name, name83, 11);  
+  memcpy(h->name, name83, 12);   // имя ровно 12 символов, БЕЗ NUL — как в FAT dir  
   h->len   = len;  
   h->crc32 = rs_crc32(text, len);  
   memcpy(buf + RPT_HDR_SIZE, text, len);  
