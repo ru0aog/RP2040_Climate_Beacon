@@ -39,10 +39,12 @@ static_assert(sizeof(LogRec) == 32, "LogRec must be 32 bytes");
 // и состояния erase-ahead. Вызывать из setup() после flash_store_init().  
 void log_ring_init();  
   
-// Поставить замер в лог. Если Flash недоступен (TX, Core 1 не припаркован) —  
-// запись уходит в RAM-очередь и доезжает через log_ring_flush_deferred().  
-// Возвращает false только если очередь переполнена.  
-bool log_ring_append(const SensorData* d);  
+// Поставить замер в лог. Значения уже в формате LogRec (°C×10, гПа×10, %×10);    
+// INT16_MIN / UINT16_MAX = NA. Если Flash недоступен (TX, Core 1 не    
+// припаркован) — запись уходит в RAM-очередь и доезжает через    
+// log_ring_flush_deferred(). Возвращает false только если очередь переполнена.    
+bool log_ring_append(int16_t t_cpu_x10, int16_t t_rtc_x10, int16_t t_clim_x10,    
+                     uint16_t press_x10, uint16_t humid_x10);    
   
 // Сбросить отложенные записи во Flash. Вызывать из st_idle() каждый цикл.  
 void log_ring_flush_deferred();  

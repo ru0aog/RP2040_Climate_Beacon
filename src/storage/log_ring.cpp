@@ -184,34 +184,22 @@ static bool lr_write_rec(const LogRec* rec) {
   return true;  
 }  
   
-// ----------------------------------------------------------------------------  
-// Публичный append: собрать LogRec, во Flash или в очередь  
-// ----------------------------------------------------------------------------  
-static int16_t lr_f_to_x10(float v) {  
-  return isnan(v) ? INT16_MIN : (int16_t)lroundf(v * 10.0f);  
-}  
-static uint16_t lr_f_to_ux10(float v) {  
-  return isnan(v) ? UINT16_MAX : (uint16_t)lroundf(v * 10.0f);  
-}  
-  
-static int16_t lr_cpu_temp_x10() {  
-  // ADC4 — внутренний датчик RP2040; analogReadTemp() ядра earlephilhower  
-  float t = analogReadTemp();  
-  return isnan(t) ? INT16_MIN : (int16_t)lroundf(t * 10.0f);  
-}  
-  
-bool log_ring_append(const SensorData* d) {  
-  LogRec rec;  
-  memset(&rec, 0xFF, sizeof(rec));      // padding/reserved = 0xFF  
-  rec.seq       = s_next_seq;  
-  rec.epoch     = rtc_epoch();  
-  rec.t_cpu_x10 = lr_cpu_temp_x10();  
-  rec.t_rtc_x10 = rtc_temperature_x10();  
-  rec.t_clim_x10 = d ? lr_f_to_x10(d->temp_c)    : INT16_MIN;  
-  rec.press_x10  = d ? lr_f_to_ux10(d->press_hpa) : UINT16_MAX;  
-  rec.humid_x10  = d ? lr_f_to_ux10(d->humid_pct) : UINT16_MAX;  
-  rec.reserved  = 0xFFFF;  
-  rec.crc32     = lr_crc32((const uint8_t*)&rec, 28);  
+// ----------------------------------------------------------------------------    
+// Публичный append: собрать LogRec, во Flash или в очередь    
+// ----------------------------------------------------------------------------    
+bool log_ring_append(int16_t t_cpu_x10, int16_t t_rtc_x10, int16_t t_clim_x10,    
+                     uint16_t press_x10, uint16_t humid_x10) {    
+  LogRec rec;    
+  memset(&rec, 0xFF, sizeof(rec));      // padding/reserved = 0xFF    
+  rec.seq        = s_next_seq;    
+  rec.epoch      = rtc_epoch();    
+  rec.t_cpu_x10  = t_cpu_x10;    
+  rec.t_rtc_x10  = t_rtc_x10;    
+  rec.t_clim_x10 = t_clim_x10;    
+  rec.press_x10  = press_x10;    
+  rec.humid_x10  = humid_x10;    
+  rec.reserved   = 0xFFFF;    
+  rec.crc32      = lr_crc32((const uint8_t*)&rec, 28);    
   
   // Flash недоступен во время TX — в очередь  
   if (rt.is_transmitting) {  
