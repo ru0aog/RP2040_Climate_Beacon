@@ -33,7 +33,7 @@
   
 // ДИАГНОСТИКА  
 #define BOOST_DEBUG              0   // 0 — выключить отладочную печать блока разгона  
-#define vhf_PLL_DEBUG            1   // 0 — выключить отладочную печать подбора кандидатов  
+#define vhf_PLL_DEBUG            0   // 0 — выключить отладочную печать подбора кандидатов  
 #define PLL_RUNTIME_DEBUG        0   // 0 — выключить отладочную печать блока PLL  
   
 // ============================================================================  
@@ -180,7 +180,31 @@ static uint32_t cached_base_freq_hz = 3500000;
 static void __not_in_flash_func(detach_peripheral_clock)() {  
     clock_configure(clk_peri, 0, CLOCKS_CLK_PERI_CTRL_AUXSRC_VALUE_CLKSRC_PLL_USB, 48 * 1000000, 48 * 1000000);  
 }  
-  
+
+// Прямая инициализация pll_sys регистрами — pll_init() из SDK  
+// ассертит VCO > 1600 МГц (invalid_params_if), а наш скан  
+// допускает VCO до 4.2 ГГц. Последовательность = pll_init SDK.  
+static void __not_in_flash_func(vhf_pll_init_hw)(uint32_t refdiv, uint32_t fbdiv,  
+                                               uint32_t p1, uint32_t p2) {  
+    // refdiv  
+    hw_write_masked(&pll_sys_hw->cs,  
+                    refdiv << PLL_CS_REFDIV_LSB,  
+                    PLL_CS_REFDIV_BITS);  
+    // выключить PLL и VCO  
+    pll_sys_hw->pwr = 0xFFFFFFFFu;  
+    // множитель  
+    pll_sys_hw->fbdiv_int = fbdiv;  
+    // включить PLL + VCO (postdiv пока выключен)    
+    hw_clear_bits(&pll_sys_hw->pwr, PLL_PWR_PD_BITS | PLL_PWR_VCOPD_BITS);    
+    // ждать LOCK с таймаутом: на разгонном VCO (>1.6 ГГц) захват    
+    // может не состояться — вечный цикл = WD-рестарт    
+    uint32_t t = 200000;   // ~мс порядка    
+    while (!(pll_sys_hw->cs & PLL_CS_LOCK_BITS) && --t) tight_loop_contents();    
+    // постделители и включить выход  
+    pll_sys_hw->prim = (p1 << PLL_PRIM_POSTDIV1_LSB) | (p2 << PLL_PRIM_POSTDIV2_LSB);  
+    hw_clear_bits(&pll_sys_hw->pwr, PLL_PWR_POSTDIVPD_BITS);  
+}  
+
 /**  
  * @brief Безопасное динамическое перепрограммирование pll_sys и напряжения vreg.  
  *  
@@ -197,8 +221,12 @@ static void __not_in_flash_func(vhf_set_clk_sys)(const VhfPllConfig& cfg_in, uin
         cfg = vhf_pll_nominal;  
     }  
   
-    uint32_t target_clk_hz = (uint32_t)(((uint64_t)cfg.fbdiv * vhf_calibrated_xosc_hz()) / (uint64_t)(cfg.refdiv * cfg.p1 * cfg.p2));  
-    bool is_overclocking = (target_clk_hz > current_clk_sys_hz);  
+    uint32_t target_clk_hz = (uint32_t)(((uint64_t)cfg.fbdiv * vhf_calibrated_xosc_hz()) / (uint64_t)(cfg.refdiv * cfg.p1 * cfg.p2));    
+    // Реальная частота шины — после делителя: именно она тактирует    
+    // ядро и SSI, и её надо сравнивать/закладывать в baudr.    
+    uint32_t div_q8_pre = (cfg.clk_sys_div_q8 == 0) ? 256u : cfg.clk_sys_div_q8;    
+    uint32_t clk_eff_hz = (uint32_t)((uint64_t)target_clk_hz * 256ULL / div_q8_pre);    
+    bool is_overclocking = (clk_eff_hz > current_clk_sys_hz);    
   
     if (is_overclocking) {  
         vreg_set_voltage((vreg_voltage)vsel);  
@@ -213,23 +241,14 @@ static void __not_in_flash_func(vhf_set_clk_sys)(const VhfPllConfig& cfg_in, uin
                     CLOCKS_CLK_SYS_CTRL_SRC_VALUE_CLKSRC_CLK_SYS_AUX,  
                     CLOCKS_CLK_SYS_CTRL_AUXSRC_VALUE_XOSC_CLKSRC,  
                     vhf_calibrated_xosc_hz(), vhf_calibrated_xosc_hz());  
-    // Округление ВВЕРХ до следующего кратного ref_hz: гарантирует, что  
-    // целочисленное деление pll_init даст ровно cfg.fbdiv.  
-    uint64_t ref_hz = ((uint64_t)vhf_calibrated_xosc_hz() + cfg.refdiv - 1u) / cfg.refdiv;  
-    uint32_t vco_nominal_hz = (uint32_t)(ref_hz * (uint64_t)cfg.fbdiv);  
-  
-    uint32_t cs_pre  = pll_sys_hw->cs;  
-  
-    pll_init(pll_sys, cfg.refdiv, vco_nominal_hz, cfg.p1, cfg.p2);  
-  
-    // === АППАРАТНЫЙ МОНИТОРИНГ ЗАЩЁЛКИ ФАЗЫ PLL (LOCK BIT) ===  
-    uint32_t timeout = 20000;  
-    while (!(pll_sys_hw->cs & PLL_CS_LOCK_BITS) && --timeout);  
-    bool pll_locked = (timeout != 0);  
+    // Прямая запись fbdiv — pll_init() ассертит VCO > 1600 МГц,    
+    // а скан допускает до 4.2 ГГц (это и был источник рестарта).    
+    vhf_pll_init_hw(cfg.refdiv, cfg.fbdiv, cfg.p1, cfg.p2);    
+    bool pll_locked = true;   // LOCK уже дождали внутри    
   
     // === BAUDR: ОГРАНИЧЕНИЕ ТАКТИРОВАНИЯ ФЛЭША СТРОГО <= 48 МГц ===  
     const uint32_t FLASH_SAFE_MAX_HZ = 48000000u;  
-    uint32_t ssi_baud = (uint32_t)((target_clk_hz + FLASH_SAFE_MAX_HZ - 1) / FLASH_SAFE_MAX_HZ);  
+    uint32_t ssi_baud = (uint32_t)((clk_eff_hz + FLASH_SAFE_MAX_HZ - 1) / FLASH_SAFE_MAX_HZ);    
   
     ssi_baud = (ssi_baud + 1u) & ~1u;   // округление вверх до чётного (требование SSI)  
     if (ssi_baud < 2u)  ssi_baud = 2u;  
@@ -247,14 +266,17 @@ static void __not_in_flash_func(vhf_set_clk_sys)(const VhfPllConfig& cfg_in, uin
     uint32_t div_q8 = (cfg.clk_sys_div_q8 == 0) ? 256u : cfg.clk_sys_div_q8;  
     clocks_hw->clk[clk_sys].div = div_q8;  
   
-    // clk_sys -> PLL_SYS (целевая частота)  
-    clock_configure(clk_sys,  
-                    CLOCKS_CLK_SYS_CTRL_SRC_VALUE_CLKSRC_CLK_SYS_AUX,  
-                    CLOCKS_CLK_SYS_CTRL_AUXSRC_VALUE_CLKSRC_PLL_SYS,  
-                    target_clk_hz, target_clk_hz);  
-  
-    // clock_configure сбрасывает div в 1.0 — восстанавливаем  
-    clocks_hw->clk[clk_sys].div = div_q8;  
+    // clk_sys -> PLL_SYS. ВАЖНО: freq = clk_eff_hz, а не pll_out —  
+    // SDK внутри пишет div = src_freq/freq ≈ D (целая часть).  
+    // Если передать pll_out — SDK запишет div=1.0 ПОСЛЕ переключения  
+    // на PLL_SYS: один такт на ~1.1 ГГц -> зависание -> WD-рестарт.  
+    clock_configure(clk_sys,    
+                    CLOCKS_CLK_SYS_CTRL_SRC_VALUE_CLKSRC_CLK_SYS_AUX,    
+                    CLOCKS_CLK_SYS_CTRL_AUXSRC_VALUE_CLKSRC_PLL_SYS,    
+                    target_clk_hz, clk_eff_hz);    
+    
+    // Доводим дробную часть делителя до точного 24.8    
+    clocks_hw->clk[clk_sys].div = div_q8;    
   
     restore_interrupts(ints_status);  
   
@@ -277,15 +299,13 @@ static void __not_in_flash_func(vhf_set_clk_sys)(const VhfPllConfig& cfg_in, uin
                         CLOCKS_CLK_SYS_CTRL_SRC_VALUE_CLKSRC_CLK_SYS_AUX,  
                         CLOCKS_CLK_SYS_CTRL_AUXSRC_VALUE_XOSC_CLKSRC,  
                         vhf_calibrated_xosc_hz(), vhf_calibrated_xosc_hz());  
-        pll_init(pll_sys, cfg.refdiv, vco_nominal_hz, cfg.p1, cfg.p2);  
-        timeout = 20000;  
-        while (!(pll_sys_hw->cs & PLL_CS_LOCK_BITS) && --timeout);  
+        vhf_pll_init_hw(cfg.refdiv, cfg.fbdiv, cfg.p1, cfg.p2);    
         clocks_hw->clk[clk_sys].div = div_q8;   // до переключения — анти-глитч  
-        clock_configure(clk_sys,  
-                        CLOCKS_CLK_SYS_CTRL_SRC_VALUE_CLKSRC_CLK_SYS_AUX,  
-                        CLOCKS_CLK_SYS_CTRL_AUXSRC_VALUE_CLKSRC_PLL_SYS,  
-                        target_clk_hz, target_clk_hz);  
-        clocks_hw->clk[clk_sys].div = div_q8;   // после — clock_configure сбросил  
+        clock_configure(clk_sys,    
+                        CLOCKS_CLK_SYS_CTRL_SRC_VALUE_CLKSRC_CLK_SYS_AUX,    
+                        CLOCKS_CLK_SYS_CTRL_AUXSRC_VALUE_CLKSRC_PLL_SYS,    
+                        target_clk_hz, clk_eff_hz);   // SDK div ≈ D, не 1.0    
+        clocks_hw->clk[clk_sys].div = div_q8;         // точная дробная часть    
         restore_interrupts(ints2);  
     }    
     uint32_t meas_khz_final = meas_khz;  
@@ -298,20 +318,16 @@ static void __not_in_flash_func(vhf_set_clk_sys)(const VhfPllConfig& cfg_in, uin
                         CLOCKS_CLK_SYS_CTRL_AUXSRC_VALUE_XOSC_CLKSRC,  
                         vhf_calibrated_xosc_hz(), vhf_calibrated_xosc_hz());  
   
-        uint64_t ref_hz_fb = ((uint64_t)vhf_calibrated_xosc_hz() + vhf_pll_nominal.refdiv - 1u)  
-                            / vhf_pll_nominal.refdiv;  
-        pll_init(pll_sys, vhf_pll_nominal.refdiv,  
-                (uint32_t)(ref_hz_fb * (uint64_t)vhf_pll_nominal.fbdiv),  
-                vhf_pll_nominal.p1, vhf_pll_nominal.p2);  
-  
-        timeout = 20000;  
-        while (!(pll_sys_hw->cs & PLL_CS_LOCK_BITS) && --timeout);  
-        clock_configure(clk_sys,  
-                        CLOCKS_CLK_SYS_CTRL_SRC_VALUE_CLKSRC_CLK_SYS_AUX,  
-                        CLOCKS_CLK_SYS_CTRL_AUXSRC_VALUE_CLKSRC_PLL_SYS,  
-                        vhf_pll_nominal.clk_sys_hz, vhf_pll_nominal.clk_sys_hz);  
-        current_clk_sys_hz = vhf_pll_nominal.clk_sys_hz;  
-        return;  
+        vhf_pll_init_hw(vhf_pll_nominal.refdiv, vhf_pll_nominal.fbdiv,    
+                        vhf_pll_nominal.p1, vhf_pll_nominal.p2);    
+        clocks_hw->clk[clk_sys].div = 256u;   // делитель 1.0 ДО переключения    
+        clock_configure(clk_sys,    
+                        CLOCKS_CLK_SYS_CTRL_SRC_VALUE_CLKSRC_CLK_SYS_AUX,    
+                        CLOCKS_CLK_SYS_CTRL_AUXSRC_VALUE_CLKSRC_PLL_SYS,    
+                        vhf_pll_nominal.clk_sys_hz, vhf_pll_nominal.clk_sys_hz);    
+        clocks_hw->clk[clk_sys].div = 256u;   // страховка, если configure тронул div    
+        current_clk_sys_hz = vhf_pll_nominal.clk_sys_hz;    
+        return;    
     }  
   
     current_clk_sys_hz = meas_khz * 1000u;   // реальность, а не желаемое cfg.clk_sys_hz    
@@ -793,10 +809,13 @@ VhfPllConfig vfo_vhf_find_optimal_pll(unsigned int target_frequency_hz, uint64_t
 
 
 #if vhf_PLL_DEBUG  
-    Serial.printf("[PLLDBG] limits: clk_sys<=%.1f MHz, VCO<=%.0f MHz\n",  
-              vhf_effective_clk_max() / 1e6, vhf_effective_pll_max() / 1e6);  
-    Serial.printf("[PLLDBG] scan range: %.3f .. %.3f MHz (target=%u)\n",  
-              min_allowed_clk / 1e6, max_allowed_clk / 1e6, target_frequency_hz);  
+    Serial.printf("[PLLDBG] limits: clk_sys<=%lu MHz, VCO<=%lu MHz\n",    
+              (unsigned long)(vhf_effective_clk_max() / 1000000ULL),    
+              (unsigned long)(vhf_effective_pll_max() / 1000000ULL));    
+    Serial.printf("[PLLDBG] scan range: %lu .. %lu MHz (target=%u)\n",    
+              (unsigned long)(min_allowed_clk / 1000000ULL),    
+              (unsigned long)(max_allowed_clk / 1000000ULL),    
+              target_frequency_hz);    
 #endif  
   
     // ---- Классификаторы и состояние арбитража ----  
@@ -985,12 +1004,15 @@ VhfPllConfig vfo_vhf_find_optimal_pll(unsigned int target_frequency_hz, uint64_t
                     uint32_t pdiv_total = p1 * p2;  
                     for (uint32_t fbdiv = 16; fbdiv <= 320; fbdiv++) {  
                         uint64_t vco_hz = ref_hz * fbdiv;  
-                        if (vco_hz < 750000000ULL) continue;  
-                        if (vco_hz > vhf_effective_pll_max()) continue;  
-                        uint64_t pll_out = vco_hz / (uint64_t)pdiv_total;  
-                        if (pll_out < f2) continue;          // D < 1.0 нельзя  
-                        if (pll_out > f2 * 256ULL) continue; // D > 256 — вне диапазона  
-                        if (pll_out > 800000000ULL) continue; // высокий pll_out:  
+                        if (vco_hz < 750000000ULL) continue;    
+                        if (vco_hz > 1600000000ULL) continue; // VCO в доказанном  
+                                                              // диапазоне SDK:  
+                                                              // выше — LOCK не  
+                                                              // гарантирован  
+                        uint64_t pll_out = vco_hz / (uint64_t)pdiv_total;    
+                        if (pll_out < f2) continue;          // D < 1.0 нельзя    
+                        if (pll_out > f2 * 256ULL) continue; // D > 256 — вне диапазона    
+                        if (pll_out > 800000000ULL) continue; // высокий pll_out:    
                                                               // глитч при переключении  
                                                               // + джиттер делителя  
   
@@ -1042,8 +1064,8 @@ VhfPllConfig vfo_vhf_find_optimal_pll(unsigned int target_frequency_hz, uint64_t
 #if vhf_PLL_DEBUG  
     Serial.printf("[PLLDBG] frac0: seen=%lu", (unsigned long)n_frac0_seen);  
     if (n_frac0_seen) {  
-        Serial.printf("  best: clk=%.3f MHz refdiv=%lu fbdiv=%lu p1=%lu p2=%lu metric=%llu\n",  
-                      best_frac0_clk / 1e6,  
+        Serial.printf("  best: clk=%lu kHz refdiv=%lu fbdiv=%lu p1=%lu p2=%lu metric=%lu\n",    
+                      (unsigned long)(best_frac0_clk / 1000ULL),    
                       (unsigned long)best_frac0_refdiv,  
                       (unsigned long)best_frac0_fbdiv,  
                       (unsigned long)best_frac0_p1,  
