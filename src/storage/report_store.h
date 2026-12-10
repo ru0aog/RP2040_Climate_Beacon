@@ -25,6 +25,7 @@ bool     report_store_append(const char name83[12],
 // k-й от старейшего: name83 — 12 байт без NUL; false — нет записи    
 bool     report_store_get(uint8_t k, char name83[12], uint32_t* epoch,    
                           const uint8_t** text, uint32_t* len);    
-void     report_store_wipe();                 // стереть всё окно  
-bool     report_store_dirty();                // флаг «каталог устарел»  
-void     report_store_clear_dirty();
+uint8_t  report_store_count();                // число валидных отчётов  
+void     report_store_wipe();                 // стереть всё окно    
+bool     report_store_dirty();                // флаг «каталог устарел»    
+void     report_store_clear_dirty();  
