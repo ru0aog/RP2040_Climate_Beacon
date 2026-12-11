@@ -6,7 +6,8 @@
  *   - pll_sys пересаживается на 144 МГц (fbdiv=96 p1=4 p2=2, VCO=1152 МГц);  
  *   - clk_usb/clk_adc -> pll_sys/3 = 48 МГц (USB живёт независимо от pll_usb);  
  *   - clk_rtc -> pll_sys/3072 = 46875 Гц; clk_peri -> clk_sys;  
- *   - pll_usb свободен: VCO 750..1600 МГц -> postdiv -> clk_gpout0 -> GP21;  
+ *   - pll_usb свободен: VCO 400..3500 МГц -> postdiv -> clk_gpout0 -> GP21;    
+ *     (потолок входа делителя GPOUT измерен: 752 МГц работает, 776 — срыв)    
  *   - делитель GPOUT 24.8: целый — чистый меандр; дробный — точность ~Гц  
  *     с джиттером (для clk_sys дробь запрещена, для GPOUT — допустима).  
  *  
@@ -21,11 +22,11 @@
 #define GP_FREQ_MIN_HZ   30000000UL  
 #define GP_FREQ_MAX_HZ  150000000UL  
   
-#define GP_VCO_MIN_HZ   750000000ULL  
-#define GP_VCO_MAX_HZ  1600000000ULL  
-#define GP_PLL_OUT_MAX  400000000ULL   // потолок входа делителя GPOUT  
+#define GP_VCO_MIN_HZ   400000000ULL  
+#define GP_VCO_MAX_HZ  3500000000ULL  
+#define GP_PLL_OUT_MAX  750000000ULL   // потолок входа делителя GPOUT  
   
-#define GP_CLEAN_ERR_HZ  500           // чистый узел берём, если err <= 500 Гц  
+#define GP_CLEAN_ERR_HZ  10            // чистый узел берём, если err <= 10 Гц  
   
 /* Конфигурация PLL_USB + делителя GPOUT */  
 struct GpPllConfig {  
@@ -48,8 +49,8 @@ struct GpPlan {
    Вызывать один раз перед первым GPRAW. Возвращает false при срыве LOCK. */  
 bool    vfo_gp_init(void);  
   
-/* Сухой поиск ближайшей раскладки (гибрид: чистый узел при err<=500 Гц,  
-   иначе лучший дробный). ВЧ не включается. */  
+/* Сухой поиск ближайшей раскладки (гибрид: чистый узел при err<=10 Гц,    
+   иначе лучший дробный). ВЧ не включается. */    
 GpPlan  vfo_gp_find_nearest(uint32_t freq_hz);  
   
 /* Применить готовую раскладку: pll_usb + clk_gpout на pin (GP21/23/24/25). */  

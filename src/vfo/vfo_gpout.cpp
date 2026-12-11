@@ -185,26 +185,30 @@ GpPlan vfo_gp_find_nearest(uint32_t freq_hz) {
     GpPlan best_clean; memset(&best_clean, 0, sizeof(best_clean));  
     best.err_hz = INT32_MAX; best_clean.err_hz = INT32_MAX;  
   
-    uint64_t xosc = vhf_calibrated_xosc_hz();  
-    uint64_t f = freq_hz;  
-  
-    // Перебор postdiv и fbdiv; refdiv=1 (сетка VCO 12 МГц достаточна —  
-    // тонкую подстройку даёт дробный делитель GPOUT).  
-    for (uint32_t p1 = 1; p1 <= 7; p1++) {  
-        for (uint32_t p2 = 1; p2 <= 7; p2++) {  
-            uint32_t pd = p1 * p2;  
-            // Аналитический диапазон fbdiv: VCO в [GP_VCO_MIN..GP_VCO_MAX]  
-            // и pll_out >= f (делитель >= 1).  
-            uint64_t fb_lo = (GP_VCO_MIN_HZ + xosc - 1) / xosc;  
-            uint64_t fb_hi = GP_VCO_MAX_HZ / xosc;  
-            uint64_t fb_need = (f * pd + xosc - 1) / xosc;  // pll_out >= f  
-            if (fb_need > fb_lo) fb_lo = fb_need;  
-            if (fb_hi > 320) fb_hi = 320;  
-            if (fb_lo < 16) fb_lo = 16;  
-  
-            for (uint32_t fb = (uint32_t)fb_lo; fb <= (uint32_t)fb_hi; fb++) {  
-                uint64_t pll_out = xosc * fb / pd;  
-                if (pll_out > GP_PLL_OUT_MAX) continue;  
+    uint64_t xosc = vhf_calibrated_xosc_hz();    
+    uint64_t f = freq_hz;    
+    
+    // Перебор refdiv -> postdiv -> fbdiv. refdiv>1 даёт мелкий шаг VCO    
+    // (xosc/refdiv) — плотную сетку pll_out и точность ~единицы Гц.    
+    for (uint32_t refdiv = 1; refdiv <= 63; refdiv++) {      
+        uint64_t ref_hz = xosc / refdiv;      
+        if (ref_hz < 1000000u) break;          // вход VCO < 1 МГц — дальше нет смысла  
+    for (uint32_t p1 = 1; p1 <= 7; p1++) {    
+        for (uint32_t p2 = 1; p2 <= 7; p2++) {    
+            uint32_t pd = p1 * p2;    
+            // Аналитический диапазон fbdiv: VCO в [GP_VCO_MIN..GP_VCO_MAX]    
+            // и pll_out >= f (делитель >= 1).    
+            uint64_t fb_lo = (GP_VCO_MIN_HZ + ref_hz - 1) / ref_hz;    
+            uint64_t fb_hi = GP_VCO_MAX_HZ / ref_hz;    
+            uint64_t fb_need = (f * pd + ref_hz - 1) / ref_hz;  // pll_out >= f    
+            if (fb_need > fb_lo) fb_lo = fb_need;    
+            if (fb_hi > 320) fb_hi = 320;    
+            if (fb_lo < 16) fb_lo = 16;    
+            if (fb_lo > fb_hi) continue;    
+    
+            for (uint32_t fb = (uint32_t)fb_lo; fb <= (uint32_t)fb_hi; fb++) {    
+                uint64_t pll_out = ref_hz * fb / pd;    
+                if (pll_out > GP_PLL_OUT_MAX) continue;    
   
                 // Идеальный делитель 24.8  
                 uint64_t ideal_q8 = (pll_out * 256ULL + f / 2) / f;  
@@ -212,37 +216,39 @@ GpPlan vfo_gp_find_nearest(uint32_t freq_hz) {
   
                 // Кандидаты: округлённый дробный и его целая часть  
                 uint64_t cand[2] = { ideal_q8, ideal_q8 & ~0xFFULL };  
-                for (int c = 0; c < 2; c++) {  
-                    uint64_t dq8 = cand[c];  
-                    if (dq8 < 256 || dq8 > 0xFFFFFFULL) continue;  
+                for (int c = 0; c < 2; c++) {    
+                    uint64_t dq8 = cand[c];    
+                    if (dq8 < 256 || dq8 > 0xFFFFFFULL) continue;    
+                    if ((dq8 & 0xFFu) && dq8 < 512) continue;  // дробь при int<2 не работает  
                     uint64_t fa = pll_out * 256ULL / dq8;  
                     int64_t err = (int64_t)fa - (int64_t)f;  
                     uint64_t aerr = (err < 0) ? (uint64_t)(-err) : (uint64_t)err;  
                     bool clean = ((dq8 & 0xFFu) == 0);  
   
-                    if (aerr < (uint64_t)llabs(best.err_hz)) {  
-                        best.pll.refdiv = 1; best.pll.fbdiv = fb;  
+                    if (aerr < (uint64_t)llabs(best.err_hz)) {    
+                        best.pll.refdiv = refdiv; best.pll.fbdiv = fb; 
                         best.pll.p1 = p1; best.pll.p2 = p2;  
                         best.pll.gpout_div_q8 = (uint32_t)dq8;  
                         best.f_act_hz = (uint32_t)fa;  
                         best.err_hz = (int32_t)err;  
                         best.clean = clean; best.valid = true;  
                     }  
-                    if (clean && aerr < (uint64_t)llabs(best_clean.err_hz)) {  
-                        best_clean.pll.refdiv = 1; best_clean.pll.fbdiv = fb;  
+                    if (clean && aerr < (uint64_t)llabs(best_clean.err_hz)) {    
+                        best_clean.pll.refdiv = refdiv; best_clean.pll.fbdiv = fb;
                         best_clean.pll.p1 = p1; best_clean.pll.p2 = p2;  
                         best_clean.pll.gpout_div_q8 = (uint32_t)dq8;  
                         best_clean.f_act_hz = (uint32_t)fa;  
                         best_clean.err_hz = (int32_t)err;  
                         best_clean.clean = true; best_clean.valid = true;  
                     }  
-                    if (clean && err == 0) return best_clean;  // точное чистое  
-                }  
-            }  
-        }  
-    }  
-  
-    // Гибрид: чистый узел в пределах GP_CLEAN_ERR_HZ — иначе лучший дробный  
+                    if (clean && err == 0) return best_clean;  // точное чистое    
+                }    
+            }    
+        }    
+    }    
+    }  // refdiv    
+    
+    // Гибрид: чистый узел в пределах GP_CLEAN_ERR_HZ — иначе лучший дробный    
     if (best_clean.valid && llabs(best_clean.err_hz) <= GP_CLEAN_ERR_HZ)  
         return best_clean;  
     return best;  
@@ -257,7 +263,8 @@ bool vfo_gp_tune_raw(uint8_t pin, const GpPllConfig* pll) {
     if (pll->refdiv < 1 || pll->refdiv > 63) return false;  
     if (pll->fbdiv < 16 || pll->fbdiv > 320) return false;  
     if (pll->p1 < 1 || pll->p1 > 7 || pll->p2 < 1 || pll->p2 > 7) return false;  
-    if (pll->gpout_div_q8 < 256u || pll->gpout_div_q8 > 0xFFFFFFu) return false;  
+    if (pll->gpout_div_q8 < 256u || pll->gpout_div_q8 > 0xFFFFFFu) return false;    
+    if ((pll->gpout_div_q8 & 0xFFu) && pll->gpout_div_q8 < 512u) return false;  
     if (!gp_clk_for_pin(pin, &gp_clk_idx)) return false;  
     if (!gp_inited && !vfo_gp_init()) return false;  
   
