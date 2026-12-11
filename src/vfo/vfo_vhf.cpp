@@ -120,35 +120,6 @@ static vreg_voltage vsel_for(uint64_t clk_hz) {
     return VREG_VOLTAGE_DEFAULT;    
 }  
 
-// Прямая установка pll_sys регистрами
-// Функция ожидает захвата системной ФАПЧ (PLL) микроконтроллера RP2040, 
-// настраивает её выходные пост-делители и включает выходной каскад, возвращая статус успешности операции
-static bool __not_in_flash_func(vhf_set_pll_sys)(uint32_t refdiv, uint32_t fbdiv, uint32_t p1, uint32_t p2) {
-    // Полностью отключаем питание PLL, VCO и пост-делителей перед сменой коэффициентов.
-    // Это сбрасывает флаг PLL_CS_LOCK_BITS и защищает от сбоев при изменении fbdiv.
-    pll_sys_hw->pwr = PLL_PWR_PD_BITS | PLL_PWR_VCOPD_BITS | PLL_PWR_POSTDIVPD_BITS;
-    // Записываем делитель опорной частоты (REFDIV) и множитель обратной связи (FBDIV)
-    pll_sys_hw->cs = refdiv & PLL_CS_REFDIV_BITS;
-    pll_sys_hw->fbdiv_int = fbdiv & PLL_FBDIV_INT_BITS;
-    // Включаем питание самого блока PLL и ГУН (VCO), но пост-делители пока держим выключенными
-    hw_clear_bits(&pll_sys_hw->pwr, PLL_PWR_PD_BITS | PLL_PWR_VCOPD_BITS);
-    // Ждём стабилизации и захвата частоты VCO (флаг LOCK) с таймаутом
-    uint32_t t = 200000;  // кол-во итераций ожидания
-    while (!(pll_sys_hw->cs & PLL_CS_LOCK_BITS) && --t) {
-        tight_loop_contents();}
-    // Если за отведённое время VCO не вышел на режим — прерываем настройку
-    if (!(pll_sys_hw->cs & PLL_CS_LOCK_BITS)) {
-        return false;}
-    // Настраиваем выходные пост-делители (POSTDIV1 и POSTDIV2)
-    pll_sys_hw->prim =
-        ((p1 << PLL_PRIM_POSTDIV1_LSB) & PLL_PRIM_POSTDIV1_BITS) |
-        ((p2 << PLL_PRIM_POSTDIV2_LSB) & PLL_PRIM_POSTDIV2_BITS);
-    // Подаём питание на пост-делители — теперь сигнал подан на выход pll_sys
-    hw_clear_bits(&pll_sys_hw->pwr, PLL_PWR_POSTDIVPD_BITS);
-    // установка прошла успешно
-    return true;
-}
-
 // Безопасное динамическое перепрограммирование pll_sys, clk_sys и напряжения vreg
 static void __not_in_flash_func(vhf_set_clk_sys)(const VhfPllConfig& cfg_in, uint32_t vsel) {  
     VhfPllConfig cfg = cfg_in;  
@@ -175,20 +146,31 @@ static void __not_in_flash_func(vhf_set_clk_sys)(const VhfPllConfig& cfg_in, uin
                     CLOCKS_CLK_SYS_CTRL_AUXSRC_VALUE_XOSC_CLKSRC,  
                     xosc_hz, xosc_hz); 
 
-    // установить делители и перезапустить PLL; при срыве захвата — откат на номинал
-    if (!vhf_set_pll_sys(cfg.refdiv, cfg.fbdiv, cfg.p1, cfg.p2)) {
-        cfg = vhf_pll_nominal;
-        if (cfg.refdiv == 0) cfg.refdiv = 1;
-        
-        target_clk_hz = (uint32_t)(((uint64_t)cfg.fbdiv * xosc_hz) / (uint64_t)(cfg.refdiv * cfg.p1 * cfg.p2));
-        div_q8 = (cfg.clk_sys_div_q8 == 0) ? 256u : cfg.clk_sys_div_q8;
-        clk_eff_hz = (uint32_t)((uint64_t)target_clk_hz * 256ULL / div_q8);
-        vsel = vsel_for(clk_eff_hz);
-        is_overclocking = (clk_eff_hz > current_clk_sys_hz);
-
-        // Запускаем PLL на номинальных параметрах
-        vhf_set_pll_sys(cfg.refdiv, cfg.fbdiv, cfg.p1, cfg.p2);
-    }
+    // Округление ВВЕРХ до кратного ref_hz — как в tonegen, чтобы pll_init  
+    // целочисленным делением получил ровно cfg.fbdiv  
+    uint64_t ref_hz = (xosc_hz + cfg.refdiv - 1u) / cfg.refdiv;  
+    uint32_t vco_hz = (uint32_t)(ref_hz * (uint64_t)cfg.fbdiv);  
+  
+    pll_init(pll_sys, cfg.refdiv, vco_hz, cfg.p1, cfg.p2);  
+  
+    // Мониторинг LOCK с таймаутом; при срыве — откат на номинал  
+    uint32_t timeout = 20000;  
+    while (!(pll_sys_hw->cs & PLL_CS_LOCK_BITS) && --timeout);  
+    if (!timeout) {  
+        cfg = vhf_pll_nominal;  
+        if (cfg.refdiv == 0) cfg.refdiv = 1;  
+        target_clk_hz = (uint32_t)(((uint64_t)cfg.fbdiv * xosc_hz) / (uint64_t)(cfg.refdiv * cfg.p1 * cfg.p2));  
+        div_q8 = (cfg.clk_sys_div_q8 == 0) ? 256u : cfg.clk_sys_div_q8;  
+        clk_eff_hz = (uint32_t)((uint64_t)target_clk_hz * 256ULL / div_q8);  
+        vsel = vsel_for(clk_eff_hz);  
+        is_overclocking = (clk_eff_hz > current_clk_sys_hz);  
+  
+        ref_hz = (xosc_hz + cfg.refdiv - 1u) / cfg.refdiv;  
+        vco_hz = (uint32_t)(ref_hz * (uint64_t)cfg.fbdiv);  
+        pll_init(pll_sys, cfg.refdiv, vco_hz, cfg.p1, cfg.p2);  
+        timeout = 20000;  
+        while (!(pll_sys_hw->cs & PLL_CS_LOCK_BITS) && --timeout);  
+    }  
     // органичитель частоты флэша
     const uint32_t FLASH_SAFE_MAX_HZ = 48000000u;
     // посчитать делитель частоты флэша под итоговую clk_eff_hz (с учётом возможного отката)
@@ -201,39 +183,18 @@ static void __not_in_flash_func(vhf_set_clk_sys)(const VhfPllConfig& cfg_in, uin
     ssi_hw->baudr  = ssi_baud;  
     ssi_hw->ssienr = 1;                 // включить обратно  
   
-    // Порядок пересадки clk_sys на PLL_SYS (как в SDK clock_configure):  
-    // 0) SRC -> clk_ref через glitchless-мультиплексор.  
-    //    AUXSRC нельзя трогать при SRC=AUX: aux-мукс НЕ glitchless,  
-    //    переключение на лету даёт выброс в clk_sys -> зависание.  
-    hw_write_masked(&clocks_hw->clk[clk_sys].ctrl,  
-        CLOCKS_CLK_SYS_CTRL_SRC_VALUE_CLK_REF  
-            << CLOCKS_CLK_SYS_CTRL_SRC_LSB,  
-        CLOCKS_CLK_SYS_CTRL_SRC_BITS);  
-    // ждём, пока glitchless-мукс реально переключится  
-    while (!(clocks_hw->clk[clk_sys].selected & (1u << CLOCKS_CLK_SYS_CTRL_SRC_VALUE_CLK_REF)))  
-        tight_loop_contents();  
+    // clk_sys -> PLL_SYS через SDK: clock_configure сам пишет делитель  
+    // (src_freq/freq в 24.8) и пересаживает SRC в правильном порядке.  
+    // Передаём src_freq=pll_out, freq=clk_eff — SDK выставит div сам.  
+    clock_configure(clk_sys,  
+                    CLOCKS_CLK_SYS_CTRL_SRC_VALUE_CLKSRC_CLK_SYS_AUX,  
+                    CLOCKS_CLK_SYS_CTRL_AUXSRC_VALUE_CLKSRC_PLL_SYS,  
+                    target_clk_hz, clk_eff_hz);  
   
-    // 1) AUXSRC = PLL_SYS — теперь aux-мукс не в эфире, менять безопасно  
-    hw_write_masked(&clocks_hw->clk[clk_sys].ctrl,  
-        CLOCKS_CLK_SYS_CTRL_AUXSRC_VALUE_CLKSRC_PLL_SYS  
-            << CLOCKS_CLK_SYS_CTRL_AUXSRC_LSB,  
-        CLOCKS_CLK_SYS_CTRL_AUXSRC_BITS);  
-  
-    // 2) Делитель CLK_SYS (24.8) — ДО переключения SRC на aux.  
-    //    clock_configure() здесь использовать нельзя: он сбрасывает div в 1.0  
-    //    и пересаживает clk_sys на полный pll_out (до 800 МГц) — зависание.  
+    // SDK округляет делитель вверх — перезаписываем ТОЧНЫМ div_q8 из плана,  
+    // чтобы VHFRAW воспроизводил раскладку VHFNEAR бит-в-бит  
     clocks_hw->clk[clk_sys].div = div_q8;  
   
-    // 3) SRC -> AUX (glitchless-мультиплексор переключится без выброса)  
-    hw_write_masked(&clocks_hw->clk[clk_sys].ctrl,  
-        CLOCKS_CLK_SYS_CTRL_SRC_VALUE_CLKSRC_CLK_SYS_AUX  
-            << CLOCKS_CLK_SYS_CTRL_SRC_LSB,  
-        CLOCKS_CLK_SYS_CTRL_SRC_BITS);  
-    // ждём подтверждения переключения  
-    while (!(clocks_hw->clk[clk_sys].selected & (1u << CLOCKS_CLK_SYS_CTRL_SRC_VALUE_CLKSRC_CLK_SYS_AUX)))  
-        tight_loop_contents();  
-  
-    // ждём переключения мультиплексора (несколько тактов нового источника)  
     busy_wait_us(10);  
   
     // частоты изменены - возвращаем прерывания  
