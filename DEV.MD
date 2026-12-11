@@ -268,3 +268,8 @@ ST_CONFIG_UPDATE, когда нет TX. Прямой set_state вырывает 
   статистику — после отладки лог чистить.
 
 
+2026-12-11  vfo_gpout: УКВ-несущая через PLL_USB+CLOCK_GPOUT без разгона  
+            ядра; команды GPINIT/GPNEAR/GPRAW/GPOFF; защита GPRAW от  
+            запуска без GPINIT (5f99e02)
+
+
