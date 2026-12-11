@@ -18,6 +18,7 @@
 #include "vfo_vhf.h"
 #include "../watchdog.h"   // wd_report — канал MAIN_LOOP при долгом переборе  
 #include "../trx/core_sync.h"
+#include "../led.h"
 
 #include "hardware/pio.h"  
 #include "hardware/clocks.h"  
@@ -151,7 +152,7 @@ static void __not_in_flash_func(vhf_set_clk_sys)(const VhfPllConfig& cfg_in, uin
     // целочисленным делением получил ровно cfg.fbdiv  
     uint64_t ref_hz = (xosc_hz + cfg.refdiv - 1u) / cfg.refdiv;  
     uint32_t vco_hz = (uint32_t)(ref_hz * (uint64_t)cfg.fbdiv);  
-  
+    
     pll_init(pll_sys, cfg.refdiv, vco_hz, cfg.p1, cfg.p2);  
   
     // Мониторинг LOCK с таймаутом; при срыве — откат на номинал  
@@ -184,7 +185,8 @@ static void __not_in_flash_func(vhf_set_clk_sys)(const VhfPllConfig& cfg_in, uin
     ssi_hw->ssienr = 0;                 // выключить SSI — иначе baudr не запишется      
     ssi_hw->baudr  = ssi_baud;      
     ssi_hw->ssienr = 1;                 // включить обратно      
-      
+    
+    led_set(0, 255, 0);
     // clk_sys -> PLL_SYS через SDK: clock_configure сам пишет делитель      
     // (src_freq/freq в 24.8) и пересаживает SRC в правильном порядке.      
     // Передаём src_freq=pll_out, freq=clk_eff — SDK выставит div сам.      
@@ -196,12 +198,13 @@ static void __not_in_flash_func(vhf_set_clk_sys)(const VhfPllConfig& cfg_in, uin
     // SDK округляет делитель вверх — перезаписываем ТОЧНЫМ div_q8 из плана,      
     // чтобы VHFRAW воспроизводил раскладку VHFNEAR бит-в-бит      
     clocks_hw->clk[clk_sys].div = div_q8;      
-      
+    
     busy_wait_us(10);      
-  
+    led_set(0, 0, 255);
     // частоты изменены - возвращаем прерывания  
     restore_interrupts(ints_status);  
- 
+    led_set(255, 0, 0);
+
     // если частота снизилась (в т.ч. из-за отката на номинал) — опускаем напряжение в конце
     if (!is_overclocking) {    
         busy_wait_us(100);    
@@ -209,6 +212,7 @@ static void __not_in_flash_func(vhf_set_clk_sys)(const VhfPllConfig& cfg_in, uin
     }
     // фиксируем актуальную частоту шины для следующих переключений
     current_clk_sys_hz = clk_eff_hz;
+
 }  
 
 
@@ -920,10 +924,10 @@ static bool vhf_apply_plan(uint8_t pin, const VhfPlan* plan) {
     }
     // BUG-011 (референс): на время пересадки clk_sys core1 паркуем —    
     // иначе он может дёрнуть flash/DMA в момент смены частоты    
-    core_sync_park_core1(0);         // 0 = дефолтный таймаут 200 мс  
+    bool parked = core_sync_park_core1(0);  
     vhf_set_clk_sys(pll, pll.vsel);  
-    core_sync_unpark_core1();  
-    vhf_clk_boosted   = (pll.clk_sys_hz > vhf_CLK_SYS_NOMINAL_HZ);      
+    if (parked) core_sync_unpark_core1();  
+    vhf_clk_boosted   = (pll.clk_sys_hz > vhf_CLK_SYS_NOMINAL_HZ);   
 
     // Инициализация PIO (выход пока оставляем в Z-состоянии до вызова vfo_vhf_key(true))
     if (!vhf_prog_loaded) {
