@@ -610,6 +610,375 @@ static uint64_t frac_spur_min_off_hz(uint16_t pio_int, uint8_t pio_frac, uint64_
     return best;
 }
 
+// ============================================================================
+// Поиск ближайшей достижимой частоты для диапазона 144...146 МГц.
+//
+// Перебираются:
+//   REFDIV = 1..2
+//   FBDIV  = 16..320
+//   POSTDIV1/2 = 2..7 / 1..POSTDIV1
+//   PIO FRAC8 = 0..255
+//
+// Для каждой комбинации PLL и PIO FRAC8 вычисляются два ближайших
+// значения делителя CLK_SYS Q8: floor(Dideal) и ceil(Dideal).
+//
+// Частота:
+//   Fout = XOSC * FBDIV * 32768 /
+//          (REFDIV * POSTDIV1 * POSTDIV2 * D_SYS_Q8 * (256 + PIO_FRAC))
+//
+// Все сравнения выполняются без промежуточного округления.
+// ============================================================================
+
+VhfPlan vfo_vhf_find_nearest(uint32_t target_hz,
+                             uint64_t max_clk_limit)
+{
+    using u128 = unsigned __int128;
+    using s128 = __int128;
+
+    VhfPlan best = {};
+
+    // Функция предназначена именно для 2-метрового диапазона.
+    if (target_hz < 144000000ULL ||
+        target_hz > 146000000ULL)
+    {
+        return best;
+    }
+
+    const uint64_t xosc_hz = vhf_calibrated_xosc_hz();
+
+    // Ограничиваем частоту системной шины фактическим лимитом проекта.
+    uint64_t clk_limit = (max_clk_limit == 0)
+                       ? vhf_effective_clk_max()
+                       : max_clk_limit;
+
+    const uint64_t hw_clk_limit = vhf_effective_clk_max();
+
+    if (clk_limit > hw_clk_limit)
+        clk_limit = hw_clk_limit;
+
+    const uint64_t min_clk = vhf_CLK_SYS_MIN_HZ;
+    const uint64_t vco_min = 750000000ULL;
+    const uint64_t vco_max = vhf_effective_pll_max();
+
+    // В RP2040 при XOSC=12 МГц REFDIV=3 даёт 4 МГц,
+    // поэтому исключаем этот вариант.
+    const uint32_t refdiv_min = 1;
+    const uint32_t refdiv_max = 2;
+
+    // Поиск лучшего результата.
+    bool found = false;
+    bool best_clean = false;
+
+    u128 best_err_num = 0;
+    uint64_t best_err_den = 1;
+
+    uint64_t best_sys_hz = 0;
+
+    // Параметры PIO в диапазоне 144...146 МГц:
+    // pio_int = 1, поскольку clk_sys <= 410 МГц.
+    const uint32_t PIO_INT = 1;
+
+    // Перебираем все значения дробной части PIO.
+    const uint32_t PIO_FRAC_MIN = 0;
+    const uint32_t PIO_FRAC_MAX = 255;
+
+    // Делитель CLK_SYS в формате Q8.
+    const uint64_t SYS_DIV_MIN_Q8 = 256ULL;
+    const uint64_t SYS_DIV_MAX_Q8 = 0xFFFFFF00ULL;
+
+    // Перебираем допустимые конфигурации PLL.
+    for (uint32_t refdiv = refdiv_min;
+         refdiv <= refdiv_max;
+         ++refdiv)
+    {
+        // Проверка входной частоты PLL.
+        if (xosc_hz < (uint64_t)refdiv * 5000000ULL)
+            continue;
+
+        for (uint32_t p1 = 2; p1 <= 7; ++p1)
+        {
+            for (uint32_t p2 = 1; p2 <= p1; ++p2)
+            {
+                const uint32_t postdiv = p1 * p2;
+
+                for (uint32_t fbdiv = 16; fbdiv <= 320; ++fbdiv)
+                {
+                    // VCO = XOSC * FBDIV / REFDIV.
+                    const uint64_t vco_num =
+                        xosc_hz * (uint64_t)fbdiv;
+
+                    const uint64_t vco_den = refdiv;
+
+                    if ((u128)vco_num <
+                        (u128)vco_min * vco_den)
+                        continue;
+
+                    if ((u128)vco_num >
+                        (u128)vco_max * vco_den)
+                        continue;
+
+                    // Выход PLL после POSTDIV1 и POSTDIV2:
+                    //
+                    // PLL_OUT = pll_num / pll_den.
+                    //
+                    // Сохраняем точное рациональное значение.
+                    const uint64_t pll_num = vco_num;
+                    const uint64_t pll_den =
+                        (uint64_t)refdiv * postdiv;
+
+                    // Ограничение входа делителя CLK_SYS,
+                    // соответствующее текущей реализации проекта.
+                    if ((u128)pll_num >
+                        (u128)800000000ULL * pll_den)
+                        continue;
+
+                    // Перебор дробной части PIO.
+                    for (uint32_t pf = PIO_FRAC_MIN;
+                         pf <= PIO_FRAC_MAX;
+                         ++pf)
+                    {
+                        const uint64_t pio_q8 =
+                            (uint64_t)PIO_INT * 256ULL + pf;
+
+                        // Идеальный делитель CLK_SYS Q8:
+                        //
+                        // Dideal =
+                        // PLL_OUT * 32768 /
+                        // (target * (256 + pf)).
+                        //
+                        // PLL_OUT = pll_num / pll_den.
+                        const u128 ideal_num =
+                            (u128)pll_num * 32768ULL;
+
+                        const u128 ideal_den =
+                            (u128)target_hz *
+                            pll_den *
+                            pio_q8;
+
+                        if (ideal_den == 0)
+                            continue;
+
+                        const uint64_t d_floor =
+                            (uint64_t)(ideal_num / ideal_den);
+
+                        const uint64_t d_ceil =
+                            (uint64_t)((ideal_num + ideal_den - 1) /
+                                       ideal_den);
+
+                        // Достаточно проверить два ближайших
+                        // целых значения делителя Q8.
+                        const uint64_t candidates[2] = {
+                            d_floor,
+                            d_ceil
+                        };
+
+                        for (uint32_t ci = 0; ci < 2; ++ci)
+                        {
+                            const uint64_t dq8 = candidates[ci];
+
+                            // Проверка допустимого делителя.
+                            if (dq8 < SYS_DIV_MIN_Q8 ||
+                                dq8 > SYS_DIV_MAX_Q8)
+                                continue;
+
+                            if (ci == 1 && d_ceil == d_floor)
+                                continue;
+
+                            // ------------------------------------------------
+                            // Расчёт системной частоты.
+                            //
+                            // CLK_SYS =
+                            // PLL_OUT * 256 / D_SYS_Q8.
+                            // ------------------------------------------------
+
+                            const u128 sys_num =
+                                (u128)pll_num * 256ULL;
+
+                            const u128 sys_den =
+                                (u128)pll_den * dq8;
+
+                            if (sys_den == 0)
+                                continue;
+
+                            // Проверка CLK_SYS без округления.
+                            if (sys_num < (u128)min_clk * sys_den)
+                                continue;
+
+                            if (sys_num > (u128)clk_limit * sys_den)
+                                continue;
+
+                            const uint64_t clk_sys_hz =
+                                (uint64_t)(sys_num / sys_den);
+
+                            // ------------------------------------------------
+                            // Расчёт выходной частоты.
+                            //
+                            // Fout =
+                            // PLL_OUT * 32768 /
+                            // (D_SYS_Q8 * (256 + pf)).
+                            // ------------------------------------------------
+
+                            const u128 fout_num =
+                                (u128)pll_num * 32768ULL;
+
+                            const u128 fout_den =
+                                (u128)pll_den *
+                                dq8 *
+                                pio_q8;
+
+                            if (fout_den == 0)
+                                continue;
+
+                            // Проверяем, что результат находится
+                            // в пределах 144...146 МГц.
+                            if (fout_num <
+                                (u128)144000000ULL * fout_den)
+                                continue;
+
+                            if (fout_num >
+                                (u128)146000000ULL * fout_den)
+                                continue;
+
+                            // Абсолютная ошибка:
+                            //
+                            // error = abs(Fout - target).
+                            //
+                            // Храним её как числитель/знаменатель.
+                            const u128 target_num =
+                                (u128)target_hz * fout_den;
+
+                            const u128 err_num =
+                                (fout_num >= target_num)
+                                ? (fout_num - target_num)
+                                : (target_num - fout_num);
+
+                            // ------------------------------------------------
+                            // Выбор лучшей конфигурации.
+                            //
+                            // Сравниваем дроби без деления:
+                            //
+                            // err1/den1 < err2/den2
+                            //
+                            // iff err1*den2 < err2*den1.
+                            // ------------------------------------------------
+
+                            const bool clean =
+                                (pf == 0) &&
+                                ((dq8 & 0xFFULL) == 0);
+
+                            bool prefer = false;
+
+                            if (!found)
+                            {
+                                prefer = true;
+                            }
+                            else
+                            {
+                                const u128 lhs =
+                                    err_num * best_err_den;
+
+                                const u128 rhs =
+                                    best_err_num * fout_den;
+
+                                if (lhs < rhs)
+                                {
+                                    prefer = true;
+                                }
+                                else if (lhs == rhs)
+                                {
+                                    // При одинаковой ошибке:
+                                    // 1. Предпочитаем чистую конфигурацию.
+                                    // 2. Затем меньшую частоту CLK_SYS.
+                                    if (clean && !best_clean)
+                                    {
+                                        prefer = true;
+                                    }
+                                    else if (clean == best_clean &&
+                                             clk_sys_hz < best_sys_hz)
+                                    {
+                                        prefer = true;
+                                    }
+                                }
+                            }
+
+                            if (!prefer)
+                                continue;
+
+                            // ------------------------------------------------
+                            // Сохраняем найденный план.
+                            // ------------------------------------------------
+
+                            found = true;
+
+                            best_err_num = err_num;
+                            best_err_den = (uint64_t)fout_den;
+
+                            best_sys_hz = clk_sys_hz;
+                            best_clean = clean;
+
+                            best.pll.refdiv = refdiv;
+                            best.pll.fbdiv = fbdiv;
+                            best.pll.p1 = p1;
+                            best.pll.p2 = p2;
+
+                            best.pll.clk_sys_hz = clk_sys_hz;
+                            best.pll.vsel =
+                                (uint32_t)vsel_for(clk_sys_hz);
+
+                            best.pll.is_oc =
+                                (clk_sys_hz > vhf_CLK_SYS_NOMINAL_HZ);
+
+                            best.pll.clk_sys_div_q8 =
+                                (uint32_t)dq8;
+
+                            best.tone.pio_int = PIO_INT;
+                            best.tone.pio_frac = (uint8_t)pf;
+                            best.tone.dds_step = 0;
+
+                            // Фактическая частота, округлённая
+                            // до ближайшего целого герца.
+                            best.snap_hz =
+                                (uint32_t)((fout_num +
+                                           fout_den / 2) /
+                                           fout_den);
+
+                            // Ошибка в миллигерцах.
+                            const s128 signed_delta =
+                                (s128)fout_num -
+                                (s128)target_num;
+
+                            const bool negative =
+                                (signed_delta < 0);
+
+                            const u128 abs_delta =
+                                negative
+                                ? (u128)(-signed_delta)
+                                : (u128)signed_delta;
+
+                            const uint64_t error_mHz =
+                                (uint64_t)(
+                                    (abs_delta * 1000ULL +
+                                     fout_den / 2) /
+                                    fout_den
+                                );
+
+                            best.err_mhz =
+                                negative
+                                ? -(int32_t)error_mHz
+                                :  (int32_t)error_mHz;
+
+                            best.clean = clean;
+                            best.valid = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    return best;
+}
+
 // Выход из boost: возврат на vhf_pll_nominal и штатное напряжение
 void vfo_vhf_clk_boost_exit(void) {
     if (!vhf_clk_boosted) return;
