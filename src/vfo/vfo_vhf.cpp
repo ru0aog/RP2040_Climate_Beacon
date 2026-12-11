@@ -16,7 +16,6 @@
  */  
   
 #include "vfo_vhf.h"
-#include "../trx/core_sync.h"   // core_sync_core1_poll — парковка из дизер-цикла
   
 #include "hardware/pio.h"  
 #include "hardware/clocks.h"  
@@ -26,7 +25,7 @@
 #include "hardware/vreg.h"  
 #include "hardware/structs/ssi.h"  
 #include "hardware/structs/pll.h"  
-#include "pico/multicore.h"  
+
 #include <math.h>  
 #include <string.h>  
   
@@ -41,7 +40,6 @@
 #define vhf_INT_PENALTY         500000000ULL // запрет pio_int < 1 (int=1 — штатный режим УКВ)    
 #define vhf_SPUR_MIN_OFFSET_HZ  1000000ULL   // запретный пояс FRAC8-спура, Гц  
 #define vhf_DMIN_CEILING        280000000ULL // гейт близкой гребёнки дизера (~6.5% от 2^32)  
-#define vhf_K8_BELT             (1u << 25)   // пояс отсечения у якорей k/8  
 #define vhf_SPUR_HORIZON_HZ     3000000ULL   // спур ближе 3 МГц — штраф за уровень  
   
 // Структура детальной калькуляции штрафов  
@@ -63,21 +61,17 @@ struct VhfMetricBreakdown {
 // ============================================================================  
 static void detach_peripheral_clock();  
 static void __not_in_flash_func(vhf_set_clk_sys)(const VhfPllConfig& cfg, uint32_t vsel);  
-void __not_in_flash_func(vfo_vhf_set_clk_sys)(const VhfPllConfig& cfg, uint32_t vsel);  
-void __not_in_flash_func(vfo_vhf_dither_reset)(void);  
+
 static VhfToneParams calculate_raw_params_mhz(uint64_t clk_sys_hz, uint64_t mhz_target);  
 VhfPllConfig vfo_vhf_find_optimal_pll(unsigned int target_frequency_hz, uint64_t max_clk_limit);  
-static uint64_t vhf_pll_metric_verbose(uint64_t clk_sys_hz, uint64_t target_mhz, VhfMetricBreakdown *b, VhfToneParams *out = nullptr);  
-// vhf_poll объявлен в vfo_vhf.h — вызывается из loop1() на Core 1      
+   
 static float frac_spur_level_db(uint16_t pio_int, uint8_t pio_frac);  
 static uint64_t frac_spur_min_off_hz(uint16_t pio_int, uint8_t pio_frac,  
                                      uint64_t clk_sys_hz);  
-void vfo_vhf_clk_boost_arm(void);    
-void __not_in_flash_func(vfo_vhf_set_tone)(uint8_t tone_index);   // используется в clk_boost_enter до определения  
+   
 double vfo_vhf_actual_hz(uint8_t tone_index);                     // используется в init до определения  
-static void vhf_rebuild_tone_table(uint64_t base_freq_mhz, uint64_t step_mhz);    
+
 static vreg_voltage vsel_for(uint64_t clk_hz);  
-static uint16_t vsel_to_mv(uint32_t vsel);  
   
 static uint64_t vhf_base_mhz = 0;   // базовый тон сетки, мГц  
 static uint64_t vhf_step_mhz = 0;   // шаг сетки, мГц  
@@ -85,7 +79,7 @@ static uint64_t vhf_step_mhz = 0;   // шаг сетки, мГц
 // Глобальные профили тактирования  
 VhfPllConfig vhf_pll_nominal   = { 133, 6, 2, 1, 133000000ULL, (uint32_t)VREG_VOLTAGE_DEFAULT, false, 1, 256 };      
 VhfPllConfig vhf_pll_overclock = { 69,  3, 2, 1, 138004025ULL, (uint32_t)VREG_VOLTAGE_DEFAULT, false, 1, 256 };      
-VhfPllConfig vhf_pll_ceiling   = { 95,  3, 1, 1, 380011083ULL, (uint32_t)VREG_VOLTAGE_1_30,    true,  1, 256 };      
+ 
   
 volatile bool vhf_clk_boosted = false;  
   
@@ -97,13 +91,8 @@ uint32_t vhf_max_pll_vco_hz = 4200000000u;   // VCO до 4.2 ГГц (разго�
   
 // Коррекция кварца (замена Flash [XOSC_PPB])  
 int32_t vhf_xosc_corr_ppb = (int32_t)vhf_XOSC_DEFAULT_PPB;  
-  
-void vfo_vhf_set_clock_limits(uint32_t clk_sys_hz, uint32_t pll_vco_hz) {  
-    if (clk_sys_hz)  vhf_max_clk_sys_hz = clk_sys_hz;  
-    if (pll_vco_hz)  vhf_max_pll_vco_hz = pll_vco_hz;  
-}  
-void vfo_vhf_set_xosc_corr_ppb(int32_t ppb) { vhf_xosc_corr_ppb = ppb; }    
-    
+
+   
 // Калиброванная частота кварца с поправкой ppb    
 uint64_t vhf_calibrated_xosc_hz(void) {    
     return (uint64_t)XOSC_HZ +    
@@ -337,12 +326,6 @@ static void __not_in_flash_func(vhf_set_clk_sys)(const VhfPllConfig& cfg_in, uin
     }    
 }  
 
-/** Публичная обёртка vhf_set_clk_sys для OCTEST (board_init.cpp). */  
-void __not_in_flash_func(vfo_vhf_set_clk_sys)(const VhfPllConfig& cfg, uint32_t vsel) {  
-    vhf_set_clk_sys(cfg, vsel);  
-}  
-
-
 // Помощник автоматического определения напряжения ядра под частоту шины  
 static vreg_voltage vsel_for(uint64_t clk_hz) {  
     if (clk_hz >= 350000000ULL)      return VREG_VOLTAGE_1_30;  
@@ -352,98 +335,7 @@ static vreg_voltage vsel_for(uint64_t clk_hz) {
     return VREG_VOLTAGE_DEFAULT;  
 }
   
-static uint16_t vsel_to_mv(uint32_t vsel) {  
-    // vreg_voltage: VREG_VOLTAGE_0_80 == 5, шаг 50 мВ, максимум 1_30 == 1300 мВ  
-    return (uint16_t)(900 + (vsel - VREG_VOLTAGE_0_90) * 50);  
-}  
-  
-/** @brief Взвести флаг BOOST до следующего vfo_vhf_init()/boost_enter().  
- *  Атомарно для RP2040 (single-core write). */  
-void vfo_vhf_clk_boost_arm(void) {  
-    vhf_clk_boosted = true;  
-}  
-  
-void vfo_vhf_clk_boost_enter(unsigned int target_freq_hz) {  
-    if (target_freq_hz == 0) {  
-        vhf_clk_boosted = true;  
-        return;  
-    }  
-  
-    // 1. Поиск оптимума (один проход)  
-    VhfPllConfig opt = vfo_vhf_find_optimal_pll(target_freq_hz, vhf_effective_clk_max());  
-  
-    // 2. Сравнение метрик  
-    uint64_t target_mhz = (uint64_t)target_freq_hz * 1000ULL;  
-    VhfToneParams dummy;  
-    VhfMetricBreakdown brk_opt;  
-    uint64_t metric_opt = vhf_pll_metric_verbose(opt.clk_sys_hz, target_mhz, &brk_opt, &dummy);  
-    VhfMetricBreakdown brk_cur;  
-    uint64_t metric_cur = vhf_pll_metric_verbose(current_clk_sys_hz, target_mhz, &brk_cur, &dummy);
-  
-    if (metric_opt >= metric_cur || opt.clk_sys_hz == current_clk_sys_hz) {  
-        cached_base_freq_hz = target_freq_hz;  
-        vhf_base_mhz = (uint64_t)target_freq_hz * 1000ULL;   // мГц  
-  
-        // Перестраиваем таблицу под новые параметры  
-        vhf_rebuild_tone_table(vhf_base_mhz, vhf_step_mhz);  
-  
-        // Записываем новые параметры в защищённые спинлоком переменные.  
-        // vfo_vhf_set_tone(0) внутри взведёт tone_changed = true!  
-        vfo_vhf_set_tone(0);  
-  
-        // Микропауза: Core 1 гарантированно увидит флаг и применит шаг    
-        // БЕЗ перезапуска ядра.    
-        busy_wait_us(10);    
-    // дизер-конвейер снят — vhf_running не взводим    
-        return;    
-    }    
-  
-    // 3. Стоп-флаг дизера + пин в Z — PLL-переключение рвёт тактирование,    
-    // SM на последнем clkdiv выдал бы меандр на съезжающей частоте.    
-    vhf_running = false;      
-    busy_wait_us(100);    
-    if (vhf_prog_loaded)    
-        pio_sm_set_consecutive_pindirs(vhf_pio, vhf_sm, vhf_pin, 1, false);    
-    cached_base_freq_hz = target_freq_hz;         
-    vhf_base_mhz = (uint64_t)target_freq_hz * 1000ULL;   // как в soft-ветке  
-    
-    // 4. Напряжение: профиль поиска с подстраховкой таблицей    
-    uint32_t vsel = opt.vsel;  
-    if (vsel == 0 || vsel < (uint32_t)VREG_VOLTAGE_1_10) {  
-        vsel = (uint32_t)vsel_for(opt.clk_sys_hz);  
-    }  
-  
-    // 5. Сдвиг частоты и питания (внутри: детач clk_peri, сброс PLL)  
-    vhf_set_clk_sys(opt, vsel);  
-  
-    // 6. Пересчёт таблиц под новую clk_sys  
-    vhf_rebuild_tone_table(vhf_base_mhz, vhf_step_mhz);  
-    vfo_vhf_set_tone(0);  
-    tone_changed = true;          // страховка для Core 1  
-  
-    vhf_pll_overclock = opt;       // активный профиль сеанса  
-  
-    if (vhf_engine == vfo_vhf_ENGINE_DITHER) {    
-        tone_changed = true;    
-        vhf_running = true;    
-    }    
-  
-    uint32_t vco_print_mhz = (uint32_t)(((uint64_t)opt.fbdiv * vhf_calibrated_xosc_hz()) / (1000000ULL * opt.refdiv));  
-  
-#if BOOST_DEBUG  
-    Serial.printf("[BOOST  ] ON   clk_sys=%7.3f MHz  refdiv=%lu  fbdiv=%3lu  p1=%lu  p2=%lu  VCO=%4lu MHz  VSEL=%4u mV  FLASH=%6.3f MHz (BAUDR=%u)\n",  
-                opt.clk_sys_hz / 1000000.0,  
-                (unsigned long)opt.refdiv,  
-                (unsigned long)opt.fbdiv,  
-                (unsigned long)opt.p1,  
-                (unsigned long)opt.p2,  
-                (unsigned long)vco_print_mhz,  
-                (unsigned)vsel_to_mv(vsel),  
-                opt.clk_sys_hz / 1000000.0 / (double)ssi_hw->baudr,  
-                (unsigned)ssi_hw->baudr);  
-#endif  
-    vhf_clk_boosted = true;  
-}  
+
   
 /**  
  * @brief Выход из boost: возврат на vhf_pll_nominal и штатное напряжение.  
@@ -453,7 +345,6 @@ void vfo_vhf_clk_boost_exit(void) {
     if (!vhf_clk_boosted) return;    
     
     // Глушим дизер и выход на время переключения PLL —    
-    // vhf_poll не должен писать clkdiv на провалившейся clk_sys.    
     vhf_running = false;    
     busy_wait_us(100);    
     if (vhf_prog_loaded)    
@@ -461,10 +352,6 @@ void vfo_vhf_clk_boost_exit(void) {
     
     vhf_set_clk_sys(vhf_pll_nominal, VREG_VOLTAGE_DEFAULT);    
     
-    // Пересчёт таблицы под номинальную clk_sys (внутри: current_active_tone=NONE)    
-    vhf_rebuild_tone_table((uint64_t)cached_base_freq_hz * 1000ULL,    
-                          (uint64_t)(cached_step_hz * 1000.0));    
-    vfo_vhf_set_tone(0);    
     tone_changed = true;    
     if (vhf_engine == vfo_vhf_ENGINE_DITHER) vhf_running = true;    
   
@@ -472,14 +359,13 @@ void vfo_vhf_clk_boost_exit(void) {
                        / ((uint64_t)vhf_pll_nominal.refdiv * 1000000ULL);  
   
 #if BOOST_DEBUG  
-    Serial.printf("[BOOST  ] OFF  clk_sys=%7.3f MHz  refdiv=%lu  fbdiv=%3lu  p1=%lu  p2=%lu  VCO=%4llu MHz  VSEL=%4u mV  FLASH=%6.3f MHz (BAUDR=%u)\n",  
+    Serial.printf("[BOOST  ] OFF  clk_sys=%7.3f MHz  refdiv=%lu  fbdiv=%3lu  p1=%lu  p2=%lu  VCO=%4llu MHz  FLASH=%6.3f MHz (BAUDR=%u)\n",  
                   vhf_pll_nominal.clk_sys_hz / 1000000.0,  
                   (unsigned long)vhf_pll_nominal.refdiv,  
                   (unsigned long)vhf_pll_nominal.fbdiv,  
                   (unsigned long)vhf_pll_nominal.p1,  
                   (unsigned long)vhf_pll_nominal.p2,  
                   (unsigned long long)vco_mhz,  
-                  (unsigned)vsel_to_mv((uint32_t)VREG_VOLTAGE_DEFAULT),  
                   vhf_pll_nominal.clk_sys_hz / 1000000.0 / (double)ssi_hw->baudr,  
                   (unsigned)ssi_hw->baudr);  
 #endif  
@@ -497,110 +383,7 @@ static inline __attribute__((always_inline)) uint32_t __not_in_flash_func(vhf_xo
     xorshift_state = x;  
     return x;  
 }  
-  
-/**    
- * @brief Одна итерация дизер-конвейера — вызывается из loop1() на Core 1    
- *        рядом с core_sync_core1_poll() (паттерн soft_tx_poll radiomodem).    
- *        Состояние — static: накопители MASH и ГПСЧ живут между вызовами.    
- *        Парковку обслуживает loop1(), здесь её нет.    
- */    
-void __not_in_flash_func(vhf_poll)(void) {    
-    if (!vhf_running) {  
-        sleep_ms(1);   // IDLE: ядро 1 спит, не гоняет шину — помехи 10–30 МГц  
-        return;  
-    } 
-   
-    // Резидентные копии параметров тона и состояние накопителей    
-    static int32_t  l_step  = 0;    
-    static int32_t  l_int   = 8;    
-    static int32_t  l_frac  = 0;    
-    static uint32_t l_dmask = 0;    
-    static uint32_t loc_acc1 = 0;    
-    static uint32_t loc_acc2 = 0;    
-    static uint32_t loc_m2_carry_prev = 0;    
-    static uint32_t loc_rand_state = vhf_RAND_SEED_INIT;    
-    static volatile uint32_t *clkdiv_reg = nullptr;    
-    static uint32_t poll_cnt = 0;    
-    
-    if (clkdiv_reg == nullptr) {    
-        clkdiv_reg = &vhf_pio->sm[vhf_sm].clkdiv;    
-        loc_rand_state = xorshift_state;    
-    }    
-    
-    // Разряженный опрос флага обмена данными    
-    if ((poll_cnt & ((1u << 6) - 1u)) == 0u) {    
-        if (__builtin_expect(tone_changed, 0)) {    
-            uint32_t save = spin_lock_blocking(vhf_spin_lock);    
-            l_step  = (int32_t)dds_step;    
-            l_int   = (int32_t)target_pio_int;    
-            l_frac  = (int32_t)target_pio_frac8;    
-            l_dmask = vhf_frac_dither_mask;    
-            if (dither_reset_pending) {    
-                loc_acc1 = 0;    
-                loc_acc2 = 0;    
-                loc_m2_carry_prev = 0;    
-                loc_rand_state = xorshift_state;    
-                dither_reset_pending = false;    
-            }    
-            tone_changed = false;    
-            spin_unlock(vhf_spin_lock, save);    
-        }    
-    }    
-    poll_cnt++;    
-    
-    // === 1. ГПСЧ XORSHIFT32 ===    
-    loc_rand_state ^= loc_rand_state << 13;    
-    loc_rand_state ^= loc_rand_state >> 17;    
-    loc_rand_state ^= loc_rand_state << 5;    
-    
-    // === 2. ДИЗЕРИНГ ЦЕЛОЙ ЧАСТИ ШАГА (4 бита RPDF) ===    
-    int32_t r_bits = (int32_t)(loc_rand_state & 0x0Fu);    
-    int32_t step = l_step + ((r_bits << 1) - 15);    
-    
-    int32_t total_correction = 0;    
-    
-    // === 3. АВТОНОМНОЕ ПЕРЕКЛЮЧЕНИЕ ПОРЯДКА MASH ===    
-    if (l_dmask == 0u) {    
-        uint32_t old_acc = loc_acc1;    
-        loc_acc1 += (uint32_t)step;    
-        total_correction = (loc_acc1 < old_acc);    
-    } else {    
-        uint32_t carry1 = __builtin_add_overflow(loc_acc1, (uint32_t)step, &loc_acc1) ? 1u : 0u;    
-        uint32_t carry2 = __builtin_add_overflow(loc_acc2, loc_acc1, &loc_acc2) ? 1u : 0u;    
-        total_correction = (int32_t)carry1 + (int32_t)carry2 - (int32_t)loc_m2_carry_prev;    
-        loc_m2_carry_prev = carry2;    
-    }    
-    
-    // === 4. СБОРКА ТЕКУЩЕЙ ФРАКЦИИ ===    
-    int32_t current_frac = l_frac + total_correction;    
-    int32_t current_int  = l_int;    
-    
-    // === 5. TPDF FRAC-ДИЗЕР ===    
-    if (l_dmask != 0u) {    
-        uint32_t r1 = (loc_rand_state >> 8)  & l_dmask;    
-        uint32_t r2 = (loc_rand_state >> 16) & l_dmask;    
-        current_frac += (int32_t)(r1 + r2) - (int32_t)l_dmask;    
-    }    
-    
-    current_int  += (current_frac >> 8);    
-    current_frac &= 0xFF;    
-    
-    *clkdiv_reg = ((uint32_t)current_int << 16) | ((uint32_t)current_frac << 8);    
-}    
-  
-// Минимальное КОЛЬЦЕВОЕ расстояние dds_step до якорей k/8 (единицы 2^-32).  
-// Якоря: k * 2^29, k = 0..7. Максимум результата = 2^28.  
-static uint32_t dds_step_min_dist_to_k8(uint32_t step) {  
-    uint32_t best = (1u << 28);          // теоретический максимум  
-    for (uint32_t k = 0; k < 8; k++) {  
-        uint32_t a = k << 29;            // якорь k/8 шкалы  
-        uint32_t d = step - a;           // беззнаковая разность — уже на кольце  
-        if (d > 0x80000000u) d = 0u - d; // min(d, 2^32 - d)  
-        if (d < best) best = d;  
-    }  
-    return best;  
-}  
-  
+
 // Штраф за мощность спура: pen = 2^30 · (A/16384) · (64/D)²  
 static uint64_t frac_spur_power_pen(uint16_t pio_int, uint8_t pio_frac) {  
     if (pio_frac == 0) return 0;  
@@ -706,12 +489,6 @@ static uint64_t vhf_pll_metric_verbose(uint64_t clk_sys_hz, uint64_t target_mhz,
   
     return b->total_metric;    
 }    
-    
-// Метрика кандидата    
-static uint64_t vhf_pll_metric(uint64_t clk_sys_hz, uint64_t target_mhz, VhfToneParams *out) {  
-    VhfMetricBreakdown b;  
-    return vhf_pll_metric_verbose(clk_sys_hz, target_mhz, &b, out);  
-}  
   
 /**  
  * @brief Прецизионный расчёт параметров PIO-делителя для целевой частоты  
@@ -911,8 +688,7 @@ VhfPllConfig vfo_vhf_find_optimal_pll(unsigned int target_frequency_hz, uint64_t
                                                                    : (uint32_t)(0u - dd);  
                     bool candidate_clean = (dmin_raw < vhf_DMIN_CEILING);  
                     bool     cand_frac_zero = (test.pio_frac == 0u);  
-                    uint32_t cand_d8 = dds_step_min_dist_to_k8(test.dds_step);  
-                    (void)cand_frac_zero; (void)cand_d8;  
+                    (void)cand_frac_zero; 
                     n_arbit++;  
   
                     if (test.pio_frac == 0) {  
@@ -1147,7 +923,6 @@ VhfPllConfig vfo_vhf_find_optimal_pll(unsigned int target_frequency_hz, uint64_t
   
     // Победитель: пересчёт параметров для печати  
     VhfToneParams wp;  
-    vhf_pll_metric(best_pll.clk_sys_hz, target_mhz, &wp);  
     uint64_t w_spur = frac_spur_min_off_hz(wp.pio_int, wp.pio_frac,  
                                          best_pll.clk_sys_hz);  
     float w_lvl = frac_spur_level_db(wp.pio_int, wp.pio_frac);  
@@ -1170,16 +945,6 @@ VhfPllConfig vfo_vhf_find_optimal_pll(unsigned int target_frequency_hz, uint64_t
     return best_pll;  
 }  
   
-  
-// === ПОТОКОБЕЗОПАСНЫЙ ПЕРЕСЧЁТ ТАБЛИЦЫ ТОНОВ ===  
-static void vhf_rebuild_tone_table(uint64_t base_freq_mhz, uint64_t step_mhz) {  
-    for (int i = 0; i < vfo_vhf_MAX_TONES; i++) {  
-        uint64_t tone_freq_mhz = base_freq_mhz + ((uint64_t)i * step_mhz);  
-        vhf_tones[i] = calculate_raw_params_mhz(current_clk_sys_hz, tone_freq_mhz);  
-    }  
-    // Сбросить кэш активного тона, чтобы следующая установка применила новые значения  
-    current_active_tone = vhf_TONE_NONE;  
-}  
 
 
 // === ПРЯМОЕ ПРИМЕНЕНИЕ ПЛАНА (без повторного PLL-скана) ===  
@@ -1238,220 +1003,7 @@ static bool vhf_apply_plan(uint8_t pin, const VhfPlan* plan) {
                   (unsigned long)plan->snap_hz);    
     return true;  
 }  
-  
-// === ИНИЦИАЛИЗАЦИЯ И СТАРТ СИСТЕМЫ ===  
-/**  
- * @brief Полная инициализация и запуск генератора (PLL + PIO + дизеринг).  
- *  
- * Сквозная синхронизация частотного плана: матричный автотюн PLL под  
- * целевую сетку, настройка fixed-point Q8.8 делителей PIO и 32-битного  
- * DDS-остатка строго на базе физически захваченной частоты clk_sys.  
- */  
-bool vfo_vhf_init(uint8_t pin, uint32_t base_hz, double step_hz,  
-                  uint8_t ntones, vfo_vhf_engine_t engine,  
-                  uint32_t clk_limit_hz) {  
-    if (ntones == 0 || ntones > vfo_vhf_MAX_TONES) return false;  
-  
-    vhf_pin    = pin;  
-    vhf_ntones = ntones;  
-    vhf_engine = engine;  
-  
-    cached_base_freq_hz = base_hz;    
-    cached_step_hz      = step_hz;    
-    
-    // Ядро не трогаем: дизер крутится в loop1() через vhf_poll(),    
-    // смену таблицы он подхватит по флагу tone_changed.    
-    vhf_running = false;   // стоп-флаг на время перестройки    
-    
-    // Глушим выход ДО передёргивания PLL: работающий SM во время    
-    // перезахвата PLL выплюнул бы меандр на съезжающей частоте.  
-    if (vhf_prog_loaded) {  
-        pio_sm_set_enabled(vhf_pio, vhf_sm, false);  
-        pio_sm_set_consecutive_pindirs(vhf_pio, vhf_sm, vhf_pin, 1, false);  
-    }  
-  
-    current_active_tone = vhf_TONE_NONE;  
-    xorshift_state = vhf_RAND_SEED_INIT + time_us_32();  
-  
-    if (vhf_spin_lock == nullptr) {  
-        int lock_id = spin_lock_claim_unused(true);  
-        vhf_spin_lock = spin_lock_init(lock_id);  
-    }  
-  
-    VhfPllConfig target_pll = vhf_pll_nominal;   // для диагностики ниже      
-      
-    // ========================================================================      
-    // АРХИТЕКТУРНЫЙ АРБИТРАЖ ЧАСТОТЫ ШИНЫ      
-    // ========================================================================      
-    if (vhf_clk_boosted) {      
-        // Boost: полный автотюн + переключение clk_sys      
-        uint64_t limit = (clk_limit_hz != 0) ? (uint64_t)clk_limit_hz      
-                                             : vhf_effective_clk_max();      
-        if (limit > vhf_CLK_SYS_MAX_HZ) limit = vhf_CLK_SYS_MAX_HZ;      
-        target_pll = vfo_vhf_find_optimal_pll(base_hz, limit);        
-        if (target_pll.vsel == 0 || target_pll.vsel < (uint32_t)VREG_VOLTAGE_1_10)    
-            target_pll.vsel = (uint32_t)vsel_for(target_pll.clk_sys_hz);    
-        vhf_set_clk_sys(target_pll, target_pll.vsel);        
-        vhf_pll_overclock = target_pll;      
-    } else {      
-        // Номинал: PLL не трогаем, берём фактическую clk_sys      
-        current_clk_sys_hz = clock_get_hz(clk_sys);      
-    }      
-    
-    // Конфигурация и запуск конечного автомата (State Machine) PIO    
-    if (!vhf_prog_loaded) {  
-        vhf_offset = pio_add_program(vhf_pio, &vhf_square_program);  
-        vhf_prog_loaded = true;  
-    }  
-    pio_sm_config c = pio_get_default_sm_config();  
-    sm_config_set_wrap(&c, vhf_offset + 0, vhf_offset + 1);  
-    sm_config_set_set_pins(&c, vhf_pin, 1);  
-  
-    pio_gpio_init(vhf_pio, vhf_pin);  
-    pio_sm_set_consecutive_pindirs(vhf_pio, vhf_sm, vhf_pin, 1, false);  // пин в Z — несущая ВЫКЛ
 
-    pio_sm_init(vhf_pio, vhf_sm, vhf_offset, &c);  
-    pio_sm_set_enabled(vhf_pio, vhf_sm, true);                          // SM крутится, выход отключён 
-  
-    // Привязка сетки к миллигерцам  
-    vhf_base_mhz = (uint64_t)base_hz * 1000ULL;  
-    vhf_step_mhz = (uint64_t)(step_hz * 1000.0);  
-  
-    // Синхронный потокобезопасный расчёт всей таблицы тонов  
-    vhf_rebuild_tone_table(vhf_base_mhz, vhf_step_mhz);  
-    vfo_vhf_set_tone(0);  
-    vfo_vhf_dither_reset();         // сброс накопителей фазы MASH-дизера  
-
-#if vhf_PLL_DEBUG  
-    VhfToneParams real_base_params = vhf_tones[0];  
-    Serial.printf("\n--- TG Runtime Diagnostics ---\n");  
-    Serial.printf("Target Freq: %u Hz (Grid: %.2f Hz)\n", base_hz,  
-                  (double)real_base_params.target_freq_chz / 100.0);  
-    Serial.printf("clk_sys    : %u Hz (PLL: refdiv=%lu, fbdiv=%lu, p1=%lu, p2=%lu)\n",  
-                  current_clk_sys_hz,  
-                  (unsigned long)target_pll.refdiv,  
-                  (unsigned long)target_pll.fbdiv,  
-                  (unsigned long)target_pll.p1,  
-                  (unsigned long)target_pll.p2);  
-    Serial.printf("PLL CS     : 0x%08lX (refdiv=%lu)  FB=%lu  PRIM=0x%08lX\n",  
-                  (unsigned long)pll_sys_hw->cs,  
-                  (unsigned long)(pll_sys_hw->cs & PLL_CS_REFDIV_BITS),  
-                  (unsigned long)pll_sys_hw->fbdiv_int,  
-                  (unsigned long)pll_sys_hw->prim);  
-    Serial.printf("PIO Regs   : INT=%u, FRAC=%u\n", real_base_params.pio_int, real_base_params.pio_frac);  
-    Serial.printf("DDS Step   : 0x%08lX (%lu)  dist_to_k8=%u LSB\n",  
-                (unsigned long)real_base_params.dds_step,  
-                (unsigned long)real_base_params.dds_step,  
-                (unsigned)dds_step_min_dist_to_k8(real_base_params.dds_step));  
-    Serial.printf("-------------------------------\n");  
-#endif  
-  
-    // Дизер-конвейер снят (vhf_poll убран из loop1): оба движка пишут    
-    // clkdiv напрямую. На нечистом узле несущая встанет на грубом    
-    // делителе int+frac8 — остаток dds_step не применяется.    
-    {    
-        uint32_t div_q8 = (vhf_tones[0].pio_int << 8) | vhf_tones[0].pio_frac;    
-        vhf_pio->sm[vhf_sm].clkdiv = div_q8 << 8;    
-    }    
-    vhf_running = false;   // конвейера нет — флаг не взводим    
-    
-    // ---- Диагностика подобранной конфигурации ----  
-    // newlib-nano: %f и %llu не печатаются — только целые.  
-    Serial.printf("[TG] init: pin=%u ntones=%u engine=%u clk_sys=%lu Hz%s\n",  
-                  vhf_pin, vhf_ntones, (unsigned)vhf_engine,  
-                  (unsigned long)current_clk_sys_hz,  
-                  vhf_clk_boosted ? " (boost)" : " (nominal)");  
-    if (vhf_clk_boosted) {  
-        uint32_t vco_hz = (uint32_t)((uint64_t)target_pll.fbdiv  
-                          * vhf_calibrated_xosc_hz() / target_pll.refdiv);  
-        Serial.printf("[TG] pll: refdiv=%lu fbdiv=%lu p1=%lu p2=%lu vco=%lu Hz\n",  
-                      (unsigned long)target_pll.refdiv,  
-                      (unsigned long)target_pll.fbdiv,  
-                      (unsigned long)target_pll.p1,  
-                      (unsigned long)target_pll.p2,  
-                      (unsigned long)vco_hz);  
-    }  
-    Serial.printf("[TG] base=%lu Hz step=%lu.%02lu Hz dither_mask=0x%02lX\n",  
-                  (unsigned long)cached_base_freq_hz,  
-                  (unsigned long)cached_step_hz,  
-                  (unsigned long)(cached_step_hz * 100.0) % 100UL,  
-                  (unsigned long)vhf_frac_dither_mask);  
-    for (uint8_t i = 0; i < vhf_ntones; i++) {  
-        double f = vfo_vhf_actual_hz(i);  
-        Serial.printf("[TG] tone%u: pio_int=%u pio_frac=%u dds_step=0x%08lX -> %lu.%03lu Hz\n",  
-                      i,  
-                      (unsigned)vhf_tones[i].pio_int,  
-                      (unsigned)vhf_tones[i].pio_frac,  
-                      (unsigned long)vhf_tones[i].dds_step,  
-                      (unsigned long)f,  
-                      (unsigned long)((f - (double)(unsigned long)f) * 1000.0));  
-    }  
-    return true;  
-}  
-  
-  
-// === ОБСЛУЖИВАНИЕ ТОНОВ ===  
-  
-void vfo_vhf_set_narrowband(bool on) {  
-    uint32_t save = spin_lock_blocking(vhf_spin_lock);  
-    vhf_narrowband_mode = on ? 1u : 0u;  
-    spin_unlock(vhf_spin_lock, save);  
-}  
-  
-/**  
- * @brief Мгновенная смена активного тона частотной сетки (FSK-переход).  
- *  
- * Перезагружает параметры PIO-делителя и DDS-шаг для движка дизеринга  
- * без разрыва фазы несущей: изменение применяется на следующей итерации  
- * модулятора, а не мгновенной записью в регистр `clkdiv`.  
- */  
-void __not_in_flash_func(vfo_vhf_set_tone)(uint8_t tone_index) {  
-    if (tone_index >= vfo_vhf_MAX_TONES) return;  
-    if (tone_index == current_active_tone) return;  
-  
-    uint32_t save = spin_lock_blocking(vhf_spin_lock);  
-    target_pio_int   = vhf_tones[tone_index].pio_int;  
-    target_pio_frac8 = vhf_tones[tone_index].pio_frac;  
-    dds_step         = vhf_tones[tone_index].dds_step;  
-  
-    // Маску выбираем здесь же, в атомарной сессии — чтобы Core1 прочитал  
-    // консистентный снимок (int/frac/step/mask) в одном захвате лока.  
-    // Глубина FRAC-дизера по величине делителя: ±N единиц FRAC-байта  
-    // — это относительная ФМ-глубина ~mask/(256·int). На малых int  
-    // (ВЧ-диапазоны) даже ±1 поднимает ближнюю юбку — выключаем.  
-    if (vhf_narrowband_mode) {  
-        vhf_frac_dither_mask = 0x00u;  // узкая полоса: дизер выключен — чистые линии  
-    } else if (target_pio_int >= 38) {  
-        vhf_frac_dither_mask = 0x03u;  // ±3  (НЧ: int 38+)  
-    } else if (target_pio_int >= 19) {  
-        vhf_frac_dither_mask = 0x01u;  // ±1  (СЧ: int 19–37)  
-    } else {  
-        vhf_frac_dither_mask = 0x00u;  // off (ВЧ: int ≤18)  
-    }  
-  
-    // Накопители НЕ сбрасываем: переход тонов фазово-непрерывный,  
-    // спектрального всплеска на границах символов нет.  
-    tone_changed    = true;        // ← поднимаем флаг последним  
-    spin_unlock(vhf_spin_lock, save);  
-  
-    current_active_tone = tone_index;  
-  
-    // Core 1 не участвует — делитель пишем сразу в любом режиме    
-    uint32_t div_q8 = (vhf_tones[tone_index].pio_int << 8) |    
-                      vhf_tones[tone_index].pio_frac;    
-    vhf_pio->sm[vhf_sm].clkdiv = div_q8 << 8;    
-}  
-  
-/**  
- * @brief Полный сброс состояния MASH-дизера и накопителей фазы.  
- * Вызывается только при (пере)инициализации и после перестройки  
- * таблицы/clk_sys. НЕ вызывать при манипуляции тонов внутри передачи.  
- */  
-void __not_in_flash_func(vfo_vhf_dither_reset)(void) {  
-    uint32_t save = spin_lock_blocking(vhf_spin_lock);  
-    dither_reset_pending = true;   // Core 1 обнулит локальные накопители  
-    spin_unlock(vhf_spin_lock, save);  
-}  
   
 /**  
  * @brief Ключ передатчика: коммутирует направление выходного пина PIO.  
@@ -1462,10 +1014,6 @@ void __not_in_flash_func(vfo_vhf_key)(bool on) {
     pio_sm_set_consecutive_pindirs(vhf_pio, vhf_sm, vhf_pin, 1, on);  
 }  
   
-/** @brief Блокирующее ожидание слота символа, мкс. */  
-void vfo_vhf_wait_us(uint32_t us) {  
-    busy_wait_us(us);  
-}  
   
 /**  
  * @brief Фактическая частота тона после квантования делителей, Гц.  
@@ -1506,7 +1054,6 @@ VhfPlan vfo_vhf_calc(uint32_t freq_hz) {
     p.pll = vfo_vhf_find_optimal_pll(freq_hz, vhf_effective_clk_max());  
     // метрика вернёт параметры тона:  
     VhfMetricBreakdown brk;  
-    vhf_pll_metric_verbose(p.pll.clk_sys_hz, target_mhz, &brk, &p.tone);  
   
     // Реальная достижимая частота: дизер снят, dds_step НЕ применяется —  
     // несущая встанет на грубом делителе int + frac/256.  
