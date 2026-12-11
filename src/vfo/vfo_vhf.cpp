@@ -115,13 +115,10 @@ static void __not_in_flash_func(detach_peripheral_clock)() {
 }  
 
 // Определения напряжения ядра под частоту шины  
-static vreg_voltage vsel_for(uint64_t clk_hz) {  
-    if (clk_hz >= 350000000ULL)      return VREG_VOLTAGE_1_30;  
-    else if (clk_hz >= 250000000ULL) return VREG_VOLTAGE_1_25;  
-    else if (clk_hz >= 200000000ULL) return VREG_VOLTAGE_1_20;
-    else if (clk_hz > 150000000ULL)  return VREG_VOLTAGE_1_15;  
-    return VREG_VOLTAGE_DEFAULT;  
-}
+static vreg_voltage vsel_for(uint64_t clk_hz) {    
+    if (clk_hz > 150000000ULL)  return VREG_VOLTAGE_1_30;  // разгон — всегда 1.30 В  
+    return VREG_VOLTAGE_DEFAULT;    
+}  
 
 // Прямая установка pll_sys регистрами
 // Функция ожидает захвата системной ФАПЧ (PLL) микроконтроллера RP2040, 
@@ -204,14 +201,25 @@ static void __not_in_flash_func(vhf_set_clk_sys)(const VhfPllConfig& cfg_in, uin
     ssi_hw->baudr  = ssi_baud;  
     ssi_hw->ssienr = 1;                 // включить обратно  
   
-    // Порядок пересадки clk_sys на PLL_SYS (как в референсе):  
-    // 1) AUXSRC = PLL_SYS — источник aux-мультиплексора (SRC пока на XOSC)  
+    // Порядок пересадки clk_sys на PLL_SYS (как в SDK clock_configure):  
+    // 0) SRC -> clk_ref через glitchless-мультиплексор.  
+    //    AUXSRC нельзя трогать при SRC=AUX: aux-мукс НЕ glitchless,  
+    //    переключение на лету даёт выброс в clk_sys -> зависание.  
+    hw_write_masked(&clocks_hw->clk[clk_sys].ctrl,  
+        CLOCKS_CLK_SYS_CTRL_SRC_VALUE_CLK_REF  
+            << CLOCKS_CLK_SYS_CTRL_SRC_LSB,  
+        CLOCKS_CLK_SYS_CTRL_SRC_BITS);  
+    // ждём, пока glitchless-мукс реально переключится  
+    while (!(clocks_hw->clk[clk_sys].selected & (1u << CLOCKS_CLK_SYS_CTRL_SRC_VALUE_CLK_REF)))  
+        tight_loop_contents();  
+  
+    // 1) AUXSRC = PLL_SYS — теперь aux-мукс не в эфире, менять безопасно  
     hw_write_masked(&clocks_hw->clk[clk_sys].ctrl,  
         CLOCKS_CLK_SYS_CTRL_AUXSRC_VALUE_CLKSRC_PLL_SYS  
             << CLOCKS_CLK_SYS_CTRL_AUXSRC_LSB,  
         CLOCKS_CLK_SYS_CTRL_AUXSRC_BITS);  
   
-    // 2) Делитель CLK_SYS (24.8) — ДО переключения SRC.  
+    // 2) Делитель CLK_SYS (24.8) — ДО переключения SRC на aux.  
     //    clock_configure() здесь использовать нельзя: он сбрасывает div в 1.0  
     //    и пересаживает clk_sys на полный pll_out (до 800 МГц) — зависание.  
     clocks_hw->clk[clk_sys].div = div_q8;  
@@ -221,6 +229,9 @@ static void __not_in_flash_func(vhf_set_clk_sys)(const VhfPllConfig& cfg_in, uin
         CLOCKS_CLK_SYS_CTRL_SRC_VALUE_CLKSRC_CLK_SYS_AUX  
             << CLOCKS_CLK_SYS_CTRL_SRC_LSB,  
         CLOCKS_CLK_SYS_CTRL_SRC_BITS);  
+    // ждём подтверждения переключения  
+    while (!(clocks_hw->clk[clk_sys].selected & (1u << CLOCKS_CLK_SYS_CTRL_SRC_VALUE_CLKSRC_CLK_SYS_AUX)))  
+        tight_loop_contents();  
   
     // ждём переключения мультиплексора (несколько тактов нового источника)  
     busy_wait_us(10);  
