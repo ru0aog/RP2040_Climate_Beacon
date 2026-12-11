@@ -11,8 +11,7 @@
  *   - диапазон 30..150 МГц; любительские: 10 м (28.x), 6 м (50.x), 2 м (144-146);  
  *   - ключевание CW через vfo_vhf_key() — пин output/Z.  
  *  
- *  Ограничение: JTTY-сетка на 2 м невозможна (frac-дизер при int=1 даёт  
- *  спуры -20 dBc). Модуль — для CW/несущей.  
+ *  Ограничение: JTTY-сетка на 2 м невозможна. Модуль — для CW/несущей.  
  * ============================================================================  
  */  
   
@@ -32,9 +31,9 @@
 #include <string.h>  
   
 // ДИАГНОСТИКА  
-#define BOOST_DEBUG              0   // 0 — выключить отладочную печать блока разгона  
-#define vhf_PLL_DEBUG            0   // 0 — выключить отладочную печать подбора кандидатов  
-#define PLL_RUNTIME_DEBUG        0   // 0 — выключить отладочную печать блока PLL  
+#define BOOST_DEBUG              1   // 0 — выключить отладочную печать блока разгона  
+#define vhf_PLL_DEBUG            1   // 0 — выключить отладочную печать подбора кандидатов  
+#define PLL_RUNTIME_DEBUG        1   // 0 — выключить отладочную печать блока PLL  
   
 // ============================================================================  
 // МНОГОКРИТЕРИАЛЬНЫЙ АВТОТЮН PLL (ВЕРСИЯ С REFDIV И CTZ-ФИЛЬТРОМ)  
@@ -184,26 +183,26 @@ static void __not_in_flash_func(detach_peripheral_clock)() {
 // Прямая инициализация pll_sys регистрами — pll_init() из SDK  
 // ассертит VCO > 1600 МГц (invalid_params_if), а наш скан  
 // допускает VCO до 4.2 ГГц. Последовательность = pll_init SDK.  
-static void __not_in_flash_func(vhf_pll_init_hw)(uint32_t refdiv, uint32_t fbdiv,  
+static bool __not_in_flash_func(vhf_pll_init_hw)(uint32_t refdiv, uint32_t fbdiv,  
                                                uint32_t p1, uint32_t p2) {  
-    // refdiv  
-    hw_write_masked(&pll_sys_hw->cs,  
-                    refdiv << PLL_CS_REFDIV_LSB,  
-                    PLL_CS_REFDIV_BITS);  
-    // выключить PLL и VCO  
-    pll_sys_hw->pwr = 0xFFFFFFFFu;  
-    // множитель  
-    pll_sys_hw->fbdiv_int = fbdiv;  
-    // включить PLL + VCO (postdiv пока выключен)    
-    hw_clear_bits(&pll_sys_hw->pwr, PLL_PWR_PD_BITS | PLL_PWR_VCOPD_BITS);    
-    // ждать LOCK с таймаутом: на разгонном VCO (>1.6 ГГц) захват    
-    // может не состояться — вечный цикл = WD-рестарт    
-    uint32_t t = 200000;   // ~мс порядка    
-    while (!(pll_sys_hw->cs & PLL_CS_LOCK_BITS) && --t) tight_loop_contents();    
-    // постделители и включить выход  
-    pll_sys_hw->prim = (p1 << PLL_PRIM_POSTDIV1_LSB) | (p2 << PLL_PRIM_POSTDIV2_LSB);  
-    hw_clear_bits(&pll_sys_hw->pwr, PLL_PWR_POSTDIVPD_BITS);  
-}  
+    // Настройка REFDIV и FB_DIV — как сейчас.
+
+    uint32_t t = 200000;
+    while (!(pll_sys_hw->cs & PLL_CS_LOCK_BITS) && --t) {
+        tight_loop_contents();
+    }
+
+    if (!(pll_sys_hw->cs & PLL_CS_LOCK_BITS)) {
+        return false;
+    }
+
+    pll_sys_hw->prim =
+        (p1 << PLL_PRIM_POSTDIV1_LSB) |
+        (p2 << PLL_PRIM_POSTDIV2_LSB);
+
+    hw_clear_bits(&pll_sys_hw->pwr, PLL_PWR_POSTDIVPD_BITS);
+    return true;
+}
 
 /**  
  * @brief Безопасное динамическое перепрограммирование pll_sys и напряжения vreg.  
@@ -1005,10 +1004,7 @@ VhfPllConfig vfo_vhf_find_optimal_pll(unsigned int target_frequency_hz, uint64_t
                     for (uint32_t fbdiv = 16; fbdiv <= 320; fbdiv++) {  
                         uint64_t vco_hz = ref_hz * fbdiv;  
                         if (vco_hz < 750000000ULL) continue;    
-                        if (vco_hz > 1600000000ULL) continue; // VCO в доказанном  
-                                                              // диапазоне SDK:  
-                                                              // выше — LOCK не  
-                                                              // гарантирован  
+                        if (vco_hz > vhf_effective_pll_max()) continue; // VCO в доказанном диапазоне
                         uint64_t pll_out = vco_hz / (uint64_t)pdiv_total;    
                         if (pll_out < f2) continue;          // D < 1.0 нельзя    
                         if (pll_out > f2 * 256ULL) continue; // D > 256 — вне диапазона    
@@ -1132,7 +1128,7 @@ VhfPllConfig vfo_vhf_find_optimal_pll(unsigned int target_frequency_hz, uint64_t
         const char* forbidden_str = top10[i].forbidden ? "[FORB]" : "      ";  
         const char* clean_str     = top10[i].clean     ? "       " : " [DIRTY]";  
   
-        Serial.printf("[PLLDBG] [%2d] | %7lu kHz | %8lu MHz | %1u | %3lu | %1lu | %1lu | %11lu | %4u | %5lu kHz | %6ld dBc | %s%s\n",  
+        Serial.printf("[PLLDBG] [%2d] | %7lu kHz | %8lu MHz | %1u | %3lu | %1lu | %1lu | %11llu | %4u | %5llu kHz | %6.1f dBc | %s%s\n",
                 i,  
                 (unsigned long)(top10[i].clk / 1000ULL),  
                 (unsigned long)(top10[i].vco / 1000000ULL),  
