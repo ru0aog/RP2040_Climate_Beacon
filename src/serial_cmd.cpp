@@ -746,10 +746,14 @@ static void cmd_gpraw(const char* arg) {
     Serial.println(F("Формат: GPRAW <pin 21/23/24/25> <refdiv> <fbdiv> <p1> <p2> <div_q8>"));  
     return;  
   }  
-  if (vfo_gp_running()) {  
-    Serial.println(F("GPRAW: уже работает — сначала GPOFF"));  
-    return;  
-  }  
+  if (vfo_gp_running()) {    
+    Serial.println(F("GPRAW: уже работает — сначала GPOFF"));    
+    return;    
+  }    
+  if (!vfo_gp_inited()) {    
+    Serial.println(F("GPRAW: сначала GPINIT — иначе pll_usb перестраивается под clk_usb"));    
+    return;    
+  }    
   GpPllConfig pll; memset(&pll, 0, sizeof(pll));    
   pll.refdiv = rd; pll.fbdiv = fb; pll.p1 = p1; pll.p2 = p2;    
   pll.gpout_div_q8 = (uint32_t)dq8;    
