@@ -204,19 +204,29 @@ static void __not_in_flash_func(vhf_set_clk_sys)(const VhfPllConfig& cfg_in, uin
     ssi_hw->baudr  = ssi_baud;  
     ssi_hw->ssienr = 1;                 // включить обратно  
   
-    // Дробный делитель CLK_SYS (24.8): 256 = 1.0 (выкл).  
-    // Пишем ДО переключения на PLL_SYS для защиты от глитча на один такт.
+    // Порядок пересадки clk_sys на PLL_SYS (как в референсе):  
+    // 1) AUXSRC = PLL_SYS — источник aux-мультиплексора (SRC пока на XOSC)  
+    hw_write_masked(&clocks_hw->clk[clk_sys].ctrl,  
+        CLOCKS_CLK_SYS_CTRL_AUXSRC_VALUE_CLKSRC_PLL_SYS  
+            << CLOCKS_CLK_SYS_CTRL_AUXSRC_LSB,  
+        CLOCKS_CLK_SYS_CTRL_AUXSRC_BITS);  
+  
+    // 2) Делитель CLK_SYS (24.8) — ДО переключения SRC.  
+    //    clock_configure() здесь использовать нельзя: он сбрасывает div в 1.0  
+    //    и пересаживает clk_sys на полный pll_out (до 800 МГц) — зависание.  
     clocks_hw->clk[clk_sys].div = div_q8;  
   
-    // пересадить clk_sys на PLL
-    clock_configure(clk_sys,    
-                    CLOCKS_CLK_SYS_CTRL_SRC_VALUE_CLKSRC_CLK_SYS_AUX,    
-                    CLOCKS_CLK_SYS_CTRL_AUXSRC_VALUE_CLKSRC_PLL_SYS,    
-                    target_clk_hz, clk_eff_hz);    
-    // Доводим дробную часть делителя до точного 24.8    
-    clocks_hw->clk[clk_sys].div = div_q8;    
-    // частоты изменены - возвращаем прерывания
-    restore_interrupts(ints_status);
+    // 3) SRC -> AUX (glitchless-мультиплексор переключится без выброса)  
+    hw_write_masked(&clocks_hw->clk[clk_sys].ctrl,  
+        CLOCKS_CLK_SYS_CTRL_SRC_VALUE_CLKSRC_CLK_SYS_AUX  
+            << CLOCKS_CLK_SYS_CTRL_SRC_LSB,  
+        CLOCKS_CLK_SYS_CTRL_SRC_BITS);  
+  
+    // ждём переключения мультиплексора (несколько тактов нового источника)  
+    busy_wait_us(10);  
+  
+    // частоты изменены - возвращаем прерывания  
+    restore_interrupts(ints_status);  
  
     // если частота снизилась (в т.ч. из-за отката на номинал) — опускаем напряжение в конце
     if (!is_overclocking) {    
