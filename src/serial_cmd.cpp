@@ -21,7 +21,11 @@
 //   CARRIER       — несущая: CARRIER <clk 0..2> <freq_hz> | CARRIER OFF  
 //   VHFTUNE       — сухой расчёт УКВ-несущей: VHFTUNE <freq_hz> (30..150 МГц)    
 //   VHFNEAR       — исчерпывающий поиск ближайшей частоты: VHFNEAR <freq_hz> (144-146 МГц)  
-//   VHFRAW        — ручная раскладка: VHFRAW <refdiv> <fbdiv> <p1> <p2> <div_q8> <pio_int> <pio_frac>  
+//   VHFRAW        — ручная раскладка: VHFRAW <refdiv> <fbdiv> <p1> <p2> <div_q8> <pio_int> <pio_frac>
+//   GPINIT        — пересадка clk_usb/adc/rtc на pll_sys=144 МГц (один раз)  
+//   GPNEAR        — ближайшая частота GPOUT: GPNEAR <freq_hz>  
+//   GPRAW         — ручная раскладка: GPRAW <pin> <refdiv> <fbdiv> <p1> <p2> <div_q8>  
+//   GPOFF         — стоп и возврат клоков к boot-конфигурации  
 //   TXLOOP        — непрерывная JTTY-посылка до TXSTOP  
 //   RTTYTX        — RTTY-45 посылка: RTTYTX <freq_hz> [INV] <текст>
 //   RTTYLOOP      — RTTY-45 по кольцу: RTTYLOOP <freq_hz> [INV] <текст>
@@ -47,7 +51,8 @@
 #include "vfo/si5351_driver.h"
 #include "vfo/vfo_vhf.h"        // vfo_vhf_calc — сухой расчёт УКВ-несущей
 #include "vfo/vhf_cw.h"         // циклическая CW-посылка на УКВ
-#include "scheduler.h"   // TaskItem, scheduler_tasks, MAX_SCHEDULE_TASKS
+#include "scheduler.h"          // TaskItem, scheduler_tasks, MAX_SCHEDULE_TASKS
+#include "vfo/vfo_gpout.h"      // УКВ-несущая через PLL_USB + CLOCK_GPOUT
 #include <hardware/flash.h>    
 #include <pico/platform.h>   // XIP_BASE   
 #include "tusb.h"   // tud_cdc_available, tud_cdc_read_char
@@ -89,7 +94,11 @@ static void cmd_help() {
   Serial.println(F("VHFNEAR <freq_hz> — ближайшая достижимая частота 144-146 МГц (сухой расчёт)"));      
   Serial.println(F("VHFRAW <refdiv> <fbdiv> <p1> <p2> <div_q8> <pio_int> <pio_frac> — ручная раскладка + запуск"));      
   Serial.println(F("VHFON <freq_hz> — несущая на pin_freq_out, VHFOFF — стоп"));      
-  Serial.println(F("VHFCW <freq_hz> <wpm> <period_s> <текст> — циклическая CW, VHFCW OFF — стоп"));      
+  Serial.println(F("VHFCW <freq_hz> <wpm> <period_s> <текст> — циклическая CW, VHFCW OFF — стоп"));        
+  Serial.println(F("GPINIT — пересадка clk_usb/adc/rtc на pll_sys=144 МГц, освобождение pll_usb"));        
+  Serial.println(F("GPNEAR <freq_hz> — ближайшая частота GPOUT (сухой расчёт)"));        
+  Serial.println(F("GPRAW <pin> <refdiv> <fbdiv> <p1> <p2> <div_q8> — ручная раскладка + запуск"));        
+  Serial.println(F("GPOFF — стоп, возврат pll_usb/clk-доменов к boot-конфигурации"));        
   Serial.println(F("TXLOOP [freq_hz] — непрерывная JTTY-посылка, TXSTOP — стоп"));    
   Serial.println(F("RTTYTX <freq_hz> [INV] <текст> — RTTY-45 посылка"));    
   Serial.println(F("RTTYLOOP <freq_hz> [INV] <текст> — RTTY-45 по кольцу до TXSTOP"));
@@ -675,6 +684,83 @@ static void cmd_vhfraw(const char* arg) {
                 (long)vfo_vhf_carrier_hz());  
 }  
 
+// GPINIT — одноразовая пересадка: pll_sys=144 МГц, clk_usb/adc/rtc на pll_sys,  
+// pll_usb освобождается под ВЧ-генератор. Без разгона ядра.  
+static void cmd_gpinit() {  
+  if (vfo_gp_running()) {  
+    Serial.println(F("GPINIT: GPOUT уже работает — сначала GPOFF"));  
+    return;  
+  }  
+  if (!vfo_gp_init()) {  
+    Serial.println(F("GPINIT: ошибка пересадки клоков"));  
+    return;  
+  }  
+  Serial.println(F("GP init: pll_sys=144 MHz, clk_usb/adc/rtc <- pll_sys, pll_usb free"));  
+}  
+  
+// GPNEAR <freq_hz> — поиск ближайшей достижимой частоты на GPOUT.  
+// Сухой расчёт: ВЧ не включается. Вывод — строкой, готовой для GPRAW.  
+static void cmd_gpnear(const char* arg) {  
+  unsigned long f = 0;  
+  if (sscanf(arg, "%lu", &f) != 1 || f < 30000000UL || f > 150000000UL) {  
+    Serial.println(F("Формат: GPNEAR <freq_hz 30000000..150000000>"));  
+    return;  
+  }  
+  GpPlan p = vfo_gp_find_nearest((uint32_t)f);  
+  if (!p.valid) {  
+    Serial.println(F("GPNEAR: нет решения"));  
+    return;  
+  }  
+  Serial.printf("f=%lu -> pll_usb: refdiv=%lu fbdiv=%lu p1=%lu p2=%lu VCO=%lu MHz\r\n",  
+                f,  
+                (unsigned long)p.pll.refdiv,  
+                (unsigned long)p.pll.fbdiv,  
+                (unsigned long)p.pll.p1,  
+                (unsigned long)p.pll.p2,  
+                (unsigned long)(p.pll.vco_hz / 1000000UL));  
+  Serial.printf("  gpout_div=%lu.%02lu f_act=%lu Hz err=%+ld Hz %s\r\n",  
+                (unsigned long)(p.gpout_div_q8 >> 8),  
+                (unsigned long)((p.gpout_div_q8 & 0xFF) * 100 / 256),  
+                (unsigned long)p.f_act_hz,  
+                (long)p.err_hz,  
+                p.clean ? "CLEAN" : "frac-div (jitter)");  
+  Serial.printf("  GPRAW %u %lu %lu %lu %lu %lu\r\n",  
+                (unsigned)p.pin,  
+                (unsigned long)p.pll.refdiv,  
+                (unsigned long)p.pll.fbdiv,  
+                (unsigned long)p.pll.p1,  
+                (unsigned long)p.pll.p2,  
+                (unsigned long)p.gpout_div_q8);  
+}  
+  
+// GPRAW <pin> <refdiv> <fbdiv> <p1> <p2> <div_q8> — ручная раскладка + запуск.  
+// pin: 21/23/24/25 (GPOUT0..3). div_q8: 24.8, 256 = ÷1.  
+static void cmd_gpraw(const char* arg) {  
+  unsigned long pin = 0, rd = 0, fb = 0, p1 = 0, p2 = 0, dq8 = 0;  
+  if (sscanf(arg, "%lu %lu %lu %lu %lu %lu",  
+             &pin, &rd, &fb, &p1, &p2, &dq8) != 6) {  
+    Serial.println(F("Формат: GPRAW <pin 21/23/24/25> <refdiv> <fbdiv> <p1> <p2> <div_q8>"));  
+    return;  
+  }  
+  if (vfo_gp_running()) {  
+    Serial.println(F("GPRAW: уже работает — сначала GPOFF"));  
+    return;  
+  }  
+  GpPllConfig pll; memset(&pll, 0, sizeof(pll));  
+  pll.refdiv = rd; pll.fbdiv = fb; pll.p1 = p1; pll.p2 = p2;  
+  if (!vfo_gp_tune_raw((uint8_t)pin, &pll, (uint32_t)dq8)) {  
+    Serial.println(F("GPRAW: параметры вне допустимых диапазонов (GPINIT выполнен?)"));  
+    return;  
+  }  
+  Serial.printf("GP raw on: pin=%lu f_act=%ld Hz (GPOFF для остановки)\r\n",  
+                pin, (long)vfo_gp_carrier_hz());  
+}  
+  
+static void cmd_gpoff() {  
+  vfo_gp_off();  
+  Serial.println(F("GP off: pll_usb/clk-домены -> boot-конфигурация"));  
+}  
+
 static void serial_cmd_exec(char* cmd) {        
   // обрезка пробелов, верхний регистр  
   while (*cmd == ' ') cmd++;  
@@ -766,10 +852,20 @@ static void serial_cmd_exec(char* cmd) {
             while (*a == ' ') a++;    
             cmd_vhfon(a); }    
   else if (!strcmp(cmd, "VHFOFF")) cmd_vhfoff();      
-  else if (!strncmp(cmd, "VHFCW", 5)) {      
-            const char* a = cmd + 5;      
-            while (*a == ' ') a++;      
-            cmd_vhfcw(a); }      
+  else if (!strncmp(cmd, "VHFCW", 5)) {        
+            const char* a = cmd + 5;        
+            while (*a == ' ') a++;        
+            cmd_vhfcw(a); }        
+  else if (!strcmp(cmd, "GPINIT")) cmd_gpinit();  
+  else if (!strncmp(cmd, "GPNEAR", 6)) {  
+            const char* a = cmd + 6;  
+            while (*a == ' ') a++;  
+            cmd_gpnear(a); }  
+  else if (!strncmp(cmd, "GPRAW", 5)) {  
+            const char* a = cmd + 5;  
+            while (*a == ' ') a++;  
+            cmd_gpraw(a); }  
+  else if (!strcmp(cmd, "GPOFF")) cmd_gpoff();  
   else if (!strcmp(cmd, "REBOOT"))  { Serial.println("reboot..."); delay(100);  
                                       rp2040.reboot(); }  
   else if (!strcmp(cmd, "WIPEDEV")) { static const uint8_t z = 0;  
