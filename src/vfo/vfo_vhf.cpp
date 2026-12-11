@@ -452,8 +452,9 @@ VhfPllConfig vfo_vhf_find_optimal_pll(unsigned int target_frequency_hz, uint64_t
                                 if (need_clk > clk_limit) break;
                                 if (need_clk < min_clk) continue;
 
-                                uint64_t d_q8 = (pll_out * 256ULL + need_clk / 2ULL) / need_clk;
-                                if (d_q8 < 256u || d_q8 > 0xFFFFFFu) continue;
+                                uint64_t d_q8 = (pll_out * 256ULL + need_clk / 2ULL) / need_clk;  
+                                if (d_q8 < 256u || d_q8 > 0xFFFFFFu) continue;  
+                                if (d_q8 & 0xFFu) continue;   // только целый делитель clk_sys  
 
                                 uint64_t clk_eff = (pll_out * 256ULL) / d_q8;
                                 if (clk_eff < min_clk || clk_eff > clk_limit) continue;
@@ -737,13 +738,16 @@ VhfPlan vfo_vhf_find_nearest(uint32_t target_hz,
                         {
                             const uint64_t dq8 = candidates[ci];
 
-                            // Проверка допустимого делителя.
-                            if (dq8 < SYS_DIV_MIN_Q8 ||
-                                dq8 > SYS_DIV_MAX_Q8)
-                                continue;
-
-                            if (ci == 1 && d_ceil == d_floor)
-                                continue;
+                            // Проверка допустимого делителя.  
+                            if (dq8 < SYS_DIV_MIN_Q8 ||  
+                                dq8 > SYS_DIV_MAX_Q8)  
+                                continue;  
+  
+                            if (dq8 & 0xFFULL)          // только целый делитель clk_sys —  
+                                continue;               // дробный вешает чип (проверено на железе)  
+  
+                            if (ci == 1 && d_ceil == d_floor)  
+                                continue;  
 
                             // ------------------------------------------------
                             // Расчёт системной частоты.
@@ -908,11 +912,21 @@ static bool vhf_apply_plan(uint8_t pin, const VhfPlan* plan) {
         pio_sm_set_consecutive_pindirs(vhf_pio, vhf_sm, vhf_pin, 1, false);  
     }  
 
-    // Установка тактовой частоты из плана
-    VhfPllConfig pll = plan->pll;
-    if (pll.vsel == 0 || pll.vsel < (uint32_t)VREG_VOLTAGE_1_10) {
-        pll.vsel = (uint32_t)vsel_for(pll.clk_sys_hz);
-    }
+    // Установка тактовой частоты из плана  
+    VhfPllConfig pll = plan->pll;  
+  
+    // vsel: берём максимум из пришедшего и требуемого по частоте.  
+    // pll.clk_sys_hz в VHFRAW может быть 0 — считаем clk_eff из делителей.  
+    {  
+        uint64_t xosc    = vhf_calibrated_xosc_hz();  
+        uint32_t refdiv  = (pll.refdiv == 0) ? 1u : pll.refdiv;  
+        uint64_t pll_out = xosc * pll.fbdiv / ((uint64_t)refdiv * pll.p1 * pll.p2);  
+        uint32_t dq8     = (pll.clk_sys_div_q8 == 0) ? 256u : pll.clk_sys_div_q8;  
+        uint64_t clk_eff = pll_out * 256ULL / dq8;  
+        uint32_t vsel_need = (uint32_t)vsel_for(clk_eff);  
+        if (pll.vsel < vsel_need)  
+            pll.vsel = vsel_need;  
+    }  
     // Парковка core1 не нужна: референс tg_set_clk_sys пересаживает      
     // clk_sys на 378 МГц без неё. BUG-011 касался окон flash erase/program.      
     vhf_set_clk_sys(pll, pll.vsel);    
@@ -1030,11 +1044,12 @@ bool vfo_vhf_tune_raw(uint8_t pin, const VhfPllConfig* pll, const VhfToneParams*
                   (unsigned long)tone->pio_int, (unsigned long)tone->pio_frac);  
     Serial.flush();  
 
-    if (pll->refdiv < 1 || pll->refdiv > 63) return false;  
-    if (pll->fbdiv < 16 || pll->fbdiv > 320) return false;  
-    if (pll->p1 < 2 || pll->p1 > 7 || pll->p2 < 1 || pll->p2 > 7) return false;  
-    if (pll->clk_sys_div_q8 < 256u) return false;  
-    if (tone->pio_int < 1) return false;  
+    if (pll->refdiv < 1 || pll->refdiv > 63) return false;    
+    if (pll->fbdiv < 16 || pll->fbdiv > 320) return false;    
+    if (pll->p1 < 2 || pll->p1 > 7 || pll->p2 < 1 || pll->p2 > 7) return false;    
+    if (pll->clk_sys_div_q8 < 256u) return false;    
+    if (pll->clk_sys_div_q8 & 0xFFu) return false;   // дробный делитель clk_sys вешает чип    
+    if (tone->pio_int < 1) return false;    
   
     VhfPlan plan; memset(&plan, 0, sizeof(plan));  
     plan.pll  = *pll;  
