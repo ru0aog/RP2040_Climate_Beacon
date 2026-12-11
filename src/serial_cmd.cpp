@@ -633,8 +633,8 @@ static void cmd_vhfnear(const char* arg) {
                 (unsigned long)p.pll.clk_sys_hz,  
                 (unsigned long)p.tone.pio_int,  
                 (unsigned long)p.tone.pio_frac);  
-  Serial.printf("  f_act=%lu Hz err=%+ld mHz %s\r\n",  
-                (unsigned long)p.snap_hz,  
+  Serial.printf("  f_act=%lu Hz err=%+ld Hz %s\r\n",  
+                (unsigned long)lrint(p.tone.actual_hz),  
                 (long)p.err_mhz,  
                 p.clean ? "CLEAN" : "");  
   // Строка для copy-paste в VHFRAW  

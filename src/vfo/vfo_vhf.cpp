@@ -16,15 +16,17 @@
  */  
   
 #include "vfo_vhf.h"
-  
+#include "../watchdog.h"   // wd_report — канал MAIN_LOOP при долгом переборе  
+
 #include "hardware/pio.h"  
 #include "hardware/clocks.h"  
 #include "hardware/pll.h"  
 #include "hardware/sync.h"  
 #include "hardware/timer.h"  
-#include "hardware/vreg.h"  
+#include "hardware/vreg.h"
+#include "hardware/watchdog.h"
 #include "hardware/structs/ssi.h"  
-#include "hardware/structs/pll.h"  
+#include "hardware/structs/pll.h"
 #include <math.h>
 #include <string.h>
 
@@ -48,8 +50,6 @@ struct VhfMetricBreakdown {
 // Глобальные профили тактирования  
 // 133 МГц: XOSC 12 МГц /1 *133 = VCO 1596 МГц, /6/2 = 133 МГц — валидно по даташиту  
 VhfPllConfig vhf_pll_nominal   = { 133, 1, 6, 2, 133000000ULL, (uint32_t)VREG_VOLTAGE_DEFAULT, false, 1, 256 };        
-VhfPllConfig vhf_pll_overclock = { 133, 1, 6, 2, 133000000ULL, (uint32_t)VREG_VOLTAGE_DEFAULT, false, 1, 256 };           
- 
   
 // PIO-программа меандра (цикл из 2 тактов)  
 static const uint16_t vhf_square_instructions[] = {  
@@ -83,7 +83,7 @@ int32_t  vhf_xosc_corr_ppb  = (int32_t)vhf_XOSC_DEFAULT_PPB;
 volatile bool vhf_clk_boosted = false;
 
 // Состояние синтезатора и кэш текущей частоты  
-static uint32_t current_clk_sys_hz   = 120000000u;  
+static uint32_t current_clk_sys_hz   = 133000000u;  // реальный номинал clk_sys после boot    
 static uint32_t cached_base_freq_hz  = 30000000u;  
 
 // Калиброванная частота кварца с поправкой ppb
@@ -265,7 +265,7 @@ static VhfToneParams calculate_raw_params_mhz(uint64_t clk_sys_hz, uint64_t mhz_
     VhfToneParams params;
     params.pio_int         = pio_div_fixed8 >> 8;
     params.pio_frac        = frac8;
-    params.target_freq_chz = (uint32_t)(mhz_target / 10ULL);
+    params.target_freq_chz = (uint32_t)(mhz_target / 1000ULL);
 
     if (params.pio_int < 1) {
         params.pio_int  = 1;
@@ -663,14 +663,19 @@ VhfPlan vfo_vhf_find_nearest(uint32_t target_hz,
     const uint64_t SYS_DIV_MIN_Q8 = 256ULL;
     const uint64_t SYS_DIV_MAX_Q8 = 0xFFFFFF00ULL;
 
-    // Перебираем допустимые конфигурации PLL.
-    for (uint32_t refdiv = refdiv_min;
-         refdiv <= refdiv_max;
-         ++refdiv)
-    {
-        // Проверка входной частоты PLL.
-        if (xosc_hz < (uint64_t)refdiv * 5000000ULL)
-            continue;
+    // Индикатор активности: точка каждую ~1 сек, чтобы было видно,  
+    // что расчёт идёт (heartbeat на время поиска замирает — это норма).  
+    uint32_t last_dot_ms = millis();  
+    Serial.print(F("[VHFNEAR] поиск"));  
+  
+    // Перебираем допустимые конфигурации PLL.  
+    for (uint32_t refdiv = refdiv_min;  
+         refdiv <= refdiv_max;  
+         ++refdiv)  
+    {  
+        // Проверка входной частоты PLL.  
+        if (xosc_hz < (uint64_t)refdiv * 5000000ULL)  
+            continue;  
 
         for (uint32_t p1 = 2; p1 <= 7; ++p1)
         {
@@ -678,11 +683,25 @@ VhfPlan vfo_vhf_find_nearest(uint32_t target_hz,
             {
                 const uint32_t postdiv = p1 * p2;
 
-                for (uint32_t fbdiv = 16; fbdiv <= 320; ++fbdiv)
-                {
-                    // VCO = XOSC * FBDIV / REFDIV.
-                    const uint64_t vco_num =
-                        xosc_hz * (uint64_t)fbdiv;
+                for (uint32_t fbdiv = 16; fbdiv <= 320; ++fbdiv)    
+                {    
+                    // Перебор блокирует loop(): кормим железный WDT и    
+                    // отчитываемся по каналу MAIN_LOOP — иначе wd_service()    
+                    // засчитает зависание (дедлайн 2 с) и устроит сброс    
+                    watchdog_update();    
+                    wd_report(WD_CH_MAIN_LOOP);    
+    
+                    // Точка раз в ~1 с — признак жизни во время перебора    
+                    uint32_t now_ms = millis();    
+                    if (now_ms - last_dot_ms >= 1000u) {    
+                        last_dot_ms = now_ms;    
+                        Serial.print('.');    
+                        Serial.flush();    
+                    }    
+  
+                    // VCO = XOSC * FBDIV / REFDIV.  
+                    const uint64_t vco_num =  
+                        xosc_hz * (uint64_t)fbdiv;  
 
                     const uint64_t vco_den = refdiv;
 
@@ -860,13 +879,13 @@ VhfPlan vfo_vhf_find_nearest(uint32_t target_hz,
                             best.tone.pio_frac = (uint8_t)pf;
                             best.tone.dds_step = 0;
 
-                            // Фактическая частота и ошибка в мГц  
-                            best.snap_hz = (uint32_t)lrint(f_act);  
-                            best.err_mhz = (int32_t)lrint(  
-                                (f_act - (double)target_hz) * 1000.0);  
+                            // Фактическая частота и ошибка в Гц    
+                            best.snap_hz = (uint32_t)lrint(f_act);    
+                            best.err_mhz = (int32_t)lrint(    
+                                f_act - (double)target_hz);   // поле хранит Гц    
   
                             // Поля для совместимости с выводом serial_cmd  
-                            best.tone.target_freq_chz = target_hz * 100u;  
+                            best.tone.target_freq_chz = target_hz;  // поле uint32 — храним Гц, не сГц    
                             best.tone.actual_hz       = f_act;  
                             best.tone.err_mhz         = best.err_mhz;  
                             best.pll.metric           =  
@@ -881,10 +900,11 @@ VhfPlan vfo_vhf_find_nearest(uint32_t target_hz,
         }
     }
 
-    return best;
-}
-
-// Выход из boost: возврат на vhf_pll_nominal и штатное напряжение
+    Serial.printf(" готово (%s)\r\n", found ? "решение найдено" : "нет решения");  
+    return best;  
+}  
+  
+// Выход из boost: возврат на vhf_pll_nominal и штатное напряжение  
 void vfo_vhf_clk_boost_exit(void) {
     if (!vhf_clk_boosted) return;
 
@@ -914,9 +934,8 @@ static bool vhf_apply_plan(uint8_t pin, const VhfPlan* plan) {
     if (pll.vsel == 0 || pll.vsel < (uint32_t)VREG_VOLTAGE_1_10) {
         pll.vsel = (uint32_t)vsel_for(pll.clk_sys_hz);
     }
-    vhf_set_clk_sys(pll, pll.vsel);  
-    vhf_pll_overclock = pll;  
-    vhf_clk_boosted   = (pll.clk_sys_hz > vhf_CLK_SYS_NOMINAL_HZ);  
+    vhf_set_clk_sys(pll, pll.vsel);    
+    vhf_clk_boosted   = (pll.clk_sys_hz > vhf_CLK_SYS_NOMINAL_HZ);    
 
     // Инициализация PIO (выход пока оставляем в Z-состоянии до вызова vfo_vhf_key(true))
     if (!vhf_prog_loaded) {
@@ -989,8 +1008,8 @@ VhfPlan vfo_vhf_calc(uint32_t freq_hz) {
     double div = (double)p.tone.pio_int + (double)p.tone.pio_frac / 256.0;    
     double f_snap = (div > 0.0) ? (double)p.pll.clk_sys_hz / (2.0 * div) : 0.0;    
 
-    p.snap_hz = (uint32_t)lrint(f_snap);  
-    p.err_mhz = (int32_t)lrint((f_snap - (double)freq_hz) * 1000.0);  
+    p.snap_hz = (uint32_t)lrint(f_snap);    
+    p.err_mhz = (int32_t)lrint(f_snap - (double)freq_hz);   // поле хранит Гц    
     p.clean   = (p.tone.pio_frac == 0 && (p.pll.clk_sys_div_q8 & 0xFFu) == 0);    
     p.valid   = (p.tone.pio_int >= 1) && (p.pll.clk_sys_hz >= 2ULL * freq_hz);  
     return p;  
@@ -1002,11 +1021,11 @@ bool vfo_vhf_tune(uint8_t pin, uint32_t freq_hz) {
     // Притяжка к ближайшей достижимой частоте: init встаёт на snap_hz,  
     // чтобы таблица тонов и логи показывали реальную несущую.  
     if (p.snap_hz != freq_hz) {  
-        Serial.printf("[VHF] притяжка: %lu Hz -> %lu Hz (err %+ld Hz)%s\n",  
-                      (unsigned long)freq_hz,  
-                      (unsigned long)p.snap_hz,  
-                      (long)(p.err_mhz / 1000),  
-                      p.clean ? "" : "  (!CLEAN)");  
+        Serial.printf("[VHF] притяжка: %lu Hz -> %lu Hz (err %+ld Hz)%s\n",    
+                      (unsigned long)freq_hz,    
+                      (unsigned long)p.snap_hz,    
+                      (long)p.err_mhz,    
+                      p.clean ? "" : "  (!CLEAN)");    
     }  
     // План -> железо напрямую: init пересчитал бы PLL заново и дал  
     // другой узел (двойное квантование — snap в логе != факт).  
