@@ -35,22 +35,20 @@
 static uint64_t frac_spur_min_off_hz(uint16_t pio_int, uint8_t pio_frac, uint64_t clk_sys_hz);
   
 // Структура детальной калькуляции штрафов  
-struct VhfMetricBreakdown {  
-    uint32_t raw_step;  
-    uint32_t frac;  
-    uint32_t ctz_val;  
-    uint64_t ctz_penalty;  
-    uint64_t center_dist;  
-    uint64_t mash_penalty;  
-    uint64_t clk_penalty;  
-    uint64_t int_penalty;  
-    uint64_t spur_power_pen;   // аналитическая цена уровня FRAC8-спура (∝ A/D² + prox³)  
-    uint64_t total_metric;  
-};  
+struct VhfMetricBreakdown {    
+    uint32_t raw_step;    
+    uint32_t frac;    
+    uint32_t ctz_val;    
+    uint64_t ctz_penalty;    
+    uint64_t clk_penalty;    
+    uint64_t spur_power_pen;   // аналитическая цена уровня FRAC8-спура (∝ A/D² + prox³)    
+    uint64_t total_metric;    
+};    
 
 // Глобальные профили тактирования  
-VhfPllConfig vhf_pll_nominal   = { 133, 6, 2, 1, 133000000ULL, (uint32_t)VREG_VOLTAGE_DEFAULT, false, 1, 256 };      
-VhfPllConfig vhf_pll_overclock = { 69,  3, 2, 1, 138004025ULL, (uint32_t)VREG_VOLTAGE_DEFAULT, false, 1, 256 };      
+// 133 МГц: XOSC 12 МГц /1 *133 = VCO 1596 МГц, /6/2 = 133 МГц — валидно по даташиту  
+VhfPllConfig vhf_pll_nominal   = { 133, 1, 6, 2, 133000000ULL, (uint32_t)VREG_VOLTAGE_DEFAULT, false, 1, 256 };        
+VhfPllConfig vhf_pll_overclock = { 133, 1, 6, 2, 133000000ULL, (uint32_t)VREG_VOLTAGE_DEFAULT, false, 1, 256 };           
  
   
 // PIO-программа меандра (цикл из 2 тактов)  
@@ -71,12 +69,9 @@ static uint     vhf_sm = 0;
 static uint     vhf_offset = 0;  
 static bool     vhf_prog_loaded = false;  
 static uint8_t  vhf_pin = 255;  
-static uint8_t  vhf_ntones = 0;  
-static vfo_vhf_engine_t vhf_engine = vfo_vhf_ENGINE_DITHER;  
-static bool     vhf_running = false;  
+static bool     vhf_running = false;    
 
 // Константы критериев оценки PLL и спуров
-#define vhf_INT_PENALTY         500000000ULL // запрет pio_int < 1
 #define vhf_SPUR_MIN_OFFSET_HZ  1000000ULL   // запретный пояс FRAC8-спура, Гц
 #define vhf_SPUR_HORIZON_HZ     3000000ULL   // спур ближе 3 МГц — штраф за уровень
 
@@ -87,14 +82,9 @@ int32_t  vhf_xosc_corr_ppb  = (int32_t)vhf_XOSC_DEFAULT_PPB;
 
 volatile bool vhf_clk_boosted = false;
 
-// Состояние синтезатора и кэш текущей частоты
-static spin_lock_t* vhf_spin_lock    = nullptr;
-static uint8_t      current_active_tone = vhf_TONE_NONE;
-static volatile bool tone_changed    = false;
-
-static uint32_t current_clk_sys_hz   = 120000000u;
-static double   cached_step_hz       = 0.0;
-static uint32_t cached_base_freq_hz  = 30000000u;
+// Состояние синтезатора и кэш текущей частоты  
+static uint32_t current_clk_sys_hz   = 120000000u;  
+static uint32_t cached_base_freq_hz  = 30000000u;  
 
 // Калиброванная частота кварца с поправкой ppb
 uint64_t vhf_calibrated_xosc_hz(void) {
@@ -316,16 +306,16 @@ static uint64_t vhf_pll_metric_verbose(uint64_t clk_sys_hz, uint64_t target_mhz,
     }
     b->total_metric += b->spur_power_pen;
 
-    // Простые дроби FRAC8
-    {
-        uint32_t f   = test.pio_frac;
-        uint32_t ctz = (f == 0) ? 8 : (uint32_t)__builtin_ctz(f);
-        b->ctz_val = ctz;
-        if (ctz >= 5) {
-            b->ctz_penalty = (1ULL << (ctz + 26)) + (1ULL << 33);
-        }
-        b->total_metric += b->ctz_penalty;
-    }
+    // Простые дроби FRAC8 (frac=0 — чистый узел, штрафа нет)  
+    {  
+        uint32_t f   = test.pio_frac;  
+        uint32_t ctz = (f == 0) ? 8 : (uint32_t)__builtin_ctz(f);  
+        b->ctz_val = ctz;  
+        if (f != 0 && ctz >= 5) {  
+            b->ctz_penalty = (1ULL << (ctz + 26)) + (1ULL << 33);  
+        }  
+        b->total_metric += b->ctz_penalty;  
+    }  
 
     // Плотность тактирования для int >= 2
     if (test.pio_int >= 2) {
@@ -335,11 +325,6 @@ static uint64_t vhf_pll_metric_verbose(uint64_t clk_sys_hz, uint64_t target_mhz,
             b->clk_penalty = ((DEN_REF - dens) * (1ULL << 30)) / DEN_REF;
         }
         b->total_metric += b->clk_penalty;
-    }
-
-    if (test.pio_int < 1) {
-        b->int_penalty   = vhf_INT_PENALTY;
-        b->total_metric += b->int_penalty;
     }
 
     // Level-пенальти за мощные спуры (> -30 dBc)
@@ -388,10 +373,9 @@ VhfPllConfig vfo_vhf_find_optimal_pll(unsigned int target_frequency_hz, uint64_t
     const uint64_t min_clk = vhf_CLK_SYS_MIN_HZ;
     const uint64_t vco_max = vhf_effective_pll_max();
 
-    VhfPllConfig best_pll = { 133, 6, 2, 1, 133000000ULL, (uint32_t)VREG_VOLTAGE_DEFAULT, false, 1, 256 };
+    VhfPllConfig best_pll = vhf_pll_nominal;  
 
     uint64_t min_metric     = UINT64_MAX;
-    bool     best_forbidden = true;
     uint32_t n_valid        = 0;
 
     // === ПРОХОД 1: Прямое тактирование (clk_sys_div = 1.0, без джиттера делителя) ===
@@ -445,7 +429,6 @@ VhfPllConfig vfo_vhf_find_optimal_pll(unsigned int target_frequency_hz, uint64_t
                                   (arb_metric == min_metric && clk_sys_hz > best_pll.clk_sys_hz);
 
                     if (prefer) {
-                        best_forbidden          = frac_forbidden;
                         min_metric              = arb_metric;
                         best_pll.refdiv         = refdiv;
                         best_pll.fbdiv          = fbdiv;
@@ -523,7 +506,6 @@ VhfPllConfig vfo_vhf_find_optimal_pll(unsigned int target_frequency_hz, uint64_t
 
                         if (arb < min_metric) {
                             min_metric              = arb;
-                            best_forbidden          = false;
                             best_pll.refdiv         = refdiv;
                             best_pll.fbdiv          = fbdiv;
                             best_pll.p1             = p1;
@@ -571,7 +553,6 @@ VhfPllConfig vfo_vhf_find_optimal_pll(unsigned int target_frequency_hz, uint64_t
         return (best_fb_clk > 0) ? fb_pll : best_pll;
     }
 
-    (void)best_forbidden;
     return best_pll;
 }
 
@@ -632,9 +613,6 @@ static uint64_t frac_spur_min_off_hz(uint16_t pio_int, uint8_t pio_frac, uint64_
 VhfPlan vfo_vhf_find_nearest(uint32_t target_hz,
                              uint64_t max_clk_limit)
 {
-    using u128 = unsigned __int128;
-    using s128 = __int128;
-
     VhfPlan best = {};
 
     // Функция предназначена именно для 2-метрового диапазона.
@@ -669,8 +647,7 @@ VhfPlan vfo_vhf_find_nearest(uint32_t target_hz,
     bool found = false;
     bool best_clean = false;
 
-    u128 best_err_num = 0;
-    uint64_t best_err_den = 1;
+    double best_err_hz = 1e30;   // ошибка лучшего кандидата, Гц  
 
     uint64_t best_sys_hz = 0;
 
@@ -709,13 +686,11 @@ VhfPlan vfo_vhf_find_nearest(uint32_t target_hz,
 
                     const uint64_t vco_den = refdiv;
 
-                    if ((u128)vco_num <
-                        (u128)vco_min * vco_den)
-                        continue;
-
-                    if ((u128)vco_num >
-                        (u128)vco_max * vco_den)
-                        continue;
+                    if ((double)vco_num < (double)vco_min * vco_den)  
+                        continue;  
+  
+                    if ((double)vco_num > (double)vco_max * vco_den)  
+                        continue;  
 
                     // Выход PLL после POSTDIV1 и POSTDIV2:
                     //
@@ -728,9 +703,8 @@ VhfPlan vfo_vhf_find_nearest(uint32_t target_hz,
 
                     // Ограничение входа делителя CLK_SYS,
                     // соответствующее текущей реализации проекта.
-                    if ((u128)pll_num >
-                        (u128)800000000ULL * pll_den)
-                        continue;
+                    if ((double)pll_num > 800000000.0 * pll_den)  
+                        continue;  
 
                     // Перебор дробной части PIO.
                     for (uint32_t pf = PIO_FRAC_MIN;
@@ -747,23 +721,12 @@ VhfPlan vfo_vhf_find_nearest(uint32_t target_hz,
                         // (target * (256 + pf)).
                         //
                         // PLL_OUT = pll_num / pll_den.
-                        const u128 ideal_num =
-                            (u128)pll_num * 32768ULL;
-
-                        const u128 ideal_den =
-                            (u128)target_hz *
-                            pll_den *
-                            pio_q8;
-
-                        if (ideal_den == 0)
-                            continue;
-
-                        const uint64_t d_floor =
-                            (uint64_t)(ideal_num / ideal_den);
-
-                        const uint64_t d_ceil =
-                            (uint64_t)((ideal_num + ideal_den - 1) /
-                                       ideal_den);
+                        const double ideal =  
+                            (double)pll_num * 32768.0 /
+                            ((double)target_hz * pll_den * pio_q8);  
+  
+                        const uint64_t d_floor = (uint64_t)ideal;  
+                        const uint64_t d_ceil  = (uint64_t)ceil(ideal);  
 
                         // Достаточно проверить два ближайших
                         // целых значения делителя Q8.
@@ -791,24 +754,15 @@ VhfPlan vfo_vhf_find_nearest(uint32_t target_hz,
                             // PLL_OUT * 256 / D_SYS_Q8.
                             // ------------------------------------------------
 
-                            const u128 sys_num =
-                                (u128)pll_num * 256ULL;
-
-                            const u128 sys_den =
-                                (u128)pll_den * dq8;
-
-                            if (sys_den == 0)
-                                continue;
-
-                            // Проверка CLK_SYS без округления.
-                            if (sys_num < (u128)min_clk * sys_den)
-                                continue;
-
-                            if (sys_num > (u128)clk_limit * sys_den)
-                                continue;
-
-                            const uint64_t clk_sys_hz =
-                                (uint64_t)(sys_num / sys_den);
+                            const double sys_hz =  
+                                (double)pll_num * 256.0 /
+                                ((double)pll_den * dq8);  
+  
+                            if (sys_hz < (double)min_clk ||
+                                sys_hz > (double)clk_limit)  
+                                continue;  
+  
+                            const uint64_t clk_sys_hz = (uint64_t)sys_hz;  
 
                             // ------------------------------------------------
                             // Расчёт выходной частоты.
@@ -818,39 +772,17 @@ VhfPlan vfo_vhf_find_nearest(uint32_t target_hz,
                             // (D_SYS_Q8 * (256 + pf)).
                             // ------------------------------------------------
 
-                            const u128 fout_num =
-                                (u128)pll_num * 32768ULL;
-
-                            const u128 fout_den =
-                                (u128)pll_den *
-                                dq8 *
-                                pio_q8;
-
-                            if (fout_den == 0)
-                                continue;
-
-                            // Проверяем, что результат находится
-                            // в пределах 144...146 МГц.
-                            if (fout_num <
-                                (u128)144000000ULL * fout_den)
-                                continue;
-
-                            if (fout_num >
-                                (u128)146000000ULL * fout_den)
-                                continue;
-
-                            // Абсолютная ошибка:
-                            //
-                            // error = abs(Fout - target).
-                            //
-                            // Храним её как числитель/знаменатель.
-                            const u128 target_num =
-                                (u128)target_hz * fout_den;
-
-                            const u128 err_num =
-                                (fout_num >= target_num)
-                                ? (fout_num - target_num)
-                                : (target_num - fout_num);
+                            const double f_act =  
+                                (double)pll_num * 32768.0 /
+                                ((double)pll_den * dq8 * pio_q8);  
+  
+                            // Проверяем, что результат находится  
+                            // в пределах 144...146 МГц.  
+                            if (f_act < 144000000.0 || f_act > 146000000.0)  
+                                continue;  
+  
+                            // Абсолютная ошибка, Гц  
+                            const double err_hz = fabs(f_act - (double)target_hz);  
 
                             // ------------------------------------------------
                             // Выбор лучшей конфигурации.
@@ -868,24 +800,18 @@ VhfPlan vfo_vhf_find_nearest(uint32_t target_hz,
 
                             bool prefer = false;
 
-                            if (!found)
-                            {
-                                prefer = true;
-                            }
-                            else
-                            {
-                                const u128 lhs =
-                                    err_num * best_err_den;
-
-                                const u128 rhs =
-                                    best_err_num * fout_den;
-
-                                if (lhs < rhs)
-                                {
-                                    prefer = true;
-                                }
-                                else if (lhs == rhs)
-                                {
+                            if (!found)  
+                            {  
+                                prefer = true;  
+                            }  
+                            else  
+                            {  
+                                if (err_hz < best_err_hz)  
+                                {  
+                                    prefer = true;  
+                                }  
+                                else if (err_hz == best_err_hz)  
+                                {  
                                     // При одинаковой ошибке:
                                     // 1. Предпочитаем чистую конфигурацию.
                                     // 2. Затем меньшую частоту CLK_SYS.
@@ -908,10 +834,9 @@ VhfPlan vfo_vhf_find_nearest(uint32_t target_hz,
                             // Сохраняем найденный план.
                             // ------------------------------------------------
 
-                            found = true;
-
-                            best_err_num = err_num;
-                            best_err_den = (uint64_t)fout_den;
+                            found = true;  
+  
+                            best_err_hz = err_hz;  
 
                             best_sys_hz = clk_sys_hz;
                             best_clean = clean;
@@ -935,40 +860,20 @@ VhfPlan vfo_vhf_find_nearest(uint32_t target_hz,
                             best.tone.pio_frac = (uint8_t)pf;
                             best.tone.dds_step = 0;
 
-                            // Фактическая частота, округлённая
-                            // до ближайшего целого герца.
-                            best.snap_hz =
-                                (uint32_t)((fout_num +
-                                           fout_den / 2) /
-                                           fout_den);
-
-                            // Ошибка в миллигерцах.
-                            const s128 signed_delta =
-                                (s128)fout_num -
-                                (s128)target_num;
-
-                            const bool negative =
-                                (signed_delta < 0);
-
-                            const u128 abs_delta =
-                                negative
-                                ? (u128)(-signed_delta)
-                                : (u128)signed_delta;
-
-                            const uint64_t error_mHz =
-                                (uint64_t)(
-                                    (abs_delta * 1000ULL +
-                                     fout_den / 2) /
-                                    fout_den
-                                );
-
-                            best.err_mhz =
-                                negative
-                                ? -(int32_t)error_mHz
-                                :  (int32_t)error_mHz;
-
-                            best.clean = clean;
-                            best.valid = true;
+                            // Фактическая частота и ошибка в мГц  
+                            best.snap_hz = (uint32_t)lrint(f_act);  
+                            best.err_mhz = (int32_t)lrint(  
+                                (f_act - (double)target_hz) * 1000.0);  
+  
+                            // Поля для совместимости с выводом serial_cmd  
+                            best.tone.target_freq_chz = target_hz * 100u;  
+                            best.tone.actual_hz       = f_act;  
+                            best.tone.err_mhz         = best.err_mhz;  
+                            best.pll.metric           =  
+                                (uint64_t)llabs((long long)best.err_mhz);  
+  
+                            best.clean = clean;  
+                            best.valid = true;  
                         }
                     }
                 }
@@ -989,42 +894,29 @@ void vfo_vhf_clk_boost_exit(void) {
         pio_sm_set_consecutive_pindirs(vhf_pio, vhf_sm, vhf_pin, 1, false);
     }
 
-    vhf_set_clk_sys(vhf_pll_nominal, VREG_VOLTAGE_DEFAULT);
-
-    tone_changed = true;
-    if (vhf_engine == vfo_vhf_ENGINE_DITHER) vhf_running = true;
-
-    vhf_clk_boosted = false;
+    vhf_set_clk_sys(vhf_pll_nominal, VREG_VOLTAGE_DEFAULT);  
+    vhf_clk_boosted = false;  
 }
 
 // Прямое применение рассчитанного плана к железу
 static bool vhf_apply_plan(uint8_t pin, const VhfPlan* plan) {
-    vhf_pin             = pin;
-    vhf_ntones          = 1;
-    vhf_engine          = vfo_vhf_ENGINE_SIMPLE;
-    cached_base_freq_hz = plan->snap_hz;
-    cached_step_hz      = 0.0;
-    vhf_running         = false;
-
-    if (vhf_prog_loaded) {
-        pio_sm_set_enabled(vhf_pio, vhf_sm, false);
-        pio_sm_set_consecutive_pindirs(vhf_pio, vhf_sm, vhf_pin, 1, false);
-    }
-    current_active_tone = vhf_TONE_NONE;
-
-    if (vhf_spin_lock == nullptr) {
-        int lock_id = spin_lock_claim_unused(true);
-        vhf_spin_lock = spin_lock_init(lock_id);
-    }
+    vhf_pin             = pin;  
+    cached_base_freq_hz = plan->snap_hz;  
+    vhf_running         = false;  
+  
+    if (vhf_prog_loaded) {  
+        pio_sm_set_enabled(vhf_pio, vhf_sm, false);  
+        pio_sm_set_consecutive_pindirs(vhf_pio, vhf_sm, vhf_pin, 1, false);  
+    }  
 
     // Установка тактовой частоты из плана
     VhfPllConfig pll = plan->pll;
     if (pll.vsel == 0 || pll.vsel < (uint32_t)VREG_VOLTAGE_1_10) {
         pll.vsel = (uint32_t)vsel_for(pll.clk_sys_hz);
     }
-    vhf_set_clk_sys(pll, pll.vsel);
-    vhf_pll_overclock = pll;
-    vhf_clk_boosted   = true;
+    vhf_set_clk_sys(pll, pll.vsel);  
+    vhf_pll_overclock = pll;  
+    vhf_clk_boosted   = (pll.clk_sys_hz > vhf_CLK_SYS_NOMINAL_HZ);  
 
     // Инициализация PIO (выход пока оставляем в Z-состоянии до вызова vfo_vhf_key(true))
     if (!vhf_prog_loaded) {
@@ -1047,10 +939,11 @@ static bool vhf_apply_plan(uint8_t pin, const VhfPlan* plan) {
                   vhf_pin, (unsigned long)current_clk_sys_hz,
                   (unsigned long)(plan->pll.clk_sys_div_q8 >> 8),
                   (unsigned long)(((plan->pll.clk_sys_div_q8 & 0xFF) * 100) / 256),
-                  (unsigned)plan->tone.pio_int, (unsigned)plan->tone.pio_frac,
-                  (unsigned long)plan->snap_hz);
-    return true;
-}
+                  (unsigned)plan->tone.pio_int, (unsigned)plan->tone.pio_frac,  
+                  (unsigned long)plan->snap_hz);  
+    vhf_running = true;  
+    return true;  
+}  
 
 // Возврат реальной установленной частоты несущей
 double vfo_vhf_actual_hz(uint8_t tone_index) {
@@ -1061,26 +954,22 @@ double vfo_vhf_actual_hz(uint8_t tone_index) {
 //Ключ передатчика: коммутирует направление выходного пина PIO.  
 // true  — пин в режим выхода (несущая в эфире),
 // false — пин в Z-состояние (вход)
-void __not_in_flash_func(vfo_vhf_key)(bool on) {  
-    pio_sm_set_consecutive_pindirs(vhf_pio, vhf_sm, vhf_pin, 1, on);  
-}  
+void __not_in_flash_func(vfo_vhf_key)(bool on) {    
+    if (!vhf_prog_loaded) return;  
+    pio_sm_set_consecutive_pindirs(vhf_pio, vhf_sm, vhf_pin, 1, on);    
+}    
   
   
 /** @brief Освобождение PIO SM и ядра 1. */  
-void vfo_vhf_deinit(void) {    
-    vhf_running = false;   // vhf_poll() в loop1() выйдет по флагу    
-    if (vhf_prog_loaded) {  
-        pio_sm_set_enabled(vhf_pio, vhf_sm, false);  
-        pio_sm_set_consecutive_pindirs(vhf_pio, vhf_sm, vhf_pin, 1, false);  
-        pio_remove_program(vhf_pio, &vhf_square_program, vhf_offset);  
-        vhf_prog_loaded = false;  
-    }  
-    if (vhf_spin_lock) {  
-        spin_lock_unclaim(spin_lock_get_num(vhf_spin_lock));  
-        vhf_spin_lock = nullptr;  
-    }  
-    current_active_tone = vhf_TONE_NONE;  
-}
+void vfo_vhf_deinit(void) {      
+    vhf_running = false;  
+    if (vhf_prog_loaded) {    
+        pio_sm_set_enabled(vhf_pio, vhf_sm, false);    
+        pio_sm_set_consecutive_pindirs(vhf_pio, vhf_sm, vhf_pin, 1, false);    
+        pio_remove_program(vhf_pio, &vhf_square_program, vhf_offset);    
+        vhf_prog_loaded = false;    
+    }    
+}  
 
 // === ПУБЛИЧНЫЙ API УКВ-ГЕНЕРАТОРА ===  
   
@@ -1123,7 +1012,34 @@ bool vfo_vhf_tune(uint8_t pin, uint32_t freq_hz) {
     // другой узел (двойное квантование — snap в логе != факт).  
     return vhf_apply_plan(pin, &p);  
 }  
+
+// Транспорт готовых параметров в железо БЕЗ пересчёта.  
+// pll и tone применяются как есть — для воспроизведения раскладки VHFNEAR.  
+bool vfo_vhf_tune_raw(uint8_t pin, const VhfPllConfig* pll, const VhfToneParams* tone) {  
+    if (!pll || !tone) return false;  
+    if (pll->refdiv < 1 || pll->refdiv > 63) return false;  
+    if (pll->fbdiv < 16 || pll->fbdiv > 320) return false;  
+    if (pll->p1 < 2 || pll->p1 > 7 || pll->p2 < 1 || pll->p2 > 7) return false;  
+    if (pll->clk_sys_div_q8 < 256u) return false;  
+    if (tone->pio_int < 1) return false;  
   
+    VhfPlan plan; memset(&plan, 0, sizeof(plan));  
+    plan.pll  = *pll;  
+    plan.tone = *tone;  
+  
+    // Диагностика: фактическая частота из переданных делителей (не меняет план)  
+    uint64_t xosc    = vhf_calibrated_xosc_hz();  
+    uint64_t pll_out = xosc * pll->fbdiv / ((uint64_t)pll->refdiv * pll->p1 * pll->p2);  
+    uint64_t clk_eff = pll_out * 256ULL / pll->clk_sys_div_q8;  
+    double   div     = (double)tone->pio_int + (double)tone->pio_frac / 256.0;  
+    plan.snap_hz = (div > 0.0) ? (uint32_t)lrint((double)clk_eff / (2.0 * div)) : 0;  
+    plan.err_mhz = 0;          // целевой частоты у RAW нет  
+    plan.clean   = (tone->pio_frac == 0 && (pll->clk_sys_div_q8 & 0xFFu) == 0);  
+    plan.valid   = true;  
+  
+    return vhf_apply_plan(pin, &plan);  
+}  
+
 void vfo_vhf_off(void) {  
     vfo_vhf_key(false);  
     vfo_vhf_clk_boost_exit();  

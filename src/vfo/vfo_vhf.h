@@ -31,16 +31,11 @@
 #define vhf_PLL_MAX_HZ         4300000000ULL   // барьер VCO    
 #define vhf_XOSC_DEFAULT_PPB             0     // коррекция XOSC, ppb    
     
-/* Движок выдачи тона */    
-typedef enum {    
-    vfo_vhf_ENGINE_SIMPLE = 0,   // clkdiv пишется один раз, без дизера    
-    vfo_vhf_ENGINE_DITHER = 1    // MASH-дизер frac8 на core1    
-} vfo_vhf_engine_t;    
-    
+   
 #define vhf_TONE_NONE        0xFF    
 #define vfo_vhf_MAX_TONES    1     // CW — одна несущая    
 #define vhf_SIMPLE_FRAC_INT_MAX  4 // при int<=4 frac-дизер бессмысленен    
-    
+
 /* Конфигурация PLL (клон TgPllConfig) */    
 struct VhfPllConfig {        
     uint32_t fbdiv;        
@@ -74,13 +69,18 @@ struct VhfPlan {
     bool     valid;  
 };  
     
-/* Калиброванная частота XOSC с учётом ppb-коррекции */      
-uint64_t vhf_calibrated_xosc_hz(void);      
+/* Калиброванная частота XOSC с учётом ppb-коррекции */        
+uint64_t vhf_calibrated_xosc_hz(void);        
+  
+/* Эффективный лимит clk_sys: минимум из vhf_max_clk_sys_hz и аппаратного барьера */  
+uint64_t vhf_effective_clk_max(void);  
     
-VhfPlan vfo_vhf_calc(uint32_t freq_hz);    
-bool    vfo_vhf_tune(uint8_t pin, uint32_t freq_hz);    
-void    vfo_vhf_key(bool on);    
-void    vfo_vhf_off(void);    
-double  vfo_vhf_carrier_hz(void);   // фактическая частота несущей    
-bool    vfo_vhf_running(void);    
-void    vhf_poll(void);             // итерация дизера — вызывать из loop1()  
+VhfPlan vfo_vhf_calc(uint32_t freq_hz);      
+VhfPlan vfo_vhf_find_nearest(uint32_t freq_hz, uint64_t max_clk_limit); // исчерпывающий поиск ближайшей частоты (144-146 МГц), сухой расчёт  
+bool    vfo_vhf_tune(uint8_t pin, uint32_t freq_hz);      
+bool    vfo_vhf_tune_raw(uint8_t pin, const VhfPllConfig* pll, const VhfToneParams* tone); // применить готовую раскладку без пересчёта  
+void    vfo_vhf_key(bool on);      
+void    vfo_vhf_off(void);      
+double  vfo_vhf_carrier_hz(void);   // фактическая частота несущей      
+bool    vfo_vhf_running(void);      
+void    vhf_poll(void);             // заглушка — дизер не используется

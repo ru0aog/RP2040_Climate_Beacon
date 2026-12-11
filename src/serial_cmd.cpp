@@ -19,7 +19,9 @@
 //   SETTIME       — установка RTC: SETTIME YYYY-MM-DD HH:MM:SS DOW      
 //   TIME          — текущее время RTC
 //   CARRIER       — несущая: CARRIER <clk 0..2> <freq_hz> | CARRIER OFF  
-//   VHFTUNE       — сухой расчёт УКВ-несущей: VHFTUNE <freq_hz> (30..150 МГц)  
+//   VHFTUNE       — сухой расчёт УКВ-несущей: VHFTUNE <freq_hz> (30..150 МГц)    
+//   VHFNEAR       — исчерпывающий поиск ближайшей частоты: VHFNEAR <freq_hz> (144-146 МГц)  
+//   VHFRAW        — ручная раскладка: VHFRAW <refdiv> <fbdiv> <p1> <p2> <div_q8> <pio_int> <pio_frac>  
 //   TXLOOP        — непрерывная JTTY-посылка до TXSTOP  
 //   RTTYTX        — RTTY-45 посылка: RTTYTX <freq_hz> [INV] <текст>
 //   RTTYLOOP      — RTTY-45 по кольцу: RTTYLOOP <freq_hz> [INV] <текст>
@@ -83,7 +85,9 @@ static void cmd_help() {
   Serial.println(F("SETTIME YYYY-MM-DD HH:MM:SS DOW — установка RTC (1=Пн..7=Вс)"));
   Serial.println(F("TIME — текущее время RTC"));
   Serial.println(F("CARRIER <clk> <freq_hz> | CARRIER OFF — тестовая несущая"));  
-  Serial.println(F("VHFTUNE <freq_hz> — сухой расчёт УКВ-несущей 30..150 МГц"));    
+  Serial.println(F("VHFTUNE <freq_hz> — сухой расчёт УКВ-несущей 30..150 МГц"));      
+  Serial.println(F("VHFNEAR <freq_hz> — ближайшая достижимая частота 144-146 МГц (сухой расчёт)"));      
+  Serial.println(F("VHFRAW <refdiv> <fbdiv> <p1> <p2> <div_q8> <pio_int> <pio_frac> — ручная раскладка + запуск"));      
   Serial.println(F("VHFON <freq_hz> — несущая на pin_freq_out, VHFOFF — стоп"));      
   Serial.println(F("VHFCW <freq_hz> <wpm> <period_s> <текст> — циклическая CW, VHFCW OFF — стоп"));      
   Serial.println(F("TXLOOP [freq_hz] — непрерывная JTTY-посылка, TXSTOP — стоп"));    
@@ -602,8 +606,78 @@ static void cmd_vhfcw(const char* arg) {
   }      
   Serial.printf("VHFCW on: pin=%u f=%lu Hz %u wpm period=%u s text='%s'\r\n",      
                 (unsigned)hw_cfg.pin_freq_out, f, wpm, period, arg);      
-}      
-      
+}
+
+// VHFNEAR <freq_hz> — исчерпывающий поиск ближайшей достижимой частоты.  
+// Сухой расчёт: ВЧ не включается. Вывод — строкой, готовой для VHFRAW.  
+// Пример: VHFNEAR 144500000  
+static void cmd_vhfnear(const char* arg) {  
+  unsigned long f = 0;  
+  if (sscanf(arg, "%lu", &f) != 1 || f < 144000000UL || f > 146000000UL) {  
+    Serial.println(F("Формат: VHFNEAR <freq_hz 144000000..146000000>"));  
+    return;  
+  }  
+  VhfPlan p = vfo_vhf_find_nearest((uint32_t)f, vhf_effective_clk_max());  
+  if (!p.valid) {  
+    Serial.println(F("VHFNEAR: нет решения"));  
+    return;  
+  }  
+  Serial.printf("f=%lu -> pll_out: refdiv=%lu fbdiv=%lu p1=%lu p2=%lu\r\n",  
+                f,  
+                (unsigned long)p.pll.refdiv,  
+                (unsigned long)p.pll.fbdiv,  
+                (unsigned long)p.pll.p1,  
+                (unsigned long)p.pll.p2);  
+  Serial.printf("  div_q8=%lu clk_eff=%lu Hz pio=%lu+%lu/256\r\n",  
+                (unsigned long)p.pll.clk_sys_div_q8,  
+                (unsigned long)p.pll.clk_sys_hz,  
+                (unsigned long)p.tone.pio_int,  
+                (unsigned long)p.tone.pio_frac);  
+  Serial.printf("  f_act=%lu Hz err=%+ld mHz %s\r\n",  
+                (unsigned long)p.snap_hz,  
+                (long)p.err_mhz,  
+                p.clean ? "CLEAN" : "");  
+  // Строка для copy-paste в VHFRAW  
+  Serial.printf("  VHFRAW %lu %lu %lu %lu %lu %lu %lu\r\n",  
+                (unsigned long)p.pll.refdiv,  
+                (unsigned long)p.pll.fbdiv,  
+                (unsigned long)p.pll.p1,  
+                (unsigned long)p.pll.p2,  
+                (unsigned long)p.pll.clk_sys_div_q8,  
+                (unsigned long)p.tone.pio_int,  
+                (unsigned long)p.tone.pio_frac);  
+}  
+  
+// VHFRAW <refdiv> <fbdiv> <p1> <p2> <div_q8> <pio_int> <pio_frac> —  
+// ручная раскладка всех ступеней + запуск генерации. Параметры применяются  
+// как есть, без пересчёта — воспроизводит результат VHFNEAR.  
+// Пример: VHFRAW 1 100 6 2 256 1 0  
+static void cmd_vhfraw(const char* arg) {  
+  unsigned long rd = 0, fb = 0, p1 = 0, p2 = 0, dq8 = 0, pi = 0, pf = 0;  
+  if (sscanf(arg, "%lu %lu %lu %lu %lu %lu %lu",  
+             &rd, &fb, &p1, &p2, &dq8, &pi, &pf) != 7) {  
+    Serial.println(F("Формат: VHFRAW <refdiv> <fbdiv> <p1> <p2> <div_q8> <pio_int> <pio_frac>"));  
+    return;  
+  }  
+  if (vfo_vhf_running()) {  
+    Serial.println(F("VHFRAW: уже работает — сначала VHFOFF"));  
+    return;  
+  }  
+  VhfPllConfig pll; memset(&pll, 0, sizeof(pll));  
+  pll.refdiv = rd; pll.fbdiv = fb; pll.p1 = p1; pll.p2 = p2;  
+  pll.clk_sys_div_q8 = dq8;  
+  VhfToneParams tone; memset(&tone, 0, sizeof(tone));  
+  tone.pio_int = pi; tone.pio_frac = pf;  
+  if (!vfo_vhf_tune_raw(hw_cfg.pin_freq_out, &pll, &tone)) {  
+    Serial.println(F("VHFRAW: параметры вне допустимых диапазонов"));  
+    return;  
+  }  
+  vfo_vhf_key(true);  
+  Serial.printf("VHF raw on: pin=%u f_act=%ld Hz (VHFOFF для остановки)\r\n",  
+                (unsigned)hw_cfg.pin_freq_out,  
+                (long)vfo_vhf_carrier_hz());  
+}  
+
 static void serial_cmd_exec(char* cmd) {        
   // обрезка пробелов, верхний регистр  
   while (*cmd == ' ') cmd++;  
@@ -678,10 +752,18 @@ static void serial_cmd_exec(char* cmd) {
             const char* a = cmd + 7;      
             while (*a == ' ') a++;      
             cmd_carrier(a); }      
-  else if (!strncmp(cmd, "VHFTUNE", 7)) {    
-            const char* a = cmd + 7;    
-            while (*a == ' ') a++;    
-            cmd_vhftune(a); }    
+  else if (!strncmp(cmd, "VHFTUNE", 7)) {      
+            const char* a = cmd + 7;      
+            while (*a == ' ') a++;      
+            cmd_vhftune(a); }      
+  else if (!strncmp(cmd, "VHFNEAR", 7)) {      
+            const char* a = cmd + 7;      
+            while (*a == ' ') a++;      
+            cmd_vhfnear(a); }      
+  else if (!strncmp(cmd, "VHFRAW", 6)) {      
+            const char* a = cmd + 6;      
+            while (*a == ' ') a++;      
+            cmd_vhfraw(a); }      
   else if (!strncmp(cmd, "VHFON", 5)) {    
             const char* a = cmd + 5;    
             while (*a == ' ') a++;    
