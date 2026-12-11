@@ -172,30 +172,32 @@ static void __not_in_flash_func(vhf_set_clk_sys)(const VhfPllConfig& cfg_in, uin
         timeout = 20000;  
         while (!(pll_sys_hw->cs & PLL_CS_LOCK_BITS) && --timeout);  
     }  
-    // clk_sys -> PLL_SYS через SDK: clock_configure сам пишет делитель    
-    // (src_freq/freq в 24.8) и пересаживает SRC в правильном порядке.    
-    // Передаём src_freq=pll_out, freq=clk_eff — SDK выставит div сам.    
-    clock_configure(clk_sys,    
-                    CLOCKS_CLK_SYS_CTRL_SRC_VALUE_CLKSRC_CLK_SYS_AUX,    
-                    CLOCKS_CLK_SYS_CTRL_AUXSRC_VALUE_CLKSRC_PLL_SYS,    
-                    target_clk_hz, clk_eff_hz);    
-    
-    // SDK округляет делитель вверх — перезаписываем ТОЧНЫМ div_q8 из плана,    
-    // чтобы VHFRAW воспроизводил раскладку VHFNEAR бит-в-бит    
-    clocks_hw->clk[clk_sys].div = div_q8;    
-    
-    // BUG-012 (референс): clock_configure затирает ssi baudr —    
-    // делитель flash пишем ПОСЛЕ пересадки, от фактической clk_eff_hz    
-    const uint32_t FLASH_SAFE_MAX_HZ = 48000000u;  
-    uint32_t ssi_baud = (uint32_t)((clk_eff_hz + FLASH_SAFE_MAX_HZ - 1) / FLASH_SAFE_MAX_HZ);  
-    ssi_baud = (ssi_baud + 1u) & ~1u;   // округление вверх до чётного (требование SSI)  
-    if (ssi_baud < 2u)  ssi_baud = 2u;  
-    if (ssi_baud > 34u) ssi_baud = 34u;  
-    ssi_hw->ssienr = 0;                 // выключить SSI — иначе baudr не запишется    
-    ssi_hw->baudr  = ssi_baud;    
-    ssi_hw->ssienr = 1;                 // включить обратно    
-    
-    busy_wait_us(10);    
+    // BUG-011/012 (референс): делитель flash ставим ДО повышения clk_sys.      
+    // Иначе в момент пересадки SSI получит clk_eff/baudr_старый > 48 МГц      
+    // и XIP-выборка кода clock_configure/busy_wait_us вернёт мусор -> завис.      
+    // Пока clk_sys на XOSC 12 МГц, большой baudr лишь замедляет flash — безопасно.      
+    const uint32_t FLASH_SAFE_MAX_HZ = 48000000u;    
+    uint32_t ssi_baud = (uint32_t)((clk_eff_hz + FLASH_SAFE_MAX_HZ - 1) / FLASH_SAFE_MAX_HZ);    
+    ssi_baud = (ssi_baud + 1u) & ~1u;   // округление вверх до чётного (требование SSI)    
+    if (ssi_baud < 2u)  ssi_baud = 2u;    
+    if (ssi_baud > 34u) ssi_baud = 34u;    
+    ssi_hw->ssienr = 0;                 // выключить SSI — иначе baudr не запишется      
+    ssi_hw->baudr  = ssi_baud;      
+    ssi_hw->ssienr = 1;                 // включить обратно      
+      
+    // clk_sys -> PLL_SYS через SDK: clock_configure сам пишет делитель      
+    // (src_freq/freq в 24.8) и пересаживает SRC в правильном порядке.      
+    // Передаём src_freq=pll_out, freq=clk_eff — SDK выставит div сам.      
+    clock_configure(clk_sys,      
+                    CLOCKS_CLK_SYS_CTRL_SRC_VALUE_CLKSRC_CLK_SYS_AUX,      
+                    CLOCKS_CLK_SYS_CTRL_AUXSRC_VALUE_CLKSRC_PLL_SYS,      
+                    target_clk_hz, clk_eff_hz);      
+      
+    // SDK округляет делитель вверх — перезаписываем ТОЧНЫМ div_q8 из плана,      
+    // чтобы VHFRAW воспроизводил раскладку VHFNEAR бит-в-бит      
+    clocks_hw->clk[clk_sys].div = div_q8;      
+      
+    busy_wait_us(10);      
   
     // частоты изменены - возвращаем прерывания  
     restore_interrupts(ints_status);  
