@@ -78,8 +78,8 @@ static bool     vhf_running = false;
 #define vhf_SPUR_HORIZON_HZ     3000000ULL   // спур ближе 3 МГц — штраф за уровень
 
 // Паспортные и аппаратные лимиты
-uint32_t vhf_max_clk_sys_hz = 410000000u;    // проверенный предел системной шины (410 МГц)
-uint32_t vhf_max_pll_vco_hz = 4200000000u;   // VCO до 4.2 ГГц
+uint32_t vhf_max_clk_sys_hz = 408000000u;   // потолок по OCTEST: 408 MHz LOCK=YES
+uint32_t vhf_max_pll_vco_hz = 3800000000u;  // VCO max по VCO-storm: ~3.84 ГГц, с запасом 3.8
 int32_t  vhf_xosc_corr_ppb  = (int32_t)vhf_XOSC_DEFAULT_PPB;
 
 volatile bool vhf_clk_boosted = false;
@@ -124,11 +124,23 @@ static vreg_voltage vsel_for(uint64_t clk_hz) {
 
 // Безопасное динамическое перепрограммирование pll_sys, clk_sys и напряжения vreg
 static void __not_in_flash_func(vhf_set_clk_sys)(const VhfPllConfig& cfg_in, uint32_t vsel) {  
-    VhfPllConfig cfg = cfg_in;  
+
+    VhfPllConfig cfg = cfg_in;    
+    if (cfg.refdiv == 0) cfg.refdiv = 1;  
+    if (cfg.p1 < 2 || cfg.p2 == 0) cfg = vhf_pll_nominal;  
+  
+    Serial.printf("[CLK] refdiv=%lu fbdiv=%lu p1=%lu p2=%lu div_q8=%lu vsel=%lu\r\n",  
+                  (unsigned long)cfg.refdiv, (unsigned long)cfg.fbdiv,  
+                  (unsigned long)cfg.p1, (unsigned long)cfg.p2,  
+                  (unsigned long)cfg.clk_sys_div_q8,  
+                  (unsigned long)vsel);  
+    Serial.flush();  
+  
+    uint32_t xosc_hz = vhf_calibrated_xosc_hz();  
+
     if (cfg.refdiv == 0) cfg.refdiv = 1;   // защита от неинициализированного поля
     // p1=1 недокументированно делит пополам на VCO < ~2.8 ГГц — отклоняем  
     if (cfg.p1 < 2 || cfg.p2 == 0) cfg = vhf_pll_nominal;
-    uint32_t xosc_hz = vhf_calibrated_xosc_hz();
     // определить целевые частоты
     uint32_t target_clk_hz = (uint32_t)(((uint64_t)cfg.fbdiv * xosc_hz) / (uint64_t)(cfg.refdiv * cfg.p1 * cfg.p2));    
     uint32_t div_q8 = (cfg.clk_sys_div_q8 == 0) ? 256u : cfg.clk_sys_div_q8;    
@@ -148,31 +160,13 @@ static void __not_in_flash_func(vhf_set_clk_sys)(const VhfPllConfig& cfg_in, uin
                     CLOCKS_CLK_SYS_CTRL_AUXSRC_VALUE_XOSC_CLKSRC,  
                     xosc_hz, xosc_hz); 
 
-    // Округление ВВЕРХ до кратного ref_hz — как в tonegen, чтобы pll_init  
-    // целочисленным делением получил ровно cfg.fbdiv  
-    uint64_t ref_hz = (xosc_hz + cfg.refdiv - 1u) / cfg.refdiv;  
-    uint32_t vco_hz = (uint32_t)(ref_hz * (uint64_t)cfg.fbdiv);  
-    
-    pll_init(pll_sys, cfg.refdiv, vco_hz, cfg.p1, cfg.p2);  
-  
-    // Мониторинг LOCK с таймаутом; при срыве — откат на номинал  
-    uint32_t timeout = 20000;  
-    while (!(pll_sys_hw->cs & PLL_CS_LOCK_BITS) && --timeout);  
-    if (!timeout) {  
-        cfg = vhf_pll_nominal;  
-        if (cfg.refdiv == 0) cfg.refdiv = 1;  
-        target_clk_hz = (uint32_t)(((uint64_t)cfg.fbdiv * xosc_hz) / (uint64_t)(cfg.refdiv * cfg.p1 * cfg.p2));  
-        div_q8 = (cfg.clk_sys_div_q8 == 0) ? 256u : cfg.clk_sys_div_q8;  
-        clk_eff_hz = (uint32_t)((uint64_t)target_clk_hz * 256ULL / div_q8);  
-        vsel = vsel_for(clk_eff_hz);  
-        is_overclocking = (clk_eff_hz > current_clk_sys_hz);  
-  
-        ref_hz = (xosc_hz + cfg.refdiv - 1u) / cfg.refdiv;  
-        vco_hz = (uint32_t)(ref_hz * (uint64_t)cfg.fbdiv);  
-        pll_init(pll_sys, cfg.refdiv, vco_hz, cfg.p1, cfg.p2);  
-        timeout = 20000;  
-        while (!(pll_sys_hw->cs & PLL_CS_LOCK_BITS) && --timeout);  
-    }  
+    // Перенастройка PLL_SYS через pll_init — как в референсе tg_set_clk_sys,      
+    // который на этой плате держит clk_sys=378 МГц. pll_init делает reset      
+    // блока и штатную инициализацию (refdiv/fbdiv/postdiv + ожидание LOCK).      
+    // clk_sys в этот момент на XOSC — выбросы PLL нам безразличны.      
+    uint64_t ref_hz = (xosc_hz + cfg.refdiv - 1u) / cfg.refdiv;      
+    uint32_t vco_hz = (uint32_t)(ref_hz * (uint64_t)cfg.fbdiv);      
+    pll_init(pll_sys, cfg.refdiv, vco_hz, cfg.p1, cfg.p2);      
     // BUG-011/012 (референс): делитель flash ставим ДО повышения clk_sys.      
     // Иначе в момент пересадки SSI получит clk_eff/baudr_старый > 48 МГц      
     // и XIP-выборка кода clock_configure/busy_wait_us вернёт мусор -> завис.      
@@ -186,7 +180,6 @@ static void __not_in_flash_func(vhf_set_clk_sys)(const VhfPllConfig& cfg_in, uin
     ssi_hw->baudr  = ssi_baud;      
     ssi_hw->ssienr = 1;                 // включить обратно      
     
-    led_set(0, 255, 0);
     // clk_sys -> PLL_SYS через SDK: clock_configure сам пишет делитель      
     // (src_freq/freq в 24.8) и пересаживает SRC в правильном порядке.      
     // Передаём src_freq=pll_out, freq=clk_eff — SDK выставит div сам.      
@@ -200,10 +193,8 @@ static void __not_in_flash_func(vhf_set_clk_sys)(const VhfPllConfig& cfg_in, uin
     clocks_hw->clk[clk_sys].div = div_q8;      
     
     busy_wait_us(10);      
-    led_set(0, 0, 255);
     // частоты изменены - возвращаем прерывания  
     restore_interrupts(ints_status);  
-    led_set(255, 0, 0);
 
     // если частота снизилась (в т.ч. из-за отката на номинал) — опускаем напряжение в конце
     if (!is_overclocking) {    
@@ -922,11 +913,9 @@ static bool vhf_apply_plan(uint8_t pin, const VhfPlan* plan) {
     if (pll.vsel == 0 || pll.vsel < (uint32_t)VREG_VOLTAGE_1_10) {
         pll.vsel = (uint32_t)vsel_for(pll.clk_sys_hz);
     }
-    // BUG-011 (референс): на время пересадки clk_sys core1 паркуем —    
-    // иначе он может дёрнуть flash/DMA в момент смены частоты    
-    bool parked = core_sync_park_core1(0);  
-    vhf_set_clk_sys(pll, pll.vsel);  
-    if (parked) core_sync_unpark_core1();  
+    // Парковка core1 не нужна: референс tg_set_clk_sys пересаживает      
+    // clk_sys на 378 МГц без неё. BUG-011 касался окон flash erase/program.      
+    vhf_set_clk_sys(pll, pll.vsel);    
     vhf_clk_boosted   = (pll.clk_sys_hz > vhf_CLK_SYS_NOMINAL_HZ);   
 
     // Инициализация PIO (выход пока оставляем в Z-состоянии до вызова vfo_vhf_key(true))
@@ -1027,7 +1016,20 @@ bool vfo_vhf_tune(uint8_t pin, uint32_t freq_hz) {
 // Транспорт готовых параметров в железо БЕЗ пересчёта.  
 // pll и tone применяются как есть — для воспроизведения раскладки VHFNEAR.  
 bool vfo_vhf_tune_raw(uint8_t pin, const VhfPllConfig* pll, const VhfToneParams* tone) {  
+    if (vhf_running) return false;  
     if (!pll || !tone) return false;  
+  
+    // Эхо принятых параметров — до валидации и пересадки,  
+    // чтобы при зависании было видно, что реально пришло  
+    Serial.printf("[RAW] pin=%u refdiv=%lu fbdiv=%lu p1=%lu p2=%lu "  
+                  "div_q8=%lu pio=%lu+%lu/256\r\n",  
+                  (unsigned)pin,  
+                  (unsigned long)pll->refdiv, (unsigned long)pll->fbdiv,  
+                  (unsigned long)pll->p1,     (unsigned long)pll->p2,  
+                  (unsigned long)pll->clk_sys_div_q8,  
+                  (unsigned long)tone->pio_int, (unsigned long)tone->pio_frac);  
+    Serial.flush();  
+
     if (pll->refdiv < 1 || pll->refdiv > 63) return false;  
     if (pll->fbdiv < 16 || pll->fbdiv > 320) return false;  
     if (pll->p1 < 2 || pll->p1 > 7 || pll->p2 < 1 || pll->p2 > 7) return false;  
