@@ -188,31 +188,43 @@ GpPlan vfo_gp_find_nearest(uint32_t freq_hz) {
     uint64_t xosc = vhf_calibrated_xosc_hz();  
     uint64_t f = freq_hz;  
   
-    // Перебор postdiv и fbdiv; refdiv=1 (сетка VCO 12 МГц достаточна —  
-    // тонкую подстройку даёт дробный делитель GPOUT).  
-    for (uint32_t p1 = 1; p1 <= 7; p1++) {  
-        for (uint32_t p2 = 1; p2 <= 7; p2++) {  
-            uint32_t pd = p1 * p2;  
-            // Аналитический диапазон fbdiv: VCO в [GP_VCO_MIN..GP_VCO_MAX]  
-            // и pll_out >= f (делитель >= 1).  
-            uint64_t fb_lo = (GP_VCO_MIN_HZ + xosc - 1) / xosc;  
-            uint64_t fb_hi = GP_VCO_MAX_HZ / xosc;  
-            uint64_t fb_need = (f * pd + xosc - 1) / xosc;  // pll_out >= f  
-            if (fb_need > fb_lo) fb_lo = fb_need;  
-            if (fb_hi > 320) fb_hi = 320;  
-            if (fb_lo < 16) fb_lo = 16;  
+    // Перебор refdiv/postdiv/fbdiv. refdiv — тонкий параметр: шаг VCO    
+    // 12 МГц/refdiv, при refdiv>1 сетка pll_out густеет и ошибка падает    
+    // до единиц Гц. Диапазон fbdiv сужается аналитически, поэтому    
+    // полный перебор не взрывается: итераций ~ как при refdiv=1.    
+    for (uint32_t refdiv = 1; refdiv <= 63; refdiv++) {    
+      uint64_t ref_hz = (xosc + refdiv - 1) / refdiv;   // округление вверх    
+      for (uint32_t p1 = 1; p1 <= 7; p1++) {    
+        for (uint32_t p2 = 1; p2 <= 7; p2++) {    
+            uint32_t pd = p1 * p2;    
+            uint64_t fb_lo = (GP_VCO_MIN_HZ + ref_hz - 1) / ref_hz;    
+            uint64_t fb_hi = GP_VCO_MAX_HZ / ref_hz;      
+            uint64_t fb_out = (uint64_t)GP_PLL_OUT_MAX * pd / ref_hz + 1;      
+            if (fb_out < fb_hi) fb_hi = fb_out;      
+            uint64_t fb_need = (f * pd + ref_hz - 1) / ref_hz;  // pll_out >= f    
+            if (fb_need > fb_lo) fb_lo = fb_need;    
+            if (fb_hi > 320) fb_hi = 320;    
+            if (fb_lo < 16) fb_lo = 16;    
+            if (fb_lo > fb_hi) continue;    
+    
+            for (uint32_t fb = (uint32_t)fb_lo; fb <= (uint32_t)fb_hi; fb++) {    
+                uint64_t pll_out = ref_hz * fb / pd;    
+                if (pll_out > GP_PLL_OUT_MAX) continue;    
   
-            for (uint32_t fb = (uint32_t)fb_lo; fb <= (uint32_t)fb_hi; fb++) {  
-                uint64_t pll_out = xosc * fb / pd;  
-                if (pll_out > GP_PLL_OUT_MAX) continue;  
-  
-                // Идеальный делитель 24.8  
-                uint64_t ideal_q8 = (pll_out * 256ULL + f / 2) / f;  
-                if (ideal_q8 < 256 || ideal_q8 > 0xFFFFFFULL) continue;  
-  
-                // Кандидаты: округлённый дробный и его целая часть  
-                uint64_t cand[2] = { ideal_q8, ideal_q8 & ~0xFFULL };  
-                for (int c = 0; c < 2; c++) {  
+                // Идеальный делитель 24.8 — БЕЗ округления: floor и ceil    
+                // дают два ближайших кандидата, ошибка <= 1 LSB делителя    
+                // (~единицы Гц на выходе).    
+                uint64_t ideal_fl = (pll_out * 256ULL) / f;    
+                uint64_t ideal_ce = ideal_fl + 1;    
+    
+                // Кандидаты: floor/ceil дробного + floor/ceil чистого узла    
+                uint64_t cand[4] = {    
+                    ideal_fl,    
+                    ideal_ce,    
+                    ideal_fl & ~0xFFULL,    
+                    (ideal_fl + 0xFFULL) & ~0xFFULL    
+                };    
+                for (int c = 0; c < 4; c++) {    
                     uint64_t dq8 = cand[c];  
                     if (dq8 < 256 || dq8 > 0xFFFFFFULL) continue;  
                     uint64_t fa = pll_out * 256ULL / dq8;  
@@ -221,7 +233,7 @@ GpPlan vfo_gp_find_nearest(uint32_t freq_hz) {
                     bool clean = ((dq8 & 0xFFu) == 0);  
   
                     if (aerr < (uint64_t)llabs(best.err_hz)) {  
-                        best.pll.refdiv = 1; best.pll.fbdiv = fb;  
+                        best.pll.refdiv = refdiv; best.pll.fbdiv = fb; 
                         best.pll.p1 = p1; best.pll.p2 = p2;  
                         best.pll.gpout_div_q8 = (uint32_t)dq8;  
                         best.f_act_hz = (uint32_t)fa;  
@@ -229,24 +241,28 @@ GpPlan vfo_gp_find_nearest(uint32_t freq_hz) {
                         best.clean = clean; best.valid = true;  
                     }  
                     if (clean && aerr < (uint64_t)llabs(best_clean.err_hz)) {  
-                        best_clean.pll.refdiv = 1; best_clean.pll.fbdiv = fb;  
+                        best_clean.pll.refdiv = refdiv; best_clean.pll.fbdiv = fb;
                         best_clean.pll.p1 = p1; best_clean.pll.p2 = p2;  
                         best_clean.pll.gpout_div_q8 = (uint32_t)dq8;  
                         best_clean.f_act_hz = (uint32_t)fa;  
                         best_clean.err_hz = (int32_t)err;  
                         best_clean.clean = true; best_clean.valid = true;  
                     }  
-                    if (clean && err == 0) return best_clean;  // точное чистое  
-                }  
-            }  
-        }  
-    }  
-  
-    // Гибрид: чистый узел в пределах GP_CLEAN_ERR_HZ — иначе лучший дробный  
-    if (best_clean.valid && llabs(best_clean.err_hz) <= GP_CLEAN_ERR_HZ)  
-        return best_clean;  
-    return best;  
-}  
+                    if (err == 0) {                            // точное попадание      
+                        if (clean) return best_clean;          // чистое — идеал      
+                        return best;                           // дробное, err=0      
+                    }      
+                }    
+            }    
+        }    
+      }    
+    }    
+    
+    // Гибрид: чистый узел в пределах GP_CLEAN_ERR_HZ — иначе лучший дробный    
+    if (best_clean.valid && llabs(best_clean.err_hz) <= GP_CLEAN_ERR_HZ)    
+        return best_clean;    
+    return best;    
+}    
   
 // ----------------------------------------------------------------------------  
 // GPRAW — применить раскладку  
