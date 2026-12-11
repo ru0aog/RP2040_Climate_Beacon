@@ -214,9 +214,10 @@ GpPlan vfo_gp_find_nearest(uint32_t freq_hz) {
                 uint64_t ideal_q8 = (pll_out * 256ULL + f / 2) / f;  
                 if (ideal_q8 < 256 || ideal_q8 > 0xFFFFFFULL) continue;  
   
-                // Кандидаты: округлённый дробный и его целая часть  
-                uint64_t cand[2] = { ideal_q8, ideal_q8 & ~0xFFULL };  
-                for (int c = 0; c < 2; c++) {    
+                // Кандидаты: оба дробных соседа и оба чистых узла    
+                uint64_t fl = (pll_out * 256ULL) / f;    
+                uint64_t cand[4] = { fl, fl + 1, fl & ~0xFFULL, (fl & ~0xFFULL) + 256 };    
+                for (int c = 0; c < 4; c++) {    
                     uint64_t dq8 = cand[c];    
                     if (dq8 < 256 || dq8 > 0xFFFFFFULL) continue;    
                     if ((dq8 & 0xFFu) && dq8 < 512) continue;  // дробь при int<2 не работает  
