@@ -711,26 +711,30 @@ static void cmd_gpnear(const char* arg) {
     Serial.println(F("GPNEAR: нет решения"));  
     return;  
   }  
-  Serial.printf("f=%lu -> pll_usb: refdiv=%lu fbdiv=%lu p1=%lu p2=%lu VCO=%lu MHz\r\n",  
-                f,  
-                (unsigned long)p.pll.refdiv,  
-                (unsigned long)p.pll.fbdiv,  
-                (unsigned long)p.pll.p1,  
-                (unsigned long)p.pll.p2,  
-                (unsigned long)(p.pll.vco_hz / 1000000UL));  
-  Serial.printf("  gpout_div=%lu.%02lu f_act=%lu Hz err=%+ld Hz %s\r\n",  
-                (unsigned long)(p.gpout_div_q8 >> 8),  
-                (unsigned long)((p.gpout_div_q8 & 0xFF) * 100 / 256),  
-                (unsigned long)p.f_act_hz,  
-                (long)p.err_hz,  
-                p.clean ? "CLEAN" : "frac-div (jitter)");  
-  Serial.printf("  GPRAW %u %lu %lu %lu %lu %lu\r\n",  
-                (unsigned)p.pin,  
-                (unsigned long)p.pll.refdiv,  
-                (unsigned long)p.pll.fbdiv,  
-                (unsigned long)p.pll.p1,  
-                (unsigned long)p.pll.p2,  
-                (unsigned long)p.gpout_div_q8);  
+    // VCO считаем из pll: vco = xosc * fbdiv / refdiv  
+    uint32_t xosc = vhf_calibrated_xosc_hz();  
+    uint32_t vco_hz = (uint32_t)((uint64_t)xosc * p.pll.fbdiv /  
+                                 (p.pll.refdiv ? p.pll.refdiv : 1));  
+    Serial.printf("f=%lu -> pll_usb: refdiv=%lu fbdiv=%lu p1=%lu p2=%lu VCO=%lu MHz\r\n",  
+                  f,  
+                  (unsigned long)p.pll.refdiv,  
+                  (unsigned long)p.pll.fbdiv,  
+                  (unsigned long)p.pll.p1,  
+                  (unsigned long)p.pll.p2,  
+                  (unsigned long)(vco_hz / 1000000UL));  
+    Serial.printf("  gpout_div=%lu.%02lu f_act=%lu Hz err=%+ld Hz %s\r\n",    
+                  (unsigned long)(p.pll.gpout_div_q8 >> 8),    
+                  (unsigned long)((p.pll.gpout_div_q8 & 0xFF) * 100 / 256),    
+                  (unsigned long)p.f_act_hz,    
+                  (long)p.err_hz,    
+                  p.clean ? "CLEAN" : "");    
+    Serial.printf("  GPRAW %u %lu %lu %lu %lu %lu\r\n",    
+                  21u,                                  // GP21 = GPOUT0; смените при другом пине    
+                  (unsigned long)p.pll.refdiv,    
+                  (unsigned long)p.pll.fbdiv,    
+                  (unsigned long)p.pll.p1,    
+                  (unsigned long)p.pll.p2,    
+                  (unsigned long)p.pll.gpout_div_q8);    
 }  
   
 // GPRAW <pin> <refdiv> <fbdiv> <p1> <p2> <div_q8> — ручная раскладка + запуск.  
@@ -746,9 +750,10 @@ static void cmd_gpraw(const char* arg) {
     Serial.println(F("GPRAW: уже работает — сначала GPOFF"));  
     return;  
   }  
-  GpPllConfig pll; memset(&pll, 0, sizeof(pll));  
-  pll.refdiv = rd; pll.fbdiv = fb; pll.p1 = p1; pll.p2 = p2;  
-  if (!vfo_gp_tune_raw((uint8_t)pin, &pll, (uint32_t)dq8)) {  
+  GpPllConfig pll; memset(&pll, 0, sizeof(pll));    
+  pll.refdiv = rd; pll.fbdiv = fb; pll.p1 = p1; pll.p2 = p2;    
+  pll.gpout_div_q8 = (uint32_t)dq8;    
+  if (!vfo_gp_tune_raw((uint8_t)pin, &pll)) {    
     Serial.println(F("GPRAW: параметры вне допустимых диапазонов (GPINIT выполнен?)"));  
     return;  
   }  
