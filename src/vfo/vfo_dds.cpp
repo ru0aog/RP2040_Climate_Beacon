@@ -101,8 +101,8 @@ PllConfig dds_pll_nominal = { 133, 6, 2, 133000000ULL,
 volatile bool dds_clk_boosted = false;      // разгон активен  
   
 // PIO  
-static PIO          dds_pio = pio0;  
-static unsigned int dds_sm  = 0;  
+static PIO          dds_pio = pio0;    
+static int          dds_sm  = -1;   // -1 = не захвачен    
 static unsigned int dds_pio_offset = 0;  
 static bool         dds_pio_loaded = false;  
 int                 dds_pin_freq_out = 21;  // пин меандра (GP21 по умолчанию)  
@@ -125,11 +125,14 @@ static volatile uint32_t dds_target_pio_frac = 0;
 static volatile uint32_t dds_frac_dither_mask = 0x03u;  
 volatile uint8_t dds_narrowband_mode = 0;    // 1 = узкая полоса, дизер off  
   
+static volatile bool dds_running = false;    // генерация активна (key_down)  
+static volatile bool dds_inited  = false;    // модуль инициализирован  
+
 // ГПСЧ Xorshift32  
 #define DDS_RAND_SEED_INIT 0xACE1u  
 static volatile uint32_t dds_xorshift_state = DDS_RAND_SEED_INIT;  
   
-static uint32_t dds_current_clk_sys_hz = 133000000u;  
+static uint32_t dds_current_clk_sys_hz = 0;   // 0 = не измерен    
 static uint64_t dds_base_mhz = 0;           // базовый тон сетки, мГц  
 static uint64_t dds_step_mhz = 0;           // шаг сетки, мГц  
 static uint32_t dds_current_freq_hz = 0;    // диагностика  
@@ -175,9 +178,12 @@ static void __not_in_flash_func(dds_set_clk_sys)(const PllConfig& cfg_in,
     if (cfg.p1 < 2) cfg = dds_pll_nominal;  
   
     uint32_t xosc = (uint32_t)calibrated_xosc_hz();  
-    uint32_t target_clk_hz = (uint32_t)(((uint64_t)cfg.fbdiv * xosc) /  
-                             (uint64_t)(cfg.refdiv * cfg.p1 * cfg.p2));  
-    bool is_overclocking = (target_clk_hz > dds_current_clk_sys_hz);  
+    uint32_t target_clk_hz = (uint32_t)(((uint64_t)cfg.fbdiv * xosc) /    
+                             (uint64_t)(cfg.refdiv * cfg.p1 * cfg.p2));    
+    if (dds_current_clk_sys_hz == 0)    
+        dds_current_clk_sys_hz =    
+            frequency_count_khz(CLOCKS_FC0_SRC_VALUE_CLK_SYS) * 1000u;    
+    bool is_overclocking = (target_clk_hz > dds_current_clk_sys_hz);    
   
     if (is_overclocking) {  
         vreg_set_voltage((vreg_voltage)vsel);  
@@ -323,9 +329,10 @@ void __not_in_flash_func(vfo_dds_poll)(void) {
     static volatile uint32_t *clkdiv_reg = nullptr;  
     static uint32_t poll_cnt = 0;  
   
-    if (clkdiv_reg == nullptr) {  
-        clkdiv_reg = &dds_pio->sm[dds_sm].clkdiv;  
-    }  
+    if (dds_sm < 0) { clkdiv_reg = nullptr; return; }   // init ещё не был    
+    if (clkdiv_reg == nullptr) {    
+        clkdiv_reg = &dds_pio->sm[dds_sm].clkdiv;    
+    }    
   
     // Разряженный опрос флага обмена (раз в 64 итерации)  
     if ((poll_cnt & ((1u << 6) - 1u)) == 0u) {    
@@ -731,13 +738,16 @@ static void dds_rebuild_tone_table(uint64_t base_mhz, uint64_t step_mhz) {
 // Инициализация: автотюн pll_sys + PIO SM + таблица тонов  
 // base_freq_hz — несущая/базовый тон, step_hz — шаг сетки  
 // ----------------------------------------------------------------------------  
-void vfo_dds_init(unsigned int base_freq_hz, double step_hz) {  
-    // Паркуем Core 1: перестройка pll_sys + BAUDR ломает XIP на Core 1  
-    bool parked = core_sync_park_core1(0);  
+void vfo_dds_init(unsigned int base_freq_hz, double step_hz) {    
+    dds_inited = false;                       // на время перестройки    
+    // Паркуем Core 1    
+    bool parked = core_sync_park_core1(0);    
   
-    // Глушим выход ДО передёрга PLL  
-    pio_sm_set_enabled(dds_pio, dds_sm, false);  
-    pio_sm_set_consecutive_pindirs(dds_pio, dds_sm, dds_pin_freq_out, 1, false);  
+    // Глушим выход ДО передёрга PLL (SM может быть ещё не захвачен)    
+    if (dds_sm >= 0) {    
+        pio_sm_set_enabled(dds_pio, dds_sm, false);    
+        pio_sm_set_consecutive_pindirs(dds_pio, dds_sm, dds_pin_freq_out, 1, false);    
+    }    
   
     dds_active_tone = DDS_TONE_NONE;  
     dds_xorshift_state = DDS_RAND_SEED_INIT + time_us_32();  
@@ -774,7 +784,10 @@ void vfo_dds_init(unsigned int base_freq_hz, double step_hz) {
         dds_pio_offset = (unsigned int)off;    
         dds_pio_loaded = true;    
     }    
-    pio_sm_config c = pio_get_default_sm_config();  
+    if (dds_sm < 0) {    
+        dds_sm = pio_claim_unused_sm(dds_pio, true);    
+    }    
+    pio_sm_config c = pio_get_default_sm_config();    
     sm_config_set_wrap(&c, dds_pio_offset + 0, dds_pio_offset + 1);  
     sm_config_set_set_pins(&c, dds_pin_freq_out, 1);  
     pio_gpio_init(dds_pio, dds_pin_freq_out);  
@@ -790,9 +803,10 @@ void vfo_dds_init(unsigned int base_freq_hz, double step_hz) {
     vfo_dds_set_tone_instant(0);  
     vfo_dds_dither_reset();  
   
-    dds_tone_changed = true;  
-    if (parked) core_sync_unpark_core1();  
-}  
+    dds_tone_changed = true;    
+    dds_inited = true;    
+    if (parked) core_sync_unpark_core1();    
+}    
   
 // ----------------------------------------------------------------------------  
 // Мгновенная смена тона (FSK): фазово-непрерывно, накопители не сбрасываются  
@@ -825,21 +839,24 @@ void __not_in_flash_func(vfo_dds_set_tone_instant)(uint8_t tone_index) {
 }  
   
 // Полный сброс MASH-накопителей — только при init/перестройке  
-void __not_in_flash_func(vfo_dds_dither_reset)(void) {  
-    uint32_t save = spin_lock_blocking(dds_spin_lock);  
+void __not_in_flash_func(vfo_dds_dither_reset)(void) {    
+    if (dds_spin_lock == nullptr) return;    
+    uint32_t save = spin_lock_blocking(dds_spin_lock);    
     dds_dither_reset_pending = true;  
     spin_unlock(dds_spin_lock, save);  
 }  
   
 // Ключевание: направление пина PIO (меандр на пине / пин в input)  
-void __not_in_flash_func(vfo_dds_operation_set)(bool key_down) {    
-    pio_sm_set_consecutive_pindirs(dds_pio, dds_sm, dds_pin_freq_out, 1, key_down);    
-    dds_running = key_down;    
+void __not_in_flash_func(vfo_dds_operation_set)(bool key_down) {      
+    if (dds_sm < 0) { dds_running = false; return; }   // PIO не поднят    
+    pio_sm_set_consecutive_pindirs(dds_pio, dds_sm, dds_pin_freq_out, 1, key_down);      
+    dds_running = key_down;      
 }    
   
 // Узкополосный режим: FRAC-дизер выключен  
-void vfo_dds_set_narrowband(bool on) {  
-    uint32_t save = spin_lock_blocking(dds_spin_lock);  
+void vfo_dds_set_narrowband(bool on) {    
+    if (dds_spin_lock == nullptr) { dds_narrowband_mode = on ? 1u : 0u; return; }    
+    uint32_t save = spin_lock_blocking(dds_spin_lock);    
     dds_narrowband_mode = on ? 1u : 0u;  
     spin_unlock(dds_spin_lock, save);  
 }  
@@ -861,13 +878,15 @@ void vfo_dds_clk_boost_enter(unsigned int target_freq_hz) {
     uint64_t metric_opt = dds_pll_metric(opt.clk_sys_hz, target_mhz, &dummy);  
     uint64_t metric_cur = dds_pll_metric(dds_current_clk_sys_hz, target_mhz, &dummy);  
   
-    if (metric_opt >= metric_cur || opt.clk_sys_hz == dds_current_clk_sys_hz) {  
-        dds_base_mhz = (uint64_t)target_freq_hz * 1000ULL;  
-        dds_rebuild_tone_table(dds_base_mhz, dds_step_mhz);  
-        vfo_dds_set_tone_instant(0);  
-        busy_wait_us(10);  
-        return;  
-    }  
+    if (metric_opt >= metric_cur || opt.clk_sys_hz == dds_current_clk_sys_hz) {      
+        dds_base_mhz = (uint64_t)target_freq_hz * 1000ULL;      
+        dds_current_freq_hz = target_freq_hz;      
+        dds_rebuild_tone_table(dds_base_mhz, dds_step_mhz);      
+        vfo_dds_set_tone_instant(0);      
+        busy_wait_us(10);      
+        dds_clk_boosted = true;      
+        return;      
+    }      
   
     // Полный ретюн: парк Core 1 -> перестройка -> таблица -> тон  
     bool parked = core_sync_park_core1(0);  
@@ -902,8 +921,10 @@ void vfo_dds_clk_boost_exit(void) {
 // ----------------------------------------------------------------------------  
 // Диагностика  
 // ----------------------------------------------------------------------------  
-uint32_t vfo_dds_current_freq_hz(void) { return dds_current_freq_hz; }  
-uint32_t vfo_dds_clk_sys_hz(void)      { return dds_current_clk_sys_hz; }  
+uint32_t vfo_dds_current_freq_hz(void) { return dds_current_freq_hz; }    
+uint32_t vfo_dds_clk_sys_hz(void)      { return dds_current_clk_sys_hz; }    
+bool     vfo_dds_running(void)         { return dds_running; }    
+bool     vfo_dds_inited(void)          { return dds_inited; }    
   
 // ============================================================================  
 // VfoEngine-обёртка: бэкенд PIO-DDS для vfo.cpp  
