@@ -21,6 +21,7 @@
 #include "vfo/si5351_driver.h"
 #include "scheduler.h"          // TaskItem, scheduler_tasks, MAX_SCHEDULE_TASKS
 #include "vfo/vfo_1tone.h"        // DDS-тонгенератор на PLL_USB + CLOCK_GPOUT
+#include "vfo/vfo_dds.h"          // PIO-DDS на pll_sys + PIO SM clkdiv (GP19)
 #include <hardware/flash.h>    
 #include <pico/platform.h>   // XIP_BASE   
 #include "tusb.h"   // tud_cdc_available, tud_cdc_read_char
@@ -583,6 +584,36 @@ static void cmd_ddsoff() {
   Serial.println(F("DDS off: gpout off, pll_usb -> 48 MHz (pll_sys 192 MHz сохраняется)"));  
 }  
 
+// PDDS <freq_hz> — одиночный тон PIO-DDS на GP19: автотюн pll_sys + MASH-дизер.  
+// PDDS OFF — стоп (SM off, pll_sys -> номинал).  
+static void cmd_pdds(const char* arg) {  
+  if (!strncasecmp(arg, "OFF", 3)) {  
+    vfo_dds_operation_set(false);  
+    vfo_dds_clk_boost_exit();  
+    Serial.println(F("PDDS off: SM off, pll_sys -> номинал"));  
+    return;  
+  }  
+  unsigned long f = 0;  
+  if (sscanf(arg, "%lu", &f) != 1 || f < 1000UL || f > 30000000UL) {  
+    Serial.println(F("Формат: PDDS <freq_hz 1k..30M> | PDDS OFF"));  
+    return;  
+  }  
+  if (vfo_dds_running()) {  
+    vfo_dds_operation_set(false);  
+    Serial.println(F("PDDS: предыдущая генерация остановлена"));  
+  }  
+  vfo_dds_init((uint32_t)f, 0.0);        // автотюн pll_sys + таблица тонов  
+  if (!vfo_dds_inited()) {  
+    Serial.println(F("PDDS: init failed (PIO занята?)"));  
+    return;  
+  }  
+  vfo_dds_set_tone_instant(0);  
+  vfo_dds_operation_set(true);           // пин -> output, меандр пошёл  
+  Serial.printf("PDDS on: pin=%d f=%lu Hz clk_sys=%llu Hz (PDDS OFF для остановки)\r\n",  
+                (int)dds_pin_freq_out, f,  
+                (unsigned long long)dds_current_clk_sys_hz);  
+}  
+
 static void serial_cmd_exec(char* cmd) {        
   // обрезка пробелов, верхний регистр  
   while (*cmd == ' ') cmd++;  
@@ -666,7 +697,11 @@ static void serial_cmd_exec(char* cmd) {
             const char* a = cmd + 6;  
             while (*a == ' ') a++;  
             cmd_ddsraw(a); }  
-  else if (!strcmp(cmd, "DDSOFF")) cmd_ddsoff();    
+  else if (!strcmp(cmd, "DDSOFF")) cmd_ddsoff();
+  else if (!strncmp(cmd, "PDDS", 4)) {    
+            const char* a = cmd + 4;    
+            while (*a == ' ') a++;    
+            cmd_pdds(a); }  
   else if (!strcmp(cmd, "REBOOT"))  { Serial.println("reboot..."); delay(100);  
                                       rp2040.reboot(); }  
   else if (!strcmp(cmd, "WIPEDEV")) { static const uint8_t z = 0;  
