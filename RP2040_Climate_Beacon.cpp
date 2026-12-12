@@ -435,7 +435,7 @@ void setup1() {}
 void loop1()  {        
   core_sync_core1_poll();   // парковка Flash-операций — первой        
   vfo_1tone_poll();           // дизер clk_gpout.div (no-op, если !running)    
-  vfo_dds_poll();             // MASH-1-1 на PIO clkdiv (no-op, если !running)    
+  // vfo_dds_poll();             // MASH-1-1 на PIO clkdiv (no-op, если !running)    
   // Если ни один дизер не активен — спим здесь один раз вместо двух.      
   if (!vfo_1tone_running() && !vfo_dds_running()) sleep_ms(1);    
 }

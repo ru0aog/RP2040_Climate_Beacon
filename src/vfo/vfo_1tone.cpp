@@ -32,7 +32,7 @@
 // Обходочка: 0 = дизер выключен, частота притягивается к ближайшему    
 // узлу div_q8 (округление ideal до целого, step=0).    
 // 1 = MASH-1-1 активен.    
-#define DDS_DITHER_EN  0  
+#define DDS_DITHER_EN  1
 
 // ----------------------------------------------------------------------------  
 // Константы доменов  
@@ -71,7 +71,15 @@ static volatile uint32_t dds_target_div_q8 = 256;
 static volatile uint32_t dds_target_step   = 0;    // шаг MASH-1-1, 32 бит      
 static volatile bool     dds_tone_changed  = false;      
 static volatile bool     dds_dither_reset  = false;  // только при tune_raw      
-  
+
+// Сетка тонов FSK: общий pll_out, у каждого тона свой div_q8 + step.  
+// Переключение — через dds_target_* без сброса накопителей (фаза непрерывна).  
+#define DDS_MAX_TONES 8  
+static uint8_t  dds_ntones = 0;  
+static uint32_t dds_tone_div_q8[DDS_MAX_TONES];  
+static uint32_t dds_tone_step[DDS_MAX_TONES];  
+static double   dds_tone_hz[DDS_MAX_TONES];  
+
 // ----------------------------------------------------------------------------  
 // Утилиты  
 // ----------------------------------------------------------------------------  
@@ -276,8 +284,17 @@ DdsPlan vfo_1tone_find_nearest(uint32_t freq_hz) {
                             st = (uint32_t)(rem * 4294967296.0 + 0.5);        
                             if (st == 0u) st = 1u;                 // rem>0 -> минимум 1        
                         }        
-                        // Snap-to-clean: остаток < ~0.4% LSB — не дизерим        
-                        if (st < (1u << 24)) st = 0;        
+                        // Snap-to-clean: остаток < ~1.5% LSB — не дизерим.  
+                        // Калиброванный XOSC (+23 ppm) сдвигает ideal с целого  
+                        // узла на ~0.003 — без широкого snap чистый тон  
+                        // превращается в дизерный «холм».  
+                        if (st < (1u << 26)) st = 0;  
+                        else if (st > (0xFFFFFFFFu - (1u << 26))) {  
+                            dq8 += 1;                 // rem~1 снизу: перенос  
+                            if (dq8 > 0xFFFFFFULL) continue;  
+                            if ((dq8 & 0xFFu) && dq8 < 512) continue;  
+                            st = 0;  
+                        }        
 #if !DDS_DITHER_EN    
                         st = 0;   // обходочка: ближайший узел div_q8, без дизера    
 #endif    
@@ -352,10 +369,18 @@ bool vfo_1tone_tune_raw(uint8_t pin, const DdsPllConfig* pll) {
 #else    
     dds_target_step   = 0;                  // обходочка: статичный делитель    
 #endif    
-    dds_dither_reset  = true;               // накопитель с нуля на новой раскладке    
-    dds_tone_changed  = true;    
-  
-    gpio_set_function(pin, GPIO_FUNC_GPCK);  
+    dds_dither_reset  = true;               // накопитель с нуля на новой раскладке      
+    dds_tone_changed  = true;      
+    
+    Serial.printf("[1T] pin=%u pll_out=%lu div_q8=%lu (%lu.%03lu) step=%lu %s\n",  
+                (unsigned)pin, (unsigned long)out_hz,  
+                (unsigned long)pll->gpout_div_q8,  
+                (unsigned long)(pll->gpout_div_q8 >> 8),  
+                (unsigned long)(((pll->gpout_div_q8 & 0xFF) * 1000) / 256),  
+                (unsigned long)pll->dither_step,  
+                (pll->dither_step == 0) ? "STATIC" : "DITHER");  
+    
+    gpio_set_function(pin, GPIO_FUNC_GPCK);    
     dds_running = true;  
     vfo_1tone_key(true);  
     return true;  
@@ -409,17 +434,17 @@ void __not_in_flash_func(vfo_1tone_poll)(void) {
         return;    
     }    
     
-    // MASH-1-1: вторая ступень интегрирует остаток первой    
-    uint32_t carry1 = __builtin_add_overflow(l_acc1, l_step, &l_acc1) ? 1u : 0u;    
-    uint32_t carry2 = __builtin_add_overflow(l_acc2, l_acc1, &l_acc2) ? 1u : 0u;    
-    int32_t corr = (int32_t)carry1 + (int32_t)carry2 - (int32_t)l_carry2_prv;    
-    l_carry2_prv = carry2;    
-    
-    // corr в -1..+2; применяем к младшим 8 битам делителя с переносом    
-    int32_t div = (int32_t)l_div_q8 + corr;    
-    if (div < 512) div = 512;         // дробь при int<2 запрещена    
-    if (div > 0xFFFFFF) div = 0xFFFFFF;    
-    *div_reg = (uint32_t)div;    
+    // MASH-1-1: вторая ступень интегрирует остаток первой  
+    uint32_t carry1 = __builtin_add_overflow(l_acc1, l_step, &l_acc1) ? 1u : 0u;  
+    uint32_t carry2 = __builtin_add_overflow(l_acc2, l_acc1, &l_acc2) ? 1u : 0u;  
+    int32_t corr = (int32_t)carry1 + (int32_t)carry2 - (int32_t)l_carry2_prv;  
+    l_carry2_prv = carry2;  
+  
+    // corr в -1..+2; применяем к младшим 8 битам делителя с переносом  
+    int32_t div = (int32_t)l_div_q8 + corr;  
+    if (div < 512) div = 512;         // дробь при int<2 запрещена  
+    if (div > 0xFFFFFF) div = 0xFFFFFF;  
+    *div_reg = (uint32_t)div;  
 }    
   
 // Ключевание: enable/disable clk_gpout — пин уходит в Z, без глитчей SRC  
@@ -482,17 +507,52 @@ static bool dds_eng_init(void) {
     return vfo_1tone_inited();  
 }  
   
-static bool dds_eng_prepare_grid(uint64_t base_mHz, uint64_t step_mHz, uint8_t ntones) {    
-    (void)step_mHz;    
-    // Однотоновый бэкенд: принимаем только ntones<=1 (CW).    
-    // Много тонов (RTTY/JTTY) — не наш режим, отказываем:    
-    // vfo.cpp должен маршрутизировать их на Si5351/PIO-DDS.    
-    if (ntones > 1) return false;    
-    uint32_t base_hz = (uint32_t)(base_mHz / 1000ULL);    
-    DdsPlan plan = vfo_1tone_find_nearest(base_hz);    
-    if (!plan.valid) return false;    
-    return vfo_1tone_tune_raw(DDS_GPOUT_PIN, &plan.pll);    
-}    
+static bool dds_eng_prepare_grid(uint64_t base_mHz, uint64_t step_mHz, uint8_t ntones) {  
+    if (ntones == 0 || ntones > DDS_MAX_TONES) return false;  
+    uint32_t base_hz = (uint32_t)(base_mHz / 1000ULL);  
+  
+    // Солвер по базовому тону: общий pll_out для всей сетки.  
+    // Тоны близкие (170 Гц), один pll_out покрывает всех.  
+    DdsPlan plan = vfo_1tone_find_nearest(base_hz);  
+    if (!plan.valid) return false;  
+  
+    // pll_out раскладки — пересчитываем от калиброванного XOSC  
+    uint64_t xosc = (uint64_t)calibrated_xosc_hz();  
+    uint64_t pll_out = xosc * plan.pll.fbdiv /  
+                       ((uint64_t)plan.pll.refdiv * plan.pll.p1 * plan.pll.p2);  
+  
+    // Для каждого тона — свой div_q8 + step при том же pll_out  
+    for (uint8_t i = 0; i < ntones; i++) {  
+        double f_i = (double)(base_mHz + (uint64_t)i * step_mHz) / 1000.0;  
+        double ideal = (double)pll_out * 256.0 / f_i;  
+        uint64_t dq8 = (uint64_t)ideal;  
+        double rem = ideal - (double)dq8;  
+        uint32_t st = 0;  
+        if (rem >= 1.0 - 1e-9) { dq8 += 1; st = 0; }  
+        else if (rem > 0.0) {  
+            st = (uint32_t)(rem * 4294967296.0 + 0.5);  
+            if (st == 0u) st = 1u;  
+        }  
+        if (st < (1u << 26)) st = 0;                    // snap, как в солвере  
+        else if (st > (0xFFFFFFFFu - (1u << 26))) { dq8 += 1; st = 0; }  
+        if (dq8 < 256 || dq8 > 0xFFFFFFULL) return false;  
+        if ((dq8 & 0xFFu) && dq8 < 512) return false;   // дробь при int<2  
+        dds_tone_div_q8[i] = (uint32_t)dq8;  
+        dds_tone_step[i]   = st;  
+        dds_tone_hz[i]     = (double)pll_out * 256.0 /  
+                             ((double)dq8 + (double)st / 4294967296.0);  
+        Serial.printf("[1T] tone%u: f=%.0f div_q8=%lu step=%lu f_act=%.1f\n",  
+                      (unsigned)i, f_i,  
+                      (unsigned long)dq8, (unsigned long)st, dds_tone_hz[i]);  
+    }  
+    dds_ntones = ntones;  
+  
+    // Применяем раскладку с параметрами тона 0  
+    DdsPllConfig p0 = plan.pll;  
+    p0.gpout_div_q8 = dds_tone_div_q8[0];  
+    p0.dither_step  = dds_tone_step[0];  
+    return vfo_1tone_tune_raw(DDS_GPOUT_PIN, &p0);  
+}  
     
 static bool dds_eng_start(void) {    
     if (!vfo_1tone_running()) return false;    
@@ -504,16 +564,23 @@ static void dds_eng_stop(void) {
     vfo_1tone_key(false);         // gpout off, раскладка pll_usb сохраняется  
 }  
   
-static bool dds_eng_set_tone(uint8_t idx) {    
-    // Однотоновый бэкенд: переключений нет, тон 0 — единственный.    
-    return vfo_1tone_running() && idx == 0;    
-}    
+static bool dds_eng_set_tone(uint8_t idx) {  
+    if (!vfo_1tone_running() || idx >= dds_ntones) return false;  
+    dds_target_div_q8 = dds_tone_div_q8[idx];  
+    dds_target_step   = dds_tone_step[idx];  
+    // dds_dither_reset НЕ трогаем: накопители живут между тонами —  
+    // фазово-непрерывный FSK, без щелчка на фронте.  
+    dds_tone_changed  = true;  
+    return true;  
+}  
   
 static void dds_eng_poll(void) { /* дизер крутится в vfo_1tone_poll() на Core 1 */ }  
   
 static bool dds_eng_is_ready(void) { return vfo_1tone_inited(); }  
   
 static uint64_t dds_eng_actual_mHz(void) {  
+    if (dds_ntones > 0)  
+        return (uint64_t)(dds_tone_hz[0] * 1000.0);  
     return (uint64_t)(vfo_1tone_carrier_hz() * 1000.0);  
 }  
   
