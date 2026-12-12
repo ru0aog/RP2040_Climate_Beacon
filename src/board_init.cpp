@@ -11,7 +11,8 @@
 #include "beacon_state.h"  
 #include "storage/config_parser.h"  
 #include "storage/file_manager.h"  
-#include "storage/flash_store.h"  
+#include "storage/flash_store.h"
+#include "vfo/vfo_1tone.h"
 #include "pico/stdlib.h"    
 #include "hardware/i2c.h"    
 #include "hardware/watchdog.h"    
@@ -350,7 +351,7 @@ const uint8_t* board_devices_table() {
   return tbl;  
 }  
 uint32_t board_devices_table_len() { return 30; }  
-  
+
 // ----------------------------------------------------------------------------  
 // Главная точка входа  
 // ----------------------------------------------------------------------------  

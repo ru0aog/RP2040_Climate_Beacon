@@ -10,7 +10,7 @@
 #include "../storage/config_parser.h"    
   
 // PIO-DDS engine (vfo_dds.cpp) — для частот ≤30 МГц    
-const VfoEngine* vfo_engine_pdds(void);   // если объявлено в vfo_iface.h — убрать    
+const VfoEngine* vfo_engine_pdds(void);   // PIO-DDS engine (vfo_dds.cpp)      
   
 // Порог маршрутизации DDS-бэкендов: ≤30 МГц -> PIO-DDS, >30 МГц -> clk_gpout    
 #define VFO_DDS_SPLIT_HZ  30000000ULL    
@@ -73,26 +73,37 @@ uint8_t vfo_init() {
 }  
   
 // ----------------------------------------------------------------------------  
-bool vfo_prepare_grid(uint64_t base_mHz, uint64_t step_mHz, uint8_t ntones) {    
-  if (!s_eng) return false;    
+bool vfo_prepare_grid(uint64_t base_mHz, uint64_t step_mHz, uint8_t ntones) {      
+  if (!s_eng) { Serial.println(F("[VFO] grid: no engine")); return false; }      
   
-  // Маршрутизация DDS-бэкендов по частоте:    
-  //   <=30 МГц -> vfo_dds (PIO-DDS, честный FSK, потолок ~clk_sys/2)    
-  //   >30 МГц  -> vfo_1tone (clk_gpout, до ~200 МГц, только несущая)    
-  if (s_active == VFO_BACKEND_DDS) {    
-    uint64_t f_hz = base_mHz / 1000ULL;    
-    const VfoEngine* want = (f_hz <= VFO_DDS_SPLIT_HZ)    
-                          ? vfo_engine_pdds()      // PIO-DDS    
-                          : vfo_engine_dds();      // clk_gpout    
-    if (want && want != s_eng) {    
-      s_eng->stop();    
-      s_eng = want;    
-      s_keyed = false;    
-    }    
-  }    
+  // Маршрутизация DDS-бэкендов по частоте:      
+  //   <=30 МГц -> vfo_dds (PIO-DDS, честный FSK, потолок ~clk_sys/2)      
+  //   >30 МГц  -> vfo_1tone (clk_gpout, до ~200 МГц, только несущая)      
+  if (s_active == VFO_BACKEND_DDS) {      
+    uint64_t f_hz = base_mHz / 1000ULL;      
+    const VfoEngine* want = (f_hz <= VFO_DDS_SPLIT_HZ)      
+                          ? vfo_engine_pdds()      // PIO-DDS      
+                          : vfo_engine_dds();      // clk_gpout      
+    if (want && want != s_eng) {        
+      s_eng->stop();        
+      // Освободить ресурсы уходящего модуля:        
+      //   уходим с PIO-DDS -> вернуть pll_sys на номинал        
+      //   уходим с clk_gpout -> gpout off        
+      if (s_eng == vfo_engine_pdds())  vfo_dds_clk_boost_exit();        
+      if (s_eng == vfo_engine_dds())   vfo_1tone_release();        
+      s_eng = want;        
+      s_keyed = false;        
+    }        
+  }      
   
-  return s_eng->prepare_grid(base_mHz, step_mHz, ntones);    
-}    
+  // Диагностика: какой engine и что вернул prepare_grid    
+  const char* name = (s_eng == vfo_engine_pdds()) ? "pdds" :    
+                     (s_eng == vfo_engine_dds())  ? "1tone" : "si5351";    
+  bool ok = s_eng->prepare_grid(base_mHz, step_mHz, ntones);    
+  Serial.printf("[VFO] grid: backend=%u eng=%s ok=%u\n",    
+                s_active, name, (unsigned)ok);    
+  return ok;    
+}      
   
 bool vfo_key(bool on) {  
   if (!s_eng) return false;  

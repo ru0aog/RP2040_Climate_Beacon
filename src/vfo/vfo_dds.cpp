@@ -926,14 +926,14 @@ static bool pdds_eng_init(void) {
     return true;   // PIO/спинлок лениво поднимаются в prepare_grid  
 }  
   
-static bool pdds_eng_prepare_grid(uint64_t base_mHz, uint64_t step_mHz,  
-                                    uint8_t ntones) {  
-    if (ntones == 0 || ntones > DDS_TONES_COUNT) return false;  
+static bool pdds_eng_prepare_grid(uint64_t base_mHz, uint64_t step_mHz, uint8_t ntones) {  
     uint32_t base_hz = (uint32_t)(base_mHz / 1000ULL);  
     double step_hz   = (double)step_mHz / 1000.0;  
-    // Полная инициализация: автотюн pll_sys + таблица тонов  
-    vfo_dds_init(base_hz, step_hz);    
-    return dds_inited;    
+    vfo_dds_init(base_hz, step_hz);  
+    Serial.printf("[PDDS] init: base=%lu step=%.1f inited=%u clk_sys=%llu\n",  
+                  (unsigned long)base_hz, step_hz, (unsigned)dds_inited,  
+                  (unsigned long long)dds_current_clk_sys_hz);  
+    return dds_inited;  
 }  
   
 static bool pdds_eng_start(void) {  

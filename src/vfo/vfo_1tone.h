@@ -109,3 +109,4 @@ double   vfo_1tone_carrier_hz(void);
 bool     vfo_1tone_running(void);    
 bool     vfo_1tone_inited(void);  
   
+void vfo_1tone_init_lite(void);  

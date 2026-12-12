@@ -314,8 +314,8 @@ void setup() {
   // работающий контроллер (проверено — tud_init не поднимает). Здесь стек    
   // ещё не стартовал, USB поднимется сразу на pll_sys и не отвалится никогда.    
   // pll_usb с этого момента свободен для ВЧ-синтеза (DDSRAW).    
-  
-  // vfo_1tone_enter();    
+
+  vfo_1tone_init_lite(); 
   
   flash_store_init();           // ДО fm_init: скан слотов        
   log_ring_init();              // ДО fm_init: скан кольца → synth_len для каталога  

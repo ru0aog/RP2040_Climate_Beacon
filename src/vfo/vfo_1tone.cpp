@@ -460,6 +460,10 @@ void vfo_1tone_release(void) {
     dds_running = false;    
 }  
 
+void vfo_1tone_init_lite(void) {  
+    dds_inited = true;   // backend доступен; pll_sys остаётся как есть (133 МГц)  
+}  
+
 double vfo_1tone_carrier_hz(void) { return dds_carrier_hz; }    
 bool   vfo_1tone_running(void)    { return dds_running; }    
 bool   vfo_1tone_inited(void)     { return dds_inited; }  
