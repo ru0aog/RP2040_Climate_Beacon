@@ -13,7 +13,8 @@
 #include "vfo_dds.h"  
 #include "vfo_1tone.h"            // calibrated_xosc_hz()  
 #include "../trx/core_sync.h"     // core_sync_park_core1/unpark_core1  
-  
+#include "vfo_iface.h"  
+
 #include "pico/stdlib.h"  
 #include "hardware/pio.h"  
 #include "hardware/clocks.h"  
@@ -918,8 +919,20 @@ bool     vfo_dds_inited(void)          { return dds_inited; }
 // ============================================================================  
 // VfoEngine-обёртка: бэкенд PIO-DDS для vfo.cpp  
 // ============================================================================  
-#include "vfo_iface.h"  
-  
+
+/* Размах дизера, Гц: насколько уходит мгновенная частота при коррекции  
+   clkdiv на ±1 единицу frac (1/256 такта). MASH даёт corr -1..+2,  
+   поэтому реальный размах до 2× от возвращаемого значения. */  
+static double dds_dither_swing_hz(uint8_t tone_index) {  
+    const VfoParameters& t = dds_tones[tone_index];  
+    double D = (double)t.pio_int + (double)t.pio_frac / 256.0 +  
+               (double)t.dds_step / (256.0 * 4294967296.0);  
+    if (D <= 0.0) return 0.0;  
+    double f0 = (double)dds_current_clk_sys_hz / (2.0 * D);  
+    double f1 = (double)dds_current_clk_sys_hz / (2.0 * (D + 1.0 / 256.0));  
+    return f0 - f1;   // Гц на единицу frac  
+}  
+
 static bool pdds_eng_init(void) {  
     return true;   // PIO/спинлок лениво поднимаются в prepare_grid  
 }  
@@ -928,9 +941,17 @@ static bool pdds_eng_prepare_grid(uint64_t base_mHz, uint64_t step_mHz, uint8_t 
     uint32_t base_hz = (uint32_t)(base_mHz / 1000ULL);  
     double step_hz   = (double)step_mHz / 1000.0;  
     vfo_dds_init(base_hz, step_hz);  
-    Serial.printf("[PDDS] init: base=%lu step=%.1f inited=%u clk_sys=%llu\n",  
-                  (unsigned long)base_hz, step_hz, (unsigned)dds_inited,  
+    Serial.printf("[PDDS] init: base=%lu step=%lu inited=%u clk_sys=%llu\n",  
+                  (unsigned long)base_hz, (unsigned long)step_hz,  
+                  (unsigned)dds_inited,  
                   (unsigned long long)dds_current_clk_sys_hz);  
+    for (uint8_t i = 0; i < ntones && i < DDS_TONES_COUNT; i++) {  
+        const VfoParameters& t = dds_tones[i];  
+        Serial.printf("[PDDS] tone%u: int=%u frac=%u step=%lu swing=%lu Hz/frac\n",  
+                      i, (unsigned)t.pio_int, (unsigned)t.pio_frac,  
+                      (unsigned long)t.dds_step,  
+                      (unsigned long)dds_dither_swing_hz(i));  
+    }  
     return dds_inited;  
 }  
   
@@ -961,7 +982,7 @@ static uint64_t pdds_eng_actual_mHz(void) {
     if (D <= 0.0) return 0;  
     return (uint64_t)((double)dds_current_clk_sys_hz / (2.0 * D) * 1000.0);  
 }  
-  
+
 static const VfoEngine s_pdds_engine = {  
     pdds_eng_init, pdds_eng_prepare_grid, pdds_eng_start, pdds_eng_stop,  
     pdds_eng_set_tone, pdds_eng_poll, pdds_eng_is_ready, pdds_eng_actual_mHz  
