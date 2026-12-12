@@ -97,6 +97,15 @@ static uint16_t rtty_encode(const char* msg, uint8_t* tones, uint16_t buf_size) 
   // DIDLE: 8 бит mark в начале — даёт декодеру захват  
   for (int i = 0; i < 8 && n < buf_size; i++) { tones[n] = RTTY_MARK; s_dur[n] = 2; n++; }  
   
+  // Явный LTRS-регистр первым кодом: декодер мог остаться в FIGS/RUS  
+  // после шума — без этого первые буквы уйдут в цифры/знаки.  
+  {  
+    uint8_t s = ITA2_LTRS;  
+    tones[n] = RTTY_SPACE; s_dur[n] = 2; n++;              // start  
+    for (int b = 0; b < 5; b++) { tones[n] = (s >> b) & 1; s_dur[n] = 2; n++; }  
+    tones[n] = RTTY_MARK; s_dur[n] = 3; n++;               // stop 1.5  
+  }  
+  
   for (const char* p = msg; *p && n + 8 < buf_size; p++) {    
     uint8_t c = (uint8_t)*p;    
     uint8_t code; uint8_t need_reg = 0;   // 0=LTRS, 1=FIGS, 2=RUS    

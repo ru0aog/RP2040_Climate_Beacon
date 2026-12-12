@@ -579,8 +579,17 @@ static bool dds_eng_prepare_grid(uint64_t base_mHz, uint64_t step_mHz, uint8_t n
                 st = (uint32_t)(rem * 4294967296.0 + 0.5);  
                 if (st == 0u) st = 1u;  
             }  
-            if (st < (1u << 26)) st = 0;  
-            else if (st > (0xFFFFFFFFu - (1u << 26))) { dq8 += 1; st = 0; }  
+            // Snap кандидата — по его собственному c_out (Δstep зависит от pll_out)  
+            uint32_t c_snap = (1u << 26);  
+            if (ntones > 1 && step_mHz > 0) {  
+                double ds = 256.0 * (double)c_out * ((double)step_mHz / 1000.0) /  
+                            (f_i * f_i);  
+                uint32_t lm = (uint32_t)(ds / 4.0);  
+                if (lm < c_snap) c_snap = lm;  
+                if (c_snap < (1u << 20)) c_snap = (1u << 20);  
+            }  
+            if (st < c_snap) st = 0;  
+            else if (st > (0xFFFFFFFFu - c_snap)) { dq8 += 1; st = 0; }  
             if (dq8 < 256 || dq8 > 0xFFFFFFULL) { cand_ok = false; break; }    
             if ((dq8 & 0xFFu) && dq8 < 512) { cand_ok = false; break; }    
             // Тот же адаптивный гейт D_min, что в find_nearest —    
@@ -605,6 +614,21 @@ static bool dds_eng_prepare_grid(uint64_t base_mHz, uint64_t step_mHz, uint8_t n
                   (unsigned long)base_hz, (unsigned long)pll_out,  
                   (unsigned long)best_worst);  
   
+    // Динамический snap: не шире четверти разноса тонов в единицах step,  
+    // иначе соседние тона снапятся в один step=0 и слипнутся (101 МГц:  
+    // разнос 170 Гц ~ 2.6e7 step, а 1<<26 = 6.7e7 — оба снапнулись в 0).  
+    // Δstep = 256·pll_out·step_hz / f²; snap_lim = min(1<<26, Δstep/4).  
+    double step_hz_d = (double)step_mHz / 1000.0;  
+    double f_base_d  = (double)base_hz;  
+    uint32_t snap_lim = (1u << 26);  
+    if (ntones > 1 && step_hz_d > 0.0) {  
+        double dstep = 256.0 * (double)pll_out * step_hz_d /  
+                       (f_base_d * f_base_d);  
+        uint32_t lim = (uint32_t)(dstep / 4.0);  
+        if (lim < snap_lim) snap_lim = lim;  
+        if (snap_lim < (1u << 20)) snap_lim = (1u << 20);  // не уже ~0.000024  
+    }  
+  
     // Для каждого тона — свой div_q8 + step при том же pll_out  
     for (uint8_t i = 0; i < ntones; i++) {  
         double f_i = (double)(base_mHz + (uint64_t)i * step_mHz) / 1000.0;  
@@ -617,8 +641,8 @@ static bool dds_eng_prepare_grid(uint64_t base_mHz, uint64_t step_mHz, uint8_t n
             st = (uint32_t)(rem * 4294967296.0 + 0.5);  
             if (st == 0u) st = 1u;  
         }  
-        if (st < (1u << 26)) st = 0;                    // snap, как в солвере  
-        else if (st > (0xFFFFFFFFu - (1u << 26))) { dq8 += 1; st = 0; }  
+        if (st < snap_lim) st = 0;                    // snap, как в солвере  
+        else if (st > (0xFFFFFFFFu - snap_lim)) { dq8 += 1; st = 0; }  
         if (dq8 < 256 || dq8 > 0xFFFFFFULL) return false;    
         if ((dq8 & 0xFFu) && dq8 < 512) return false;   // дробь при int<2    
         uint32_t d_min = (uint32_t)(DDS_PLL_OUT_MAX / (uint64_t)(f_i + 0.5));    
