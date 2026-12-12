@@ -64,7 +64,8 @@ static void cmd_help() {
   Serial.println(F("DDSINIT — вход в TX-режим: pll_sys=192 MHz, pll_usb free"));          
   Serial.println(F("DDSNEAR <freq_hz> — ближайшая частота DDS (сухой расчёт)"));          
   Serial.println(F("DDSRAW <pin> <refdiv> <fbdiv> <p1> <p2> <div_q8> — раскладка + запуск"));          
-  Serial.println(F("DDSGRID <base_hz> <step_hz> <ntones> — сетка тонов (после DDSRAW)"));          
+  Serial.println(F("DDSGRID <base_hz> <step_hz> <ntones> — сетка тонов (после DDSRAW)"));
+  Serial.println(F("DDSTONE <idx> — переключить тон сетки (после DDSGRID)"));
   Serial.println(F("DDSOFF — стоп: gpout off, pll_usb -> 48 MHz"));
   Serial.println(F("TXLOOP [freq_hz] — непрерывная JTTY-посылка, TXSTOP — стоп"));    
   Serial.println(F("RTTYTX <freq_hz> [INV] <текст> — RTTY-45 посылка"));    
@@ -488,8 +489,8 @@ static void cmd_rptlist() {
 static void cmd_logtest(const char* arg);   // определена ниже   
   
 
-// DDSINIT — вход в режим передачи: pll_sys=384 МГц (vsel=1.30 В),  
-// clk_usb=48 МГц от pll_sys, pll_usb свободен под ВЧ-синтез.  
+// DDSINIT — вход в режим передачи: pll_sys=192 МГц (vsel=1.15 В),    
+// clk_usb=48 МГц от pll_sys, pll_usb свободен под ВЧ-синтез.    
 static void cmd_ddsinit() {  
   if (vfo_dds_running()) {  
     Serial.println(F("DDSINIT: DDS уже работает — сначала DDSOFF"));  
@@ -584,11 +585,27 @@ static void cmd_ddsgrid(const char* arg) {
     Serial.println(F("DDSGRID: тон вне диапазона делителя"));  
     return;  
   }  
-  Serial.printf("DDS grid: base=%lu Hz step=%lu Hz n=%lu (set_tone через тест)\r\n",  
-                base, step_hz, nt);  
-}  
-  
-static void cmd_ddsoff() {  
+  Serial.printf("DDS grid: base=%lu Hz step=%lu Hz n=%lu (set_tone через тест)\r\n",    
+                base, step_hz, nt);    
+}    
+    
+// DDSTONE <idx> — переключить тон сетки. Требует DDSGRID: тоны берутся    
+// из построенной таблицы. Смена div_q8 атомарна, фаза непрерывна.    
+static void cmd_ddstone(const char* arg) {    
+  unsigned long idx = 0;    
+  if (sscanf(arg, "%lu", &idx) != 1 || idx >= DDS_MAX_TONES) {    
+    Serial.println(F("Формат: DDSTONE <idx 0..63>"));    
+    return;    
+  }    
+  if (!vfo_dds_running()) {    
+    Serial.println(F("DDSTONE: сначала DDSRAW + DDSGRID"));    
+    return;    
+  }    
+  vfo_dds_set_tone((uint8_t)idx);    
+  Serial.printf("DDS tone -> %lu\r\n", idx);    
+}    
+    
+static void cmd_ddsoff() {    
   vfo_dds_exit();  
   Serial.println(F("DDS off: gpout off, pll_usb -> 48 MHz (pll_sys 192 MHz сохраняется)"));  
 }  
@@ -676,11 +693,15 @@ static void serial_cmd_exec(char* cmd) {
             const char* a = cmd + 6;  
             while (*a == ' ') a++;  
             cmd_ddsraw(a); }  
-  else if (!strncmp(cmd, "DDSGRID", 7)) {  
-            const char* a = cmd + 7;  
-            while (*a == ' ') a++;  
-            cmd_ddsgrid(a); }  
-  else if (!strcmp(cmd, "DDSOFF")) cmd_ddsoff();  
+  else if (!strncmp(cmd, "DDSGRID", 7)) {    
+            const char* a = cmd + 7;    
+            while (*a == ' ') a++;    
+            cmd_ddsgrid(a); }    
+  else if (!strncmp(cmd, "DDSTONE", 7)) {    
+            const char* a = cmd + 7;    
+            while (*a == ' ') a++;    
+            cmd_ddstone(a); }    
+  else if (!strcmp(cmd, "DDSOFF")) cmd_ddsoff();    
   else if (!strcmp(cmd, "REBOOT"))  { Serial.println("reboot..."); delay(100);  
                                       rp2040.reboot(); }  
   else if (!strcmp(cmd, "WIPEDEV")) { static const uint8_t z = 0;  

@@ -460,3 +460,60 @@ void vfo_dds_release(void) {
 double vfo_dds_carrier_hz(void) { return dds_carrier_hz; }  
 bool   vfo_dds_running(void)    { return dds_running; }  
 bool   vfo_dds_inited(void)     { return dds_inited; }
+
+// ============================================================================  
+// VfoEngine-обёртка: бэкенд DDS для vfo.cpp (RTTY/CW идут через vfo_tone())  
+// ============================================================================  
+#include "vfo_iface.h"  
+  
+#ifndef DDS_GPOUT_PIN  
+#define DDS_GPOUT_PIN 21        // пин несущей по умолчанию (GP21)  
+#endif  
+  
+static bool dds_eng_init(void) {  
+    // enter уже выполнен из setup() до TinyUSB; здесь только проверка  
+    return vfo_dds_inited();  
+}  
+  
+static bool dds_eng_prepare_grid(uint64_t base_mHz, uint64_t step_mHz, uint8_t ntones) {  
+    uint32_t base_hz = (uint32_t)(base_mHz / 1000ULL);  
+    double   step_hz = (double)step_mHz / 1000.0;  
+    // Автотюн pll_usb под тон 0, затем сетка поверх активной раскладки  
+    DdsPlan plan = vfo_dds_find_nearest(base_hz);  
+    if (!plan.valid) return false;  
+    if (!vfo_dds_tune_raw(DDS_GPOUT_PIN, &plan.pll)) return false;  
+    return vfo_dds_grid(base_hz, step_hz, ntones);  
+}  
+  
+static bool dds_eng_start(void) {  
+    if (!vfo_dds_running()) return false;  
+    vfo_dds_set_tone(0);        // несущая = тон 0  
+    vfo_dds_key(true);  
+    return true;  
+}  
+  
+static void dds_eng_stop(void) {  
+    vfo_dds_key(false);         // gpout off, раскладка pll_usb сохраняется  
+}  
+  
+static bool dds_eng_set_tone(uint8_t idx) {  
+    if (!vfo_dds_running()) return false;  
+    vfo_dds_set_tone(idx);      // атомарная смена div_q8, фаза непрерывна  
+    return true;  
+}  
+  
+static void dds_eng_poll(void) { /* дизер крутится в vfo_dds_poll() на Core 1 */ }  
+  
+static bool dds_eng_is_ready(void) { return vfo_dds_inited(); }  
+  
+static uint64_t dds_eng_actual_mHz(void) {  
+    return (uint64_t)(vfo_dds_carrier_hz() * 1000.0);  
+}  
+  
+static const VfoEngine s_dds_engine = {  
+    dds_eng_init, dds_eng_prepare_grid, dds_eng_start, dds_eng_stop,  
+    dds_eng_set_tone, dds_eng_poll, dds_eng_is_ready, dds_eng_actual_mHz  
+};  
+  
+const VfoEngine* vfo_engine_dds(void) { return &s_dds_engine; }
+

@@ -2,10 +2,10 @@
 // ============================================================================  
 // board_init.h — самодиагностика и автоконфигурация RP2040_Climate_Beacon  
 // Спецификация V2.3:  
-//  - три режима: BASIC (каждый старт, пинг по DEVICES.TBL),  
-//    DDS_CAL (первый старт/команда, разгон до ~410 МГц, профиль −3%),  
-//    EXTREME (только ручная Serial-команда, до 450 МГц);  
-//  - OCTEST НЕ привязан к отсутствию DEVICES.TBL;  
+//  - три режима: BASIC (каждый старт, пинг по DEVICES.TBL),    
+//    DDS_CAL (заглушка: OCTEST отключён, разгон задаётся статически в vfo_dds),    
+//    EXTREME (заглушка: только ручная Serial-команда);    
+//  - OCTEST НЕ привязан к отсутствию DEVICES.TBL;    
 //  - I2C-скан с bus-recovery и SCAN_EXCLUDE;  
 //  - трёхуровневая модель: DEVICES.TBL → стартовый пинг → runtime-статус.  
 // ============================================================================  
@@ -34,8 +34,8 @@ extern uint8_t device_DL[5];   // резерв
 enum BoardInitMode : uint8_t {  
   BI_BASIC = 0,   // каждый старт: загрузка DEVICES.TBL + точечный пинг  
   BI_FULL_SCAN,   // полный I2C-скан + запись DEVICES.TBL (первый старт/USR)  
-  BI_DDS_CAL,     // + калибровка разгона до ~410 МГц → паспорт  
-  BI_EXTREME      // + экстремальный OCTEST до 450 МГц (только Serial-команда)  
+  BI_DDS_CAL,     // basic_verify + заглушка OCTEST (разгон статичный в vfo_dds)    
+  BI_EXTREME      // заглушка OCTEST (только Serial-команда)    
 };  
   
 // ----------------------------------------------------------------------------  
@@ -59,8 +59,9 @@ bool board_ping_device(const uint8_t dev[5]);
 // Результат — в device_* и DEVICES.TBL.  
 void board_full_scan();  
   
-// Калибровка разгона (DDS_CAL/EXTREME) → HwPassport → flash_store.  
-void board_run_dds_cal(bool extreme);  
+// Заглушка: OCTEST отключён. Разгон pll_sys задаётся статически в vfo_dds    
+// (DDS_SYS_HZ=192 МГц). Паспортные clk_sys_max/pll_vco_max — исторические.    
+void board_run_dds_cal(bool extreme);    
   
 // Доступ к таблице для flash_store (FOBJ_DEVICES).  
 const uint8_t* board_devices_table();  
