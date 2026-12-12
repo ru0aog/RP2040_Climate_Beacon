@@ -42,7 +42,6 @@
 #define DDS_SYS_NOM_FBDIV  133u  
 #define DDS_SYS_NOM_P1     6u  
 #define DDS_SYS_NOM_P2     2u  
-#define DDS_SYS_NOM_HZ     133000000u  
   
 // pll_usb номинал: 12*100/(5*5) = 48 МГц, VCO = 1200 МГц  
 #define DDS_USB_NOM_FBDIV  100u  
@@ -465,7 +464,7 @@ void vfo_dds_release(void) {
     hw_clear_bits(&clocks_hw->clk[dds_clk_idx].ctrl, CLOCKS_CLK_GPOUT0_CTRL_ENABLE_BITS);    
     dds_running = false;    
 }  
-  
+
 double vfo_dds_carrier_hz(void) { return dds_carrier_hz; }  
 bool   vfo_dds_running(void)    { return dds_running; }  
 bool   vfo_dds_inited(void)     { return dds_inited; }
