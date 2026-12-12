@@ -264,21 +264,30 @@ static void __not_in_flash_func(dds_set_clk_sys)(const PllConfig& cfg_in,
         timeout = 20000;  
         while (!(pll_sys_hw->cs & PLL_CS_LOCK_BITS) && --timeout)  
             tight_loop_contents();  
-        clock_configure(clk_sys,  
-            CLOCKS_CLK_SYS_CTRL_SRC_VALUE_CLKSRC_CLK_SYS_AUX,  
-            CLOCKS_CLK_SYS_CTRL_AUXSRC_VALUE_CLKSRC_PLL_SYS,  
-            dds_pll_nominal.clk_sys_hz, dds_pll_nominal.clk_sys_hz);  
-        dds_current_clk_sys_hz = (uint32_t)dds_pll_nominal.clk_sys_hz;  
-        return;  
+        clock_configure(clk_sys,    
+            CLOCKS_CLK_SYS_CTRL_SRC_VALUE_CLKSRC_CLK_SYS_AUX,    
+            CLOCKS_CLK_SYS_CTRL_AUXSRC_VALUE_CLKSRC_PLL_SYS,    
+            dds_pll_nominal.clk_sys_hz, dds_pll_nominal.clk_sys_hz);    
+        clock_configure(clk_peri, 0,    
+            CLOCKS_CLK_PERI_CTRL_AUXSRC_VALUE_CLK_SYS,    
+            (uint32_t)dds_pll_nominal.clk_sys_hz,    
+            (uint32_t)dds_pll_nominal.clk_sys_hz);    
+        dds_current_clk_sys_hz = (uint32_t)dds_pll_nominal.clk_sys_hz;    
+        return;    
     }  
   
-    if (!is_overclocking) {  
-        busy_wait_us(100);  
-        vreg_set_voltage((vreg_voltage)vsel);  
-    }  
-  
-    dds_current_clk_sys_hz = (uint32_t)cfg.clk_sys_hz;  
-}  
+    if (!is_overclocking) {    
+        busy_wait_us(100);    
+        vreg_set_voltage((vreg_voltage)vsel);    
+    }    
+    
+    // clk_peri обратно на clk_sys — UART/SPI baud считаются от него    
+    clock_configure(clk_peri, 0,    
+        CLOCKS_CLK_PERI_CTRL_AUXSRC_VALUE_CLK_SYS,    
+        target_clk_hz, target_clk_hz);    
+    
+    dds_current_clk_sys_hz = (uint32_t)cfg.clk_sys_hz;    
+}    
   
 // ----------------------------------------------------------------------------  
 // Xorshift32  
@@ -756,10 +765,15 @@ void vfo_dds_init(unsigned int base_freq_hz, double step_hz) {
     dds_set_clk_sys(target_pll, selected_vsel);  
   
     // PIO SM: меандр на dds_pin_freq_out  
-    if (!dds_pio_loaded) {  
-        dds_pio_offset = pio_add_program(dds_pio, &dds_pio_square_program);  
-        dds_pio_loaded = true;  
-    }  
+    if (!dds_pio_loaded) {    
+        int off = pio_add_program(dds_pio, &dds_pio_square_program);    
+        if (off < 0) {                       // PIO instruction memory занята    
+            if (parked) core_sync_unpark_core1();    
+            return;    
+        }    
+        dds_pio_offset = (unsigned int)off;    
+        dds_pio_loaded = true;    
+    }    
     pio_sm_config c = pio_get_default_sm_config();  
     sm_config_set_wrap(&c, dds_pio_offset + 0, dds_pio_offset + 1);  
     sm_config_set_set_pins(&c, dds_pin_freq_out, 1);  
@@ -783,11 +797,12 @@ void vfo_dds_init(unsigned int base_freq_hz, double step_hz) {
 // ----------------------------------------------------------------------------  
 // Мгновенная смена тона (FSK): фазово-непрерывно, накопители не сбрасываются  
 // ----------------------------------------------------------------------------  
-void __not_in_flash_func(vfo_dds_set_tone_instant)(uint8_t tone_index) {  
-    if (tone_index >= DDS_TONES_COUNT) return;  
-    if (tone_index == dds_active_tone) return;  
-  
-    uint32_t save = spin_lock_blocking(dds_spin_lock);  
+void __not_in_flash_func(vfo_dds_set_tone_instant)(uint8_t tone_index) {    
+    if (tone_index >= DDS_TONES_COUNT) return;    
+    if (tone_index == dds_active_tone) return;    
+    if (dds_spin_lock == nullptr) return;   // init ещё не был    
+    
+    uint32_t save = spin_lock_blocking(dds_spin_lock);    
     dds_target_pio_int  = dds_tones[tone_index].pio_int;  
     dds_target_pio_frac = dds_tones[tone_index].pio_frac;  
     dds_step            = dds_tones[tone_index].dds_step;  
@@ -817,9 +832,10 @@ void __not_in_flash_func(vfo_dds_dither_reset)(void) {
 }  
   
 // Ключевание: направление пина PIO (меандр на пине / пин в input)  
-void __not_in_flash_func(vfo_dds_operation_set)(bool key_down) {  
-    pio_sm_set_consecutive_pindirs(dds_pio, dds_sm, dds_pin_freq_out, 1, key_down);  
-}  
+void __not_in_flash_func(vfo_dds_operation_set)(bool key_down) {    
+    pio_sm_set_consecutive_pindirs(dds_pio, dds_sm, dds_pin_freq_out, 1, key_down);    
+    dds_running = key_down;    
+}    
   
 // Узкополосный режим: FRAC-дизер выключен  
 void vfo_dds_set_narrowband(bool on) {  
