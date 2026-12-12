@@ -54,7 +54,7 @@ double calibrated_xosc_hz(void) {
 // Состояние  
 // ----------------------------------------------------------------------------  
   
-static bool     dds_inited   = false;  // домены пересажены, ядро на 384 МГц  
+static bool     dds_inited   = false;  // домены пересажены, ядро на 192 МГц    
 static bool     dds_running  = false;  // несущая активна  
 static bool     dds_key_on   = false;  
 static uint8_t  dds_pin      = 21;  
@@ -70,7 +70,7 @@ static double   dds_step_hz  = 0.0;
   
 // Атомарный снимок активного тона (Core0 пишет, Core1 читает)  
 static volatile uint32_t dds_target_div_q8 = 256;  
-static volatile uint32_t dds_target_step   = 0;    // шаг Брезенхэма (0..255)  
+static volatile uint32_t dds_target_step   = 0;    // шаг Брезенхэма 16 бит (0..65535)    
 static volatile uint32_t dds_target_frac   = 0;    // базовая frac-часть  
 static volatile bool     dds_tone_changed  = false;  
 static volatile bool     dds_dither_reset  = false;  
@@ -169,7 +169,7 @@ static bool __not_in_flash_func(dds_set_pll_usb)(const DdsPllConfig* cfg,
 }  
   
 // ----------------------------------------------------------------------------  
-// DDSINIT — вход в режим передачи: pll_sys->384 МГц, домены на pll_sys  
+// DDSINIT — вход в режим передачи: pll_sys->192 МГц, домены на pll_sys    
 // ----------------------------------------------------------------------------  
   
 bool vfo_dds_enter(void) {    
@@ -197,7 +197,7 @@ bool vfo_dds_enter(void) {
         return false;    
     }    
   
-    // clk_usb -> pll_sys/3 = 48 МГц (144/3, как в vfo_gpout)  
+    // clk_usb -> pll_sys/4 = 48 МГц (192/4)    
     clock_configure(clk_usb, 0,  
                     CLOCKS_CLK_USB_CTRL_AUXSRC_VALUE_CLKSRC_PLL_SYS,  
                     DDS_SYS_HZ, DDS_USB_HZ);  
@@ -258,12 +258,25 @@ DdsPlan vfo_dds_find_nearest(uint32_t freq_hz) {
                     uint64_t cand[4] = { fl, fl + 1,  
                                          fl & ~0xFFULL,  
                                          (fl & ~0xFFULL) + 256 };  
-                    for (int c = 0; c < 4; c++) {  
-                        uint64_t dq8 = cand[c];  
-                        if (dq8 < 256 || dq8 > 0xFFFFFFULL) continue;  
-                        if ((dq8 & 0xFFu) && dq8 < 512) continue; // дробь при int<2  
-                        uint64_t fa = pll_out * 256ULL / dq8;  
-                        int64_t err = (int64_t)fa - (int64_t)f;  
+                    // Идеальный делитель 24.8 для этой частоты — нужен  
+                    // для остатка дизера (16 бит, как в vfo_dds_grid)  
+                    double ideal = (double)pll_out * 256.0 / (double)f;  
+                    for (int c = 0; c < 4; c++) {    
+                        uint64_t dq8 = cand[c];    
+                        if (dq8 < 256 || dq8 > 0xFFFFFFULL) continue;    
+                        if ((dq8 & 0xFFu) && dq8 < 512) continue; // дробь при int<2    
+                        // Эффективный делитель с дизером: dq8 + step/65536.  
+                        // Дизер только добавляет (carry -> +1 LSB), поэтому  
+                        // при rem<0 притянуть вниз нельзя — step=0.  
+                        double rem = ideal - (double)dq8;          // -1..+1  
+                        uint32_t st = 0;  
+                        if (rem > 0.0) {  
+                            st = (uint32_t)(rem * 65536.0 + 0.5);  
+                            if (st >= 65536u) st = 65535u;  
+                        }  
+                        double eff = (double)dq8 + (double)st / 65536.0;  
+                        uint64_t fa = (uint64_t)((double)pll_out * 256.0 / eff + 0.5);  
+                        int64_t err = (int64_t)fa - (int64_t)f;    
                         uint64_t aerr = (err < 0) ? (uint64_t)(-err) : (uint64_t)err;  
                         bool clean = ((dq8 & 0xFFu) == 0);  
   
@@ -312,9 +325,12 @@ bool vfo_dds_tune_raw(uint8_t pin, const DdsPllConfig* pll) {
     uint32_t out_hz = 0;  
     if (!dds_set_pll_usb(pll, &out_hz)) return false;  
   
-    dds_pll_out_hz = out_hz;  
-    dds_pin = pin;  
-    dds_carrier_hz = (double)out_hz * 256.0 / (double)pll->gpout_div_q8;  
+    dds_pll_out_hz = out_hz;      
+    dds_pin = pin;      
+    // f_act по div_q8 без дизера: tune_raw не знает целевую частоту,    
+    // шаг дизера придёт позже через vfo_dds_grid. Точное значение    
+    // показывает plan.f_act_hz из find_nearest (там дизер учтён).    
+    dds_carrier_hz = (double)out_hz * 256.0 / (double)pll->gpout_div_q8;    
   
     // clk_gpoutN -> pll_usb, делитель 24.8, enable  
     clock_configure(dds_clk_idx, 0,  
@@ -354,13 +370,20 @@ bool vfo_dds_grid(uint32_t base_hz, double step_hz, uint8_t ntones) {
         if (fl > 0xFFFFFFu) fl = 0xFFFFFFu;  
         if ((fl & 0xFFu) && fl < 512u) fl = 512;   // дробь при int<2 запрещена  
   
-        DdsToneParams* tp = &dds_tones[t];  
-        tp->div_q8 = fl;  
-        // Остаток ниже LSB делителя -> шаг Брезенхэма для дизера (0..255)  
-        double rem = ideal - (double)fl;           // 0..1  
-        tp->dither_step = (uint32_t)(rem * 256.0 + 0.5);  
-        tp->frac = fl & 0xFFu;  
-        tp->f_act_hz = (double)dds_pll_out_hz * 256.0 / (double)fl;  
+        DdsToneParams* tp = &dds_tones[t];    
+        tp->div_q8 = fl;    
+        // Остаток ниже LSB делителя -> шаг Брезенхэма 16 бит (0..65535)    
+        double rem = ideal - (double)fl;           // 0..1    
+        uint32_t st = (uint32_t)(rem * 65536.0 + 0.5);    
+        if (st >= 65536u) {                        // rem~1: перенос в div    
+            tp->div_q8 = fl + 1u;    
+            st = 0;    
+        }    
+        tp->dither_step = st;    
+        tp->frac = tp->div_q8 & 0xFFu;    
+        // Средняя частота с учётом дизера: pll_out/(div + step/65536)      
+        tp->f_act_hz = (double)dds_pll_out_hz * 256.0 /      
+                       ((double)tp->div_q8 + (double)st / 65536.0);       
     }  
     return true;  
 }  
@@ -379,8 +402,8 @@ void vfo_dds_set_tone(uint8_t tone_index) {
   
 // ----------------------------------------------------------------------------  
 // Дизер: одна итерация — вызывать из loop1() на Core 1 каждый цикл.  
-// Σ-Δ первого порядка по Брезенхэму: накопитель err += step; при переполнении  
-// div_q8++ на один такт. Средняя частота = pll_out/(div + step/256).  
+// Σ-Δ первого порядка по Брезенхэму: накопитель err += step; при переполнении    
+// div_q8++ на один такт. Средняя частота = pll_out/(div + step/65536).    
 // ----------------------------------------------------------------------------  
   
 void __not_in_flash_func(vfo_dds_poll)(void) {  
@@ -411,12 +434,12 @@ void __not_in_flash_func(vfo_dds_poll)(void) {
     }  
     poll_cnt++;  
   
-    // Брезенхэм: накопитель 8 бит, переполнение -> +1 LSB делителя    
-    uint32_t old = l_acc & 0xFFu;    
-    l_acc = (l_acc + l_step) & 0xFFu;    
-    uint32_t carry = (l_acc < old) ? 1u : 0u;    
-    
-    *div_reg = l_div_q8 + carry;    
+    // Брезенхэм: накопитель 16 бит, переполнение -> +1 LSB делителя      
+    uint32_t old = l_acc & 0xFFFFu;      
+    l_acc = (l_acc + l_step) & 0xFFFFu;      
+    uint32_t carry = (l_acc < old) ? 1u : 0u;      
+      
+    *div_reg = l_div_q8 + carry;      
 }  
   
 // Ключевание: enable/disable clk_gpout — пин уходит в Z, без глитчей SRC  
