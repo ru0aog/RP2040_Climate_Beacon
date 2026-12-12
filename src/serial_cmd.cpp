@@ -278,7 +278,7 @@ static void cmd_txloop(const char* args) {
   }        
   unsigned long f = 0;    
   sscanf(args, "%lu", &f);    
-  if (f && (f < 8000UL || f > 146000000UL)) {    
+  if (f && (f < 8000UL || f > 256000000UL)) {    
     Serial.println(F("TXLOOP: freq вне 8 кГц..146 МГц (предел JTTY-сетки)"));    
     return;    
   }    
@@ -306,7 +306,7 @@ static void cmd_rttytx(const char* args) {
   }  
   unsigned long f = 0;  
   int n = sscanf(args, "%lu", &f);  
-  if (n != 1 || f < 8000UL || f > 146000000UL) {  
+  if (n != 1 || f < 8000UL || f > 256000000UL) {  
     Serial.println(F("Формат: RTTYTX <freq_hz> [INV] <текст>"));  
     return;  
   }  
@@ -338,7 +338,7 @@ static void cmd_rttyloop(const char* args) {
   }    
   unsigned long f = 0;    
   int n = sscanf(args, "%lu", &f);    
-  if (n != 1 || f < 8000UL || f > 146000000UL) {    
+  if (n != 1 || f < 8000UL || f > 145000000UL) {    
     Serial.println(F("Формат: RTTYLOOP <freq_hz> [INV] <текст>"));    
     return;    
   }    
@@ -371,7 +371,7 @@ static void cmd_rsidtx(const char* args) {
   }  
   unsigned long f = 0; unsigned code = 0;  
   if (sscanf(args, "%lu %u", &f, &code) != 2 ||  
-      f < 8000UL || f > 146000000UL || code > 511) {  
+      f < 8000UL || f > 256000000UL || code > 511) {  
     Serial.println(F("Формат: RSIDTX <freq_hz> <код 0..511>"));  
     return;  
   }  
@@ -652,7 +652,7 @@ static void serial_cmd_exec(char* cmd) {
               while (*a == ' ') a++;    
               unsigned long f = 0;    
               sscanf(a, "%lu", &f);    
-              if (f && (f < 8000UL || f > 146000000UL)) {    
+              if (f && (f < 8000UL || f > 256000000UL)) {    
                 Serial.println(F("TXTEST: freq вне 8 кГц..146 МГц"));    
               } else {    
                 g_tx_freq_override = (uint32_t)f;    
