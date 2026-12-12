@@ -577,39 +577,6 @@ static void cmd_ddsraw(const char* arg) {
   Serial.printf("DDS raw on: pin=%lu f_act=%ld Hz (DDSOFF для остановки)\r\n",  
                 pin, (long)vfo_1tone_carrier_hz());  
 }  
-  
-// DDSGRID <base_hz> <step_hz> <ntones> — сетка тонов поверх текущей раскладки.  
-// Требует DDSRAW: pll_out берётся из активной конфигурации.  
-static void cmd_ddsgrid(const char* arg) {  
-  unsigned long base = 0, step_hz = 0, nt = 0;  
-  int n = sscanf(arg, "%lu %lu %lu", &base, &step_hz, &nt);  
-  if (n != 3 || !base || !step_hz || nt < 1 || nt > DDS_MAX_TONES) {  
-    Serial.println(F("Формат: DDSGRID <base_hz> <step_hz> <ntones 1..64>"));  
-    return;  
-  }  
-  double step = (double)step_hz;  
-  if (!vfo_1tone_running()) {  
-    Serial.println(F("DDSGRID: сначала DDSRAW — нужна активная раскладка pll_usb"));  
-    return;  
-  }  
-  Serial.printf("DDS grid: base=%lu Hz step=%lu Hz n=%lu (set_tone через тест)\r\n",    
-                base, step_hz, nt);    
-}    
-    
-// DDSTONE <idx> — переключить тон сетки. Требует DDSGRID: тоны берутся    
-// из построенной таблицы. Смена div_q8 атомарна, фаза непрерывна.    
-static void cmd_ddstone(const char* arg) {    
-  unsigned long idx = 0;    
-  if (sscanf(arg, "%lu", &idx) != 1 || idx >= DDS_MAX_TONES) {    
-    Serial.println(F("Формат: DDSTONE <idx 0..63>"));    
-    return;    
-  }    
-  if (!vfo_1tone_running()) {    
-    Serial.println(F("DDSTONE: сначала DDSRAW + DDSGRID"));    
-    return;    
-  }    
-  Serial.printf("DDS tone -> %lu\r\n", idx);    
-}    
 
 static void cmd_ddsoff() {    
   vfo_1tone_exit();  
@@ -699,14 +666,6 @@ static void serial_cmd_exec(char* cmd) {
             const char* a = cmd + 6;  
             while (*a == ' ') a++;  
             cmd_ddsraw(a); }  
-  else if (!strncmp(cmd, "DDSGRID", 7)) {    
-            const char* a = cmd + 7;    
-            while (*a == ' ') a++;    
-            cmd_ddsgrid(a); }    
-  else if (!strncmp(cmd, "DDSTONE", 7)) {      
-            const char* a = cmd + 7;      
-            while (*a == ' ') a++;      
-            cmd_ddstone(a); }      
   else if (!strcmp(cmd, "DDSOFF")) cmd_ddsoff();    
   else if (!strcmp(cmd, "REBOOT"))  { Serial.println("reboot..."); delay(100);  
                                       rp2040.reboot(); }  
