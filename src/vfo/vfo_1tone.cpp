@@ -537,22 +537,59 @@ static bool dds_eng_prepare_grid(uint64_t base_mHz, uint64_t step_mHz, uint8_t n
     if (ntones == 0 || ntones > DDS_MAX_TONES) return false;  
     uint32_t base_hz = (uint32_t)(base_mHz / 1000ULL);  
   
-    // Солвер по базовому тону: общий pll_out для всей сетки.  
-    // ВАРИАНТ «по центру сетки» отклонён: метрика выбирала pll_out с  
-    // малым D (~12.7), где один LSB frac = 3.2 кГц >> шага тонов 170 Гц —  
-    // оба тона снапились на один узел div_q8 и слиплись в одну частоту.  
-    // По базовому тону метрика берёт pll_out~600 МГц (D~28-44), тоны  
-    // разводятся по соседним узлам + step.  
-    DdsPlan plan = vfo_1tone_find_nearest(base_hz);  
+    // Minimax по опорным точкам: find_nearest от каждого тона сетки,  
+    // для каждого кандидата pll_out считаем step всех тонов и берём  
+    // pll_out, где ХУДШИЙ step_dist минимален — все тона дизерят  
+    // умеренно вместо одного чистого и одного шумного (step~0.97).  
+    uint64_t xosc = calibrated_xosc_hz();  
+    DdsPlan   plan; memset(&plan, 0, sizeof(plan));  
+    uint64_t  pll_out = 0;  
+    uint32_t  best_worst = 0xFFFFFFFFu;  
+  
+    for (uint8_t a = 0; a < ntones; a++) {  
+        uint32_t anchor_hz = (uint32_t)((base_mHz + step_mHz * a) / 1000ULL);  
+        DdsPlan cand = vfo_1tone_find_nearest(anchor_hz);  
+        if (!cand.valid) continue;  
+  
+        uint64_t c_out = (xosc / cand.pll.refdiv) * cand.pll.fbdiv /  
+                         ((uint64_t)cand.pll.p1 * cand.pll.p2);  
+        if (c_out == 0) continue;  
+  
+        // Худший step_dist по всем тонам при этом pll_out.  
+        // Snap применяем ТО ЖЕ, что в таблице ниже — иначе worst_step  
+        // не соответствует реально записанным step.  
+        uint32_t worst = 0;    
+        bool cand_ok = true;  
+        for (uint8_t i = 0; i < ntones; i++) {    
+            double f_i = (double)(base_mHz + step_mHz * i) / 1000.0;    
+            double ideal = (double)c_out * 256.0 / f_i;    
+            uint64_t dq8 = (uint64_t)ideal;    
+            double rem = ideal - (double)dq8;    
+            uint32_t st = 0;  
+            if (rem >= 1.0 - 1e-9) { dq8 += 1; st = 0; }  
+            else if (rem > 0.0) {  
+                st = (uint32_t)(rem * 4294967296.0 + 0.5);  
+                if (st == 0u) st = 1u;  
+            }  
+            if (st < (1u << 26)) st = 0;  
+            else if (st > (0xFFFFFFFFu - (1u << 26))) { dq8 += 1; st = 0; }  
+            if (dq8 < 256 || dq8 > 0xFFFFFFULL) { cand_ok = false; break; }  
+            if ((dq8 & 0xFFu) && dq8 < 512) { cand_ok = false; break; }  
+            uint32_t dist = (st < (0xFFFFFFFFu - st)) ? st : (0xFFFFFFFFu - st);    
+            if (dist > worst) worst = dist;    
+        }    
+        if (!cand_ok) continue;  
+        if (worst < best_worst) {  
+            best_worst = worst;  
+            plan = cand;  
+            pll_out = c_out;  
+        }  
+    }  
     if (!plan.valid) return false;  
   
-    // pll_out раскладки — пересчитываем от калиброванного XOSC  
-    uint64_t xosc = (uint64_t)calibrated_xosc_hz();  
-    uint64_t pll_out = xosc * plan.pll.fbdiv /  
-                       ((uint64_t)plan.pll.refdiv * plan.pll.p1 * plan.pll.p2);  
-  
-    Serial.printf("[1T] grid: base=%lu Hz pll_out=%lu\n",  
-                  (unsigned long)base_hz, (unsigned long)pll_out);  
+    Serial.printf("[1T] grid: base=%lu Hz pll_out=%lu worst_step=%lu\n",  
+                  (unsigned long)base_hz, (unsigned long)pll_out,  
+                  (unsigned long)best_worst);  
   
     // Для каждого тона — свой div_q8 + step при том же pll_out  
     for (uint8_t i = 0; i < ntones; i++) {  

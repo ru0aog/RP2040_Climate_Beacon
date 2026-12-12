@@ -936,24 +936,103 @@ static double dds_dither_swing_hz(uint8_t tone_index) {
 static bool pdds_eng_init(void) {  
     return true;   // PIO/спинлок лениво поднимаются в prepare_grid  
 }  
-  
-static bool pdds_eng_prepare_grid(uint64_t base_mHz, uint64_t step_mHz, uint8_t ntones) {  
-    uint32_t base_hz = (uint32_t)(base_mHz / 1000ULL);  
-    double step_hz   = (double)step_mHz / 1000.0;  
-    vfo_dds_init(base_hz, step_hz);  
-    Serial.printf("[PDDS] init: base=%lu step=%lu inited=%u clk_sys=%llu\n",  
-                  (unsigned long)base_hz, (unsigned long)step_hz,  
-                  (unsigned)dds_inited,  
-                  (unsigned long long)dds_current_clk_sys_hz);  
-    for (uint8_t i = 0; i < ntones && i < DDS_TONES_COUNT; i++) {  
-        const VfoParameters& t = dds_tones[i];  
-        Serial.printf("[PDDS] tone%u: int=%u frac=%u step=%lu swing=%lu Hz/frac\n",  
-                      i, (unsigned)t.pio_int, (unsigned)t.pio_frac,  
-                      (unsigned long)t.dds_step,  
-                      (unsigned long)dds_dither_swing_hz(i));  
-    }  
-    return dds_inited;  
+
+/* Расстояние dds_step до ближайшего целого (0 или 2^32): 0 = чистый узел,  
+   2^31 = худший случай (максимальный дизер). */  
+static inline uint32_t dds_step_dist(uint32_t st) {  
+    return (st < (0xFFFFFFFFu - st)) ? st : (0xFFFFFFFFu - st);  
 }  
+
+static bool pdds_eng_prepare_grid(uint64_t base_mHz, uint64_t step_mHz, uint8_t ntones) {    
+    if (ntones == 0 || ntones > DDS_TONES_COUNT) return false;    
+    uint32_t base_hz = (uint32_t)(base_mHz / 1000ULL);    
+    double   step_hz = (double)step_mHz / 1000.0;    
+    
+    // Minimax по опорным тонам: автотюн от каждого тона сетки, для каждого    
+    // кандидата clk_sys считаем step всех тонов и берём clk_sys, где    
+    // ХУДШИЙ step_dist минимален — все тона дизерят умеренно, вместо    
+    // одного чистого (step=0) и одного шумного (step~97%).    
+    PllConfig best_pll;    
+    memset(&best_pll, 0, sizeof(best_pll));    
+    uint32_t best_worst = 0xFFFFFFFFu;    
+    
+    for (uint8_t a = 0; a < ntones; a++) {    
+        uint32_t anchor_hz = (uint32_t)((base_mHz + step_mHz * a) / 1000ULL);    
+        PllConfig cand = vfo_dds_find_optimal_pll(anchor_hz, DDS_CLK_SYS_MAX_HZ);    
+    
+        uint32_t worst = 0;    
+        for (uint8_t i = 0; i < ntones; i++) {    
+            uint64_t tone_mhz = base_mHz + step_mHz * i;    
+            VfoParameters tp = dds_calc_params_mhz(cand.clk_sys_hz, tone_mhz);    
+            uint32_t d = dds_step_dist(tp.dds_step);    
+            if (d > worst) worst = d;    
+        }    
+        if (worst < best_worst) {    
+            best_worst = worst;    
+            best_pll   = cand;    
+        }    
+    }    
+    
+    // Применяем выбранный clk_sys: vfo_dds_init сам перезапустит автотюн    
+    // от base_hz — поэтому перестройку делаем здесь вручную, а таблицу    
+    // тонов пересчитываем под best_pll.clk_sys_hz.    
+    bool parked = core_sync_park_core1(0);    
+    if (dds_sm >= 0) {    
+        pio_sm_set_enabled(dds_pio, dds_sm, false);    
+        pio_sm_set_consecutive_pindirs(dds_pio, dds_sm, dds_pin_freq_out, 1, false);    
+    }    
+    dds_inited = false;    
+    dds_active_tone = DDS_TONE_NONE;    
+    dds_xorshift_state = DDS_RAND_SEED_INIT + time_us_32();    
+    if (dds_spin_lock == nullptr) {    
+        int lock_id = spin_lock_claim_unused(true);    
+        dds_spin_lock = spin_lock_init(lock_id);    
+    }    
+    
+    uint32_t vsel = best_pll.vsel;    
+    if (vsel == 0 || vsel < (uint32_t)VREG_VOLTAGE_1_10)    
+        vsel = (uint32_t)dds_vsel_for(best_pll.clk_sys_hz);    
+    dds_set_clk_sys(best_pll, vsel);    
+    
+    // PIO SM — как в vfo_dds_init    
+    if (!dds_pio_loaded) {    
+        int off = pio_add_program(dds_pio, &dds_pio_square_program);    
+        if (off < 0) { if (parked) core_sync_unpark_core1(); return false; }    
+        dds_pio_offset = (unsigned int)off;    
+        dds_pio_loaded = true;    
+    }    
+    if (dds_sm < 0) dds_sm = pio_claim_unused_sm(dds_pio, true);    
+    pio_sm_config c = pio_get_default_sm_config();    
+    sm_config_set_wrap(&c, dds_pio_offset + 0, dds_pio_offset + 1);    
+    sm_config_set_set_pins(&c, dds_pin_freq_out, 1);    
+    pio_gpio_init(dds_pio, dds_pin_freq_out);    
+    pio_sm_set_consecutive_pindirs(dds_pio, dds_sm, dds_pin_freq_out, 1, true);    
+    pio_sm_init(dds_pio, dds_sm, dds_pio_offset, &c);    
+    pio_sm_set_enabled(dds_pio, dds_sm, true);    
+    
+    dds_base_mhz = base_mHz;    
+    dds_step_mhz = step_mHz;    
+    dds_current_freq_hz = base_hz;    
+    dds_rebuild_tone_table(dds_base_mhz, dds_step_mhz);    
+    vfo_dds_set_tone_instant(0);    
+    vfo_dds_dither_reset();    
+    dds_tone_changed = true;    
+    dds_inited = true;    
+    if (parked) core_sync_unpark_core1();    
+    
+    Serial.printf("[PDDS] init: base=%lu step=%lu clk_sys=%llu worst_step=%lu\n",    
+                  (unsigned long)base_hz, (unsigned long)step_hz,    
+                  (unsigned long long)dds_current_clk_sys_hz,    
+                  (unsigned long)best_worst);    
+    for (uint8_t i = 0; i < ntones; i++) {    
+        const VfoParameters& t = dds_tones[i];    
+        Serial.printf("[PDDS] tone%u: int=%u frac=%u step=%lu swing=%lu Hz/frac\n",    
+                      i, (unsigned)t.pio_int, (unsigned)t.pio_frac,    
+                      (unsigned long)t.dds_step,    
+                      (unsigned long)dds_dither_swing_hz(i));    
+    }    
+    return dds_inited;    
+}    
   
 static bool pdds_eng_start(void) {  
     vfo_dds_operation_set(true);    // пин на выход — несущая/тон0  
