@@ -27,7 +27,7 @@
  *     (целый div=1 допустим).  
  *  
  *  Команды: DDSINIT, DDSNEAR <f>, DDSRAW <pin> <rd> <fb> <p1> <p2> <div_q8>,  
- *           DDSOFF; сетка тонов — через DDSGRID <pin> <base> <step> <n>.  
+ *           DDSOFF; сетка тонов — через DDSGRID <base> <step> <n>.    
  * ============================================================================  
  */  
 #pragma once  
@@ -75,13 +75,12 @@ struct DdsPlan {
 #define DDS_MAX_TONES   64  
 #define DDS_TONE_NONE  255  
   
-struct DdsToneParams {  
-    uint32_t div_q8;            // делитель GPOUT для тона (базовое значение)  
-    uint32_t div_q8_alt;        // соседнее значение для дизера (div_q8+1)  
-    uint32_t dither_num;        // числитель Брезенхэма: доля alt-значения  
-    uint32_t dither_den;        // знаменатель (масштаб накопителя)  
-    uint32_t target_freq_chz;   // целевая частота, сантимгерцы (диагностика)  
-};  
+struct DdsToneParams {    
+    uint32_t div_q8;        // делитель GPOUT для тона (базовое значение)    
+    uint32_t dither_step;   // шаг накопителя Брезенхэма (остаток ниже LSB)    
+    uint32_t frac;          // дробная часть делителя, 0..255 (диагностика)    
+    uint32_t f_act_hz;      // фактическая частота тона, Гц    
+};    
   
 /* --------------------------------- API ------------------------------------ */  
   
@@ -101,8 +100,7 @@ bool     vfo_dds_tune_raw(uint8_t pin, const DdsPllConfig* pll);
 /* Построить сетку тонов: f(tone)=base_hz+tone*step_hz, tone=0..ntones-1.  
    Автотюн подбирает pll_out под всю сетку; для каждого тона считает  
    div_q8 и параметры дизера. Требует vfo_dds_enter(). */  
-bool     vfo_dds_grid(uint8_t pin, uint32_t base_hz, double step_hz,  
-                      uint8_t ntones);  
+bool     vfo_dds_grid(uint32_t base_hz, double step_hz, uint8_t ntones);    
   
 /* Выбор тона мгновенно, фазово-непрерывно (атомарная смена div_q8). */  
 void     vfo_dds_set_tone(uint8_t tone_index);  
@@ -116,9 +114,10 @@ void     vfo_dds_exit(void);
   
 /* Одна итерация дизера — вызывать из loop1() на Core 1 каждый цикл. */  
 void     vfo_dds_poll(void);  
-  
+
+void vfo_dds_release(void);   // gpout off + running=false, разгон сохраняется
+
 /* Диагностика */  
-double   vfo_dds_carrier_hz(void);  
-double   vfo_dds_tone_hz(uint8_t tone_index);  
+double   vfo_dds_carrier_hz(void);    
 bool     vfo_dds_running(void);  
 bool     vfo_dds_inited(void);

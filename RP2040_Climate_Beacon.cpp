@@ -37,7 +37,8 @@
 #include "src/vfo/vfo_vhf.h"
 #include "src/vfo/vhf_cw.h"
 #include "src/vfo/tonegen.h"      // tg_poll — итерация DDS-дизера на Core 1   
-#include "hardware/watchdog.h"   // watchdog_hw->scratch — маркер OCTEST    
+#include "src/vfo/vfo_dds.h"      // vfo_dds_poll — дизер GPOUT на Core 1
+#include "hardware/watchdog.h"    // watchdog_hw->scratch — маркер OCTEST    
 
 extern bool report_generate_save(uint32_t t0, uint32_t t1, int16_t thr, bool auto_rpt);    
 // ----------------------------------------------------------------------------  
@@ -423,9 +424,10 @@ void loop() {
 // ============================================================================    
 void setup1() {}
 
-void loop1()  {    
-  core_sync_core1_poll();   // парковка Flash-операций — первой    
-  tg_poll();                // одна итерация DDS-дизера (no-op, если !tg_running)  
-  // Если ни один дизер не активен — спим здесь один раз вместо двух.  
-  if (!vfo_vhf_running()) sleep_ms(1);   // tg_poll уже поспит сам при tg_running==false  
+void loop1()  {      
+  core_sync_core1_poll();   // парковка Flash-операций — первой      
+  tg_poll();                // одна итерация DDS-дизера (no-op, если !tg_running)    
+  vfo_dds_poll();           // дизер clk_gpout.div (no-op, если !dds_running)  
+  // Если ни один дизер не активен — спим здесь один раз вместо двух.    
+  if (!vfo_vhf_running() && !vfo_dds_running()) sleep_ms(1);  
 }  

@@ -458,6 +458,12 @@ void vfo_dds_exit(void) {
     vreg_set_voltage(VREG_VOLTAGE_DEFAULT);  
   
     dds_inited = false;  
+}
+
+void vfo_dds_release(void) {  
+    if (!dds_running) return;  
+    hw_clear_bits(&clocks_hw->clk[dds_clk_idx].ctrl, CLOCKS_CLK_GPCTRL_ENABLE_BITS);  
+    dds_running = false;  
 }  
   
 double vfo_dds_carrier_hz(void) { return dds_carrier_hz; }  
