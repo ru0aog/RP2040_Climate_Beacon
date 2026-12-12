@@ -95,7 +95,7 @@ static PIO          dds_pio = pio0;
 static int          dds_sm  = -1;   // -1 = не захвачен    
 static unsigned int dds_pio_offset = 0;  
 static bool         dds_pio_loaded = false;  
-int                 dds_pin_freq_out = 21;  // пин меандра (GP21 по умолчанию)  
+int                 dds_pin_freq_out = 19;  // пин меандра PIO-DDS (GP19, отдельно от GP21/clk_gpout)  
   
 // Таблица тонов в RAM (горячий доступ из poll)  
 VfoParameters __attribute__((section(".time_critical.vfo_tones")))    
@@ -268,8 +268,8 @@ static void __not_in_flash_func(dds_set_clk_sys)(const PllConfig& cfg_in,
             CLOCKS_CLK_PERI_CTRL_AUXSRC_VALUE_CLK_SYS,    
             (uint32_t)dds_pll_nominal.clk_sys_hz,    
             (uint32_t)dds_pll_nominal.clk_sys_hz);    
-        dds_current_clk_sys_hz = (uint32_t)dds_pll_nominal.clk_sys_hz;    
-        return;    
+        dds_current_clk_sys_hz = dds_pll_nominal.clk_sys_hz;      
+        return;      
     }  
   
     if (!is_overclocking) {    
@@ -282,8 +282,8 @@ static void __not_in_flash_func(dds_set_clk_sys)(const PllConfig& cfg_in,
         CLOCKS_CLK_PERI_CTRL_AUXSRC_VALUE_CLK_SYS,    
         target_clk_hz, target_clk_hz);    
     
-    dds_current_clk_sys_hz = (uint32_t)cfg.clk_sys_hz;    
-}    
+    dds_current_clk_sys_hz = cfg.clk_sys_hz;      
+}      
   
 // ----------------------------------------------------------------------------  
 // Xorshift32  
@@ -813,8 +813,9 @@ void __not_in_flash_func(vfo_dds_set_tone_instant)(uint8_t tone_index) {
   
     // Глубина FRAC-дизера по величине делителя (как в референсе)  
     if (dds_narrowband_mode) {    
-        dds_frac_dither_mask = 0x00u;   // узкая полоса: чистые линии    
-        dds_step = 0;                   // и MASH не крутим — статичный делитель 
+        dds_frac_dither_mask = 0x00u;   // узкая полоса: без frac-дизера,  
+                                        // но MASH (dds_step) работает — он и даёт  
+                                        // разрешение в доли Гц для FSK  
     } else if (dds_target_pio_int >= 38) {  
         dds_frac_dither_mask = 0x03u;   // ±3 (НЧ)  
     } else if (dds_target_pio_int >= 19) {  
@@ -913,7 +914,7 @@ void vfo_dds_clk_boost_exit(void) {
 // Диагностика  
 // ----------------------------------------------------------------------------  
 uint32_t vfo_dds_current_freq_hz(void) { return dds_current_freq_hz; }    
-uint32_t vfo_dds_clk_sys_hz(void)      { return dds_current_clk_sys_hz; }    
+uint64_t vfo_dds_clk_sys_hz(void)      { return dds_current_clk_sys_hz; }      
 bool     vfo_dds_running(void)         { return dds_running; }    
 bool     vfo_dds_inited(void)          { return dds_inited; }    
   
