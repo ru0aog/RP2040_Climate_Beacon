@@ -91,13 +91,12 @@ double calibrated_xosc_hz(void);
   
 /* Сухой поиск оптимальной раскладки pll_sys под целевую частоту.  
    max_clk_limit = 0 — авто (эффективный потолок). ВЧ не включается. */  
-PllConfig vfo_dds_find_optimal_pll(uint32_t target_frequency_hz,    
-                                   uint64_t max_clk_limit = 0);    
+PllConfig vfo_dds_find_optimal_pll(unsigned long target_freq_hz, unsigned long long max_clk_limit);  
   
 /* Инициализация генератора: автотюн pll_sys под base_freq_hz, построение  
    таблицы тонов dds_tones[] с шагом step_hz, запуск PIO SM на DDS_OUTPUT_PIN.  
    Вызывать при входе в TX (аналог vfo_hardware_init из референса). */  
-void vfo_dds_init(uint32_t base_freq_hz, double step_hz);  
+void vfo_dds_init(unsigned long base_freq_hz, double step_hz);  
   
 /* Мгновенная смена тона: атомарная запись pio_int/pio_frac/dds_step,  
    фаза непрерывна, накопители MASH не сбрасываются. */  

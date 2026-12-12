@@ -576,10 +576,9 @@ static uint64_t dds_pll_metric(uint64_t clk_sys_hz, uint64_t target_mhz,
 // ----------------------------------------------------------------------------  
 // Автотюн: матричный скан refdiv × fbdiv × (p1,p2) с метрикой спуров  
 // ----------------------------------------------------------------------------  
-PllConfig vfo_dds_find_optimal_pll(unsigned int target_frequency_hz,  
-                                     uint64_t max_clk_limit) {  
+PllConfig vfo_dds_find_optimal_pll(unsigned long target_freq_hz, unsigned long long max_clk_limit) {  
     uint64_t crystal_hz = (uint64_t)calibrated_xosc_hz();  
-    uint64_t target_mhz = (uint64_t)target_frequency_hz * 1000ULL; // мГц  
+    uint64_t target_mhz = (uint64_t)target_freq_hz * 1000ULL; // мГц  
   
     uint64_t clk_limit = (max_clk_limit == 0) ? DDS_CLK_SYS_MAX_HZ  
                                               : max_clk_limit;  
@@ -728,7 +727,7 @@ static void dds_rebuild_tone_table(uint64_t base_mhz, uint64_t step_mhz) {
 // Инициализация: автотюн pll_sys + PIO SM + таблица тонов  
 // base_freq_hz — несущая/базовый тон, step_hz — шаг сетки  
 // ----------------------------------------------------------------------------  
-void vfo_dds_init(unsigned int base_freq_hz, double step_hz) {    
+void vfo_dds_init(unsigned long base_freq_hz, double step_hz) {  
     dds_inited = false;                       // на время перестройки    
     // Паркуем Core 1    
     bool parked = core_sync_park_core1(0);    
