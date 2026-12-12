@@ -319,9 +319,9 @@ void __not_in_flash_func(vfo_dds_poll)(void) {
     }  
   
     // Разряженный опрос флага обмена (раз в 64 итерации)  
-    if ((poll_cnt & ((1u << 6) - 1u)) == 0u) {  
-        if (__builtin_expect(dds_tone_changed, 0)) {  
-            uint32_t save = spin_lock_blocking(dds_spin_lock);  
+    if ((poll_cnt & ((1u << 6) - 1u)) == 0u) {    
+        if (__builtin_expect(dds_tone_changed && dds_spin_lock != nullptr, 0)) {    
+            uint32_t save = spin_lock_blocking(dds_spin_lock);    
             l_step  = (int32_t)dds_step;  
             l_int   = (int32_t)dds_target_pio_int;  
             l_frac  = (int32_t)dds_target_pio_frac;  
