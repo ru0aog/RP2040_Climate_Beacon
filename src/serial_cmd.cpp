@@ -1,41 +1,6 @@
 // ============================================================================  
 // serial_cmd.cpp — командный интерфейс по USB CDC  
 // Команды (регистр не важен, Enter = '\n' или '\r'):  
-//   HELP          — список команд  
-//   STATS         — состояние автомата, RTC, VFO, датчиков, паспорт OCTEST
-//   SCAN          — принудительный I2C-скан (board_init BI_FULL_SCAN)  
-//   DEVICES       — дамп DEVICES.TBL    
-//   DEVTABLE      — таблица устройств (слоты, пины, адреса)
-//   FMAP          — карта Flash: firmware/free/log/store (RLE по секторам)
-//   FMTEST        — диагностика RAM-диска и MSC (главное для текущей отладки)  
-//   FMTABLE       — таблица файлов (кластеры, размеры)  
-//   LOGDUMP       — содержимое LOG.TXT в порт  
-//   CLIMATE       — статистика climate (min/max/avg, число замеров)  
-//   CAL           — запуск DDS_CAL (разгон + паспорт)  
-//   EXTREME       — запуск EXTREME-калибровки (только вручную!)  
-//   TXTEST        — одна тестовая JTTY-передача вне расписания  
-//   REBOOT        — перезагрузка  
-//   WIPEDEV       — стереть DEVICES.TBL (следующий старт = первый)    
-//   SETTIME       — установка RTC: SETTIME YYYY-MM-DD HH:MM:SS DOW      
-//   TIME          — текущее время RTC
-//   CARRIER       — несущая: CARRIER <clk 0..2> <freq_hz> | CARRIER OFF  
-//   VHFTUNE       — сухой расчёт УКВ-несущей: VHFTUNE <freq_hz> (30..150 МГц)    
-//   VHFNEAR       — исчерпывающий поиск ближайшей частоты: VHFNEAR <freq_hz> (144-146 МГц)  
-//   VHFRAW        — ручная раскладка: VHFRAW <refdiv> <fbdiv> <p1> <p2> <div_q8> <pio_int> <pio_frac>
-//   GPINIT        — пересадка clk_usb/adc/rtc на pll_sys=144 МГц (один раз)  
-//   GPNEAR        — ближайшая частота GPOUT: GPNEAR <freq_hz>  
-//   GPRAW         — ручная раскладка: GPRAW <pin> <refdiv> <fbdiv> <p1> <p2> <div_q8>  
-//   GPOFF         — стоп и возврат клоков к boot-конфигурации    
-//   DDSINIT       — вход в режим передачи: pll_sys=384 МГц, pll_usb свободен    
-//   DDSNEAR       — ближайшая частота: DDSNEAR <freq_hz>    
-//   DDSRAW        — ручная раскладка: DDSRAW <pin> <refdiv> <fbdiv> <p1> <p2> <div_q8>    
-//   DDSGRID       — сетка тонов: DDSGRID <base_hz> <step_hz> <ntones>    
-//   DDSOFF        — выход: pll_sys=133 МГц, vsel -> дефолт    
-//   TXLOOP        — непрерывная JTTY-посылка до TXSTOP  
-//   RTTYTX        — RTTY-45 посылка: RTTYTX <freq_hz> [INV] <текст>
-//   RTTYLOOP      — RTTY-45 по кольцу: RTTYLOOP <freq_hz> [INV] <текст>
-//   RSIDTX        — RSID-маркер: RSIDTX <freq_hz> <код>  
-//   TXSTOP        — остановить передачу  
 // ============================================================================  
   
 #include "serial_cmd.h"
@@ -54,10 +19,7 @@
 #include "modes/mode_iface.h"      // MODE_RTTY/MODE_RSID  
 #include "vfo/vfo.h"  
 #include "vfo/si5351_driver.h"
-#include "vfo/vfo_vhf.h"        // vfo_vhf_calc — сухой расчёт УКВ-несущей
-#include "vfo/vhf_cw.h"         // циклическая CW-посылка на УКВ
 #include "scheduler.h"          // TaskItem, scheduler_tasks, MAX_SCHEDULE_TASKS
-#include "vfo/vfo_gpout.h"      // УКВ-несущая через PLL_USB + CLOCK_GPOUT
 #include "vfo/vfo_dds.h"        // DDS-тонгенератор на PLL_USB + CLOCK_GPOUT
 #include <hardware/flash.h>    
 #include <pico/platform.h>   // XIP_BASE   
@@ -86,7 +48,7 @@ static char    s_line[96];
 static uint8_t s_len = 0;  
   
 // ----------------------------------------------------------------------------  
-// Команды  
+// Команды   (регистр не важен, Enter = '\n' или '\r')
 // ----------------------------------------------------------------------------  
 static void cmd_help() {
   Serial.println(F("--- Команды ---"));
@@ -99,20 +61,11 @@ static void cmd_help() {
   Serial.println(F("SETTIME YYYY-MM-DD HH:MM:SS DOW — установка RTC (1=Пн..7=Вс)"));
   Serial.println(F("TIME — текущее время RTC"));
   Serial.println(F("CARRIER <clk> <freq_hz> | CARRIER OFF — тестовая несущая"));  
-  Serial.println(F("VHFTUNE <freq_hz> — сухой расчёт УКВ-несущей 30..150 МГц"));      
-  Serial.println(F("VHFNEAR <freq_hz> — ближайшая достижимая частота 144-146 МГц (сухой расчёт)"));      
-  Serial.println(F("VHFRAW <refdiv> <fbdiv> <p1> <p2> <div_q8> <pio_int> <pio_frac> — ручная раскладка + запуск"));      
-  Serial.println(F("VHFON <freq_hz> — несущая на pin_freq_out, VHFOFF — стоп"));      
-  Serial.println(F("VHFCW <freq_hz> <wpm> <period_s> <текст> — циклическая CW, VHFCW OFF — стоп"));        
-  Serial.println(F("GPINIT — пересадка clk_usb/adc/rtc на pll_sys=144 МГц, освобождение pll_usb"));        
-  Serial.println(F("GPNEAR <freq_hz> — ближайшая частота GPOUT (сухой расчёт)"));        
-  Serial.println(F("GPRAW <pin> <refdiv> <fbdiv> <p1> <p2> <div_q8> — ручная раскладка + запуск"));        
-  Serial.println(F("GPOFF — стоп, возврат pll_usb/clk-доменов к boot-конфигурации"));          
-  Serial.println(F("DDSINIT — вход в TX-режим: pll_sys=384 MHz, pll_usb free"));          
+  Serial.println(F("DDSINIT — вход в TX-режим: pll_sys=192 MHz, pll_usb free"));          
   Serial.println(F("DDSNEAR <freq_hz> — ближайшая частота DDS (сухой расчёт)"));          
   Serial.println(F("DDSRAW <pin> <refdiv> <fbdiv> <p1> <p2> <div_q8> — раскладка + запуск"));          
   Serial.println(F("DDSGRID <base_hz> <step_hz> <ntones> — сетка тонов (после DDSRAW)"));          
-  Serial.println(F("DDSOFF — выход: pll_sys=133 MHz, vsel -> дефолт"));           
+  Serial.println(F("DDSOFF — стоп: gpout off, pll_usb -> 48 MHz"));
   Serial.println(F("TXLOOP [freq_hz] — непрерывная JTTY-посылка, TXSTOP — стоп"));    
   Serial.println(F("RTTYTX <freq_hz> [INV] <текст> — RTTY-45 посылка"));    
   Serial.println(F("RTTYLOOP <freq_hz> [INV] <текст> — RTTY-45 по кольцу до TXSTOP"));
@@ -534,269 +487,6 @@ static void cmd_rptlist() {
 
 static void cmd_logtest(const char* arg);   // определена ниже   
   
-// VHFTUNE <freq_hz> — сухой расчёт УКВ-несущей (30..150 МГц, CW).  
-// Только математика: clk_sys/pio_int/frac/step/err — ВЧ не включается.  
-// Пример: VHFTUNE 144500000  
-static void cmd_vhftune(const char* arg) {  
-  unsigned long f = 0;  
-  if (sscanf(arg, "%lu", &f) != 1 ||  
-      f < VHF_FREQ_MIN_HZ || f > VHF_FREQ_MAX_HZ) {  
-    Serial.printf("Формат: VHFTUNE <freq_hz %lu..%lu>\r\n",  
-                  (unsigned long)VHF_FREQ_MIN_HZ,  
-                  (unsigned long)VHF_FREQ_MAX_HZ);  
-    return;  
-  }  
-  VhfPlan p = vfo_vhf_calc((uint32_t)f);  
-  if (!p.valid) {  
-    Serial.println(F("VHFTUNE: нет решения (clk_sys вне диапазона)"));  
-    return;  
-  }  
-  Serial.printf("f=%lu Hz -> clk_sys=%lu Hz (fbdiv=%lu p1=%lu p2=%lu vsel=%lu oc=%lu)\r\n",  
-                f,  
-                (unsigned long)p.pll.clk_sys_hz,  
-                (unsigned long)p.pll.fbdiv,  
-                (unsigned long)p.pll.p1,  
-                (unsigned long)p.pll.p2,  
-                (unsigned long)p.pll.vsel,  
-                (unsigned long)p.pll.is_oc);  
-  Serial.printf("  pio_int=%lu frac=%lu dds_step=0x%08lX metric=%lu %s\r\n",  
-                (unsigned long)p.tone.pio_int,  
-                (unsigned long)p.tone.pio_frac,  
-                (unsigned long)p.tone.dds_step,  
-                (unsigned long)p.pll.metric,  
-                p.clean ? "CLEAN" : "dither");  
-  // фактическая частота после квантования делителя  
-  Serial.printf("  snap=%lu Hz err=%+ld Hz%s\r\n",      
-                (unsigned long)p.snap_hz,      
-                (long)p.err_mhz,      
-                (p.snap_hz != f) ? "  <- притяжка" : "");        
-}    
-    
-// VHFON <freq_hz> — реальная несущая на pin_freq_out (30..150 МГц, CW).    
-// Включает boost clk_sys + PIO; несущая сразу ВКЛ (key=true).    
-// VHFOFF — погасить и вернуть clk_sys на номинал.    
-// Пример: VHFON 144500000    
-static void cmd_vhfon(const char* arg) {    
-  unsigned long f = 0;    
-  if (sscanf(arg, "%lu", &f) != 1 ||    
-      f < VHF_FREQ_MIN_HZ || f > VHF_FREQ_MAX_HZ) {    
-    Serial.printf("Формат: VHFON <freq_hz %lu..%lu>\r\n",    
-                  (unsigned long)VHF_FREQ_MIN_HZ,    
-                  (unsigned long)VHF_FREQ_MAX_HZ);    
-    return;    
-  }    
-  if (vfo_vhf_running()) {    
-    Serial.println(F("VHFON: уже работает — сначала VHFOFF"));    
-    return;    
-  }    
-  if (!vfo_vhf_tune(hw_cfg.pin_freq_out, (uint32_t)f)) {    
-    Serial.println(F("VHFON: нет решения (clk_sys вне диапазона)"));    
-    return;    
-  }    
-  vfo_vhf_key(true);   // пин излучает    
-  Serial.printf("VHF on: pin=%u f=%lu Hz f_act=%ld Hz (VHFOFF для остановки)\r\n",    
-                (unsigned)hw_cfg.pin_freq_out, f,    
-                (long)vfo_vhf_carrier_hz());    
-}    
-    
-static void cmd_vhfoff() {      
-  vfo_vhf_off();      
-  Serial.println(F("VHF off: clk_sys -> номинал"));      
-}      
-      
-// VHFCW <freq_hz> <wpm> <period_s> <текст> — циклическая CW-посылка.      
-// VHFCW OFF — стоп и clk_sys на номинал.      
-// Пример: VHFCW 144500000 15 10 RU0AOG TEST      
-static void cmd_vhfcw(const char* arg) {      
-  if (!strncasecmp(arg, "OFF", 3)) {      
-    vhf_cw_stop();      
-    Serial.println(F("VHFCW off"));      
-    return;      
-  }      
-  unsigned long f = 0; unsigned wpm = 0, period = 0;      
-  int n = sscanf(arg, "%lu %u %u", &f, &wpm, &period);      
-  if (n != 3 || f < VHF_FREQ_MIN_HZ || f > VHF_FREQ_MAX_HZ ||      
-      wpm < 5 || wpm > 60 || period < 2 || period > 3600) {      
-    Serial.println(F("Формат: VHFCW <freq_hz> <wpm 5..60> <period_s 2..3600> <текст> | VHFCW OFF"));      
-    return;      
-  }      
-  // текст — после третьего числа      
-  for (uint8_t i = 0; i < 3 && *arg; i++) {      
-    while (*arg && *arg != ' ') arg++;      
-    while (*arg == ' ') arg++;      
-  }      
-  if (!*arg) {      
-    Serial.println(F("VHFCW: пустой текст"));      
-    return;      
-  }      
-  if (vhf_cw_active()) {      
-    Serial.println(F("VHFCW: уже работает — сначала VHFCW OFF"));      
-    return;      
-  }      
-  if (!vhf_cw_start(hw_cfg.pin_freq_out, (uint32_t)f, arg,      
-                    (uint8_t)wpm, (uint16_t)period)) {      
-    Serial.println(F("VHFCW: нет решения (clk_sys вне диапазона)"));      
-    return;      
-  }      
-  Serial.printf("VHFCW on: pin=%u f=%lu Hz %u wpm period=%u s text='%s'\r\n",      
-                (unsigned)hw_cfg.pin_freq_out, f, wpm, period, arg);      
-}
-
-// VHFNEAR <freq_hz> — исчерпывающий поиск ближайшей достижимой частоты.  
-// Сухой расчёт: ВЧ не включается. Вывод — строкой, готовой для VHFRAW.  
-// Пример: VHFNEAR 144500000  
-static void cmd_vhfnear(const char* arg) {  
-  unsigned long f = 0;  
-  if (sscanf(arg, "%lu", &f) != 1 || f < 144000000UL || f > 146000000UL) {  
-    Serial.println(F("Формат: VHFNEAR <freq_hz 144000000..146000000>"));  
-    return;  
-  }  
-  VhfPlan p = vfo_vhf_find_nearest((uint32_t)f, vhf_effective_clk_max());  
-  if (!p.valid) {  
-    Serial.println(F("VHFNEAR: нет решения"));  
-    return;  
-  }  
-  Serial.printf("f=%lu -> pll_out: refdiv=%lu fbdiv=%lu p1=%lu p2=%lu\r\n",  
-                f,  
-                (unsigned long)p.pll.refdiv,  
-                (unsigned long)p.pll.fbdiv,  
-                (unsigned long)p.pll.p1,  
-                (unsigned long)p.pll.p2);  
-  Serial.printf("  div_q8=%lu clk_eff=%lu Hz pio=%lu+%lu/256\r\n",  
-                (unsigned long)p.pll.clk_sys_div_q8,  
-                (unsigned long)p.pll.clk_sys_hz,  
-                (unsigned long)p.tone.pio_int,  
-                (unsigned long)p.tone.pio_frac);  
-  Serial.printf("  f_act=%lu Hz err=%+ld Hz %s\r\n",  
-                (unsigned long)lrint(p.tone.actual_hz),  
-                (long)p.err_mhz,  
-                p.clean ? "CLEAN" : "");  
-  // Строка для copy-paste в VHFRAW  
-  Serial.printf("  VHFRAW %lu %lu %lu %lu %lu %lu %lu\r\n",  
-                (unsigned long)p.pll.refdiv,  
-                (unsigned long)p.pll.fbdiv,  
-                (unsigned long)p.pll.p1,  
-                (unsigned long)p.pll.p2,  
-                (unsigned long)p.pll.clk_sys_div_q8,  
-                (unsigned long)p.tone.pio_int,  
-                (unsigned long)p.tone.pio_frac);  
-}  
-  
-// VHFRAW <refdiv> <fbdiv> <p1> <p2> <div_q8> <pio_int> <pio_frac> —  
-// ручная раскладка всех ступеней + запуск генерации. Параметры применяются  
-// как есть, без пересчёта — воспроизводит результат VHFNEAR.  
-// Пример: VHFRAW 1 100 6 2 256 1 0  
-static void cmd_vhfraw(const char* arg) {  
-  unsigned long rd = 0, fb = 0, p1 = 0, p2 = 0, dq8 = 0, pi = 0, pf = 0;  
-  if (sscanf(arg, "%lu %lu %lu %lu %lu %lu %lu",  
-             &rd, &fb, &p1, &p2, &dq8, &pi, &pf) != 7) {  
-    Serial.println(F("Формат: VHFRAW <refdiv> <fbdiv> <p1> <p2> <div_q8> <pio_int> <pio_frac>"));  
-    return;  
-  }  
-  if (vfo_vhf_running()) {  
-    Serial.println(F("VHFRAW: уже работает — сначала VHFOFF"));  
-    return;  
-  }  
-  VhfPllConfig pll; memset(&pll, 0, sizeof(pll));  
-  pll.refdiv = rd; pll.fbdiv = fb; pll.p1 = p1; pll.p2 = p2;  
-  pll.clk_sys_div_q8 = dq8;  
-  VhfToneParams tone; memset(&tone, 0, sizeof(tone));  
-  tone.pio_int = pi; tone.pio_frac = pf;  
-  if (!vfo_vhf_tune_raw(hw_cfg.pin_freq_out, &pll, &tone)) {  
-    Serial.println(F("VHFRAW: параметры вне допустимых диапазонов"));  
-    return;  
-  }  
-  vfo_vhf_key(true);  
-  Serial.printf("VHF raw on: pin=%u f_act=%ld Hz (VHFOFF для остановки)\r\n",  
-                (unsigned)hw_cfg.pin_freq_out,  
-                (long)vfo_vhf_carrier_hz());  
-}  
-
-// GPINIT — одноразовая пересадка: pll_sys=144 МГц, clk_usb/adc/rtc на pll_sys,  
-// pll_usb освобождается под ВЧ-генератор. Без разгона ядра.  
-static void cmd_gpinit() {  
-  if (vfo_gp_running()) {  
-    Serial.println(F("GPINIT: GPOUT уже работает — сначала GPOFF"));  
-    return;  
-  }  
-  if (!vfo_gp_init()) {  
-    Serial.println(F("GPINIT: ошибка пересадки клоков"));  
-    return;  
-  }  
-  Serial.println(F("GP init: pll_sys=144 MHz, clk_usb/adc/rtc <- pll_sys, pll_usb free"));  
-}  
-  
-// GPNEAR <freq_hz> — поиск ближайшей достижимой частоты на GPOUT.  
-// Сухой расчёт: ВЧ не включается. Вывод — строкой, готовой для GPRAW.  
-static void cmd_gpnear(const char* arg) {  
-  unsigned long f = 0;  
-  if (sscanf(arg, "%lu", &f) != 1 || f < 30000000UL || f > 150000000UL) {  
-    Serial.println(F("Формат: GPNEAR <freq_hz 30000000..150000000>"));  
-    return;  
-  }  
-  GpPlan p = vfo_gp_find_nearest((uint32_t)f);  
-  if (!p.valid) {  
-    Serial.println(F("GPNEAR: нет решения"));  
-    return;  
-  }  
-    // VCO считаем из pll: vco = xosc * fbdiv / refdiv  
-    uint32_t xosc = vhf_calibrated_xosc_hz();  
-    uint32_t vco_hz = (uint32_t)((uint64_t)xosc * p.pll.fbdiv /  
-                                 (p.pll.refdiv ? p.pll.refdiv : 1));  
-    Serial.printf("f=%lu -> pll_usb: refdiv=%lu fbdiv=%lu p1=%lu p2=%lu VCO=%lu MHz\r\n",  
-                  f,  
-                  (unsigned long)p.pll.refdiv,  
-                  (unsigned long)p.pll.fbdiv,  
-                  (unsigned long)p.pll.p1,  
-                  (unsigned long)p.pll.p2,  
-                  (unsigned long)(vco_hz / 1000000UL));  
-    Serial.printf("  gpout_div=%lu.%02lu f_act=%lu Hz err=%+ld Hz %s\r\n",    
-                  (unsigned long)(p.pll.gpout_div_q8 >> 8),    
-                  (unsigned long)((p.pll.gpout_div_q8 & 0xFF) * 100 / 256),    
-                  (unsigned long)p.f_act_hz,    
-                  (long)p.err_hz,    
-                  p.clean ? "CLEAN" : "");    
-    Serial.printf("  GPRAW %u %lu %lu %lu %lu %lu\r\n",    
-                  21u,                                  // GP21 = GPOUT0; смените при другом пине    
-                  (unsigned long)p.pll.refdiv,    
-                  (unsigned long)p.pll.fbdiv,    
-                  (unsigned long)p.pll.p1,    
-                  (unsigned long)p.pll.p2,    
-                  (unsigned long)p.pll.gpout_div_q8);    
-}  
-  
-// GPRAW <pin> <refdiv> <fbdiv> <p1> <p2> <div_q8> — ручная раскладка + запуск.  
-// pin: 21/23/24/25 (GPOUT0..3). div_q8: 24.8, 256 = ÷1.  
-static void cmd_gpraw(const char* arg) {  
-  unsigned long pin = 0, rd = 0, fb = 0, p1 = 0, p2 = 0, dq8 = 0;  
-  if (sscanf(arg, "%lu %lu %lu %lu %lu %lu",  
-             &pin, &rd, &fb, &p1, &p2, &dq8) != 6) {  
-    Serial.println(F("Формат: GPRAW <pin 21/23/24/25> <refdiv> <fbdiv> <p1> <p2> <div_q8>"));  
-    return;  
-  }  
-  if (vfo_gp_running()) {    
-    Serial.println(F("GPRAW: уже работает — сначала GPOFF"));    
-    return;    
-  }    
-  if (!vfo_gp_inited()) {    
-    Serial.println(F("GPRAW: сначала GPINIT — иначе pll_usb перестраивается под clk_usb"));    
-    return;    
-  }    
-  GpPllConfig pll; memset(&pll, 0, sizeof(pll));    
-  pll.refdiv = rd; pll.fbdiv = fb; pll.p1 = p1; pll.p2 = p2;    
-  pll.gpout_div_q8 = (uint32_t)dq8;    
-  if (!vfo_gp_tune_raw((uint8_t)pin, &pll)) {    
-    Serial.println(F("GPRAW: параметры вне допустимых диапазонов (GPINIT выполнен?)"));  
-    return;  
-  }  
-  Serial.printf("GP raw on: pin=%lu f_act=%ld Hz (GPOFF для остановки)\r\n",  
-                pin, (long)vfo_gp_carrier_hz());  
-}  
-  
-static void cmd_gpoff() {  
-  vfo_gp_off();  
-  Serial.println(F("GP off: pll_usb/clk-домены -> boot-конфигурация"));  
-}  
 
 // DDSINIT — вход в режим передачи: pll_sys=384 МГц (vsel=1.30 В),  
 // clk_usb=48 МГц от pll_sys, pll_usb свободен под ВЧ-синтез.  
@@ -809,7 +499,7 @@ static void cmd_ddsinit() {
     Serial.println(F("DDSINIT: ошибка пересадки клоков"));  
     return;  
   }  
-  Serial.println(F("DDS init: pll_sys=384 MHz, clk_usb/adc/rtc <- pll_sys, pll_usb free"));  
+  Serial.println(F("DDS init: pll_sys=192 MHz, clk_usb/adc/rtc <- pll_sys, pll_usb free"));
 }  
   
 // DDSNEAR <freq_hz> — поиск ближайшей раскладки. Сухой расчёт, ВЧ не включается.  
@@ -824,7 +514,7 @@ static void cmd_ddsnear(const char* arg) {
     Serial.println(F("DDSNEAR: нет решения"));  
     return;  
   }  
-  uint32_t xosc = vhf_calibrated_xosc_hz();  
+  uint32_t xosc = 12000000u;   // калибровка XOSC отключена — номинал кварца  
   uint32_t vco_hz = (uint32_t)((uint64_t)xosc * p.pll.fbdiv /  
                                (p.pll.refdiv ? p.pll.refdiv : 1));  
   Serial.printf("f=%lu -> pll_usb: refdiv=%lu fbdiv=%lu p1=%lu p2=%lu VCO=%lu MHz\r\n",  
@@ -977,37 +667,6 @@ static void serial_cmd_exec(char* cmd) {
             const char* a = cmd + 7;      
             while (*a == ' ') a++;      
             cmd_carrier(a); }      
-  else if (!strncmp(cmd, "VHFTUNE", 7)) {      
-            const char* a = cmd + 7;      
-            while (*a == ' ') a++;      
-            cmd_vhftune(a); }      
-  else if (!strncmp(cmd, "VHFNEAR", 7)) {      
-            const char* a = cmd + 7;      
-            while (*a == ' ') a++;      
-            cmd_vhfnear(a); }      
-  else if (!strncmp(cmd, "VHFRAW", 6)) {      
-            const char* a = cmd + 6;      
-            while (*a == ' ') a++;      
-            cmd_vhfraw(a); }      
-  else if (!strncmp(cmd, "VHFON", 5)) {    
-            const char* a = cmd + 5;    
-            while (*a == ' ') a++;    
-            cmd_vhfon(a); }    
-  else if (!strcmp(cmd, "VHFOFF")) cmd_vhfoff();      
-  else if (!strncmp(cmd, "VHFCW", 5)) {        
-            const char* a = cmd + 5;        
-            while (*a == ' ') a++;        
-            cmd_vhfcw(a); }        
-  else if (!strcmp(cmd, "GPINIT")) cmd_gpinit();  
-  else if (!strncmp(cmd, "GPNEAR", 6)) {  
-            const char* a = cmd + 6;  
-            while (*a == ' ') a++;  
-            cmd_gpnear(a); }  
-  else if (!strncmp(cmd, "GPRAW", 5)) {  
-            const char* a = cmd + 5;  
-            while (*a == ' ') a++;  
-            cmd_gpraw(a); }  
-  else if (!strcmp(cmd, "GPOFF")) cmd_gpoff();    
   else if (!strcmp(cmd, "DDSINIT")) cmd_ddsinit();  
   else if (!strncmp(cmd, "DDSNEAR", 7)) {  
             const char* a = cmd + 7;  

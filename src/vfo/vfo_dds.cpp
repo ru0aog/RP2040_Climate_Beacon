@@ -3,18 +3,18 @@
  *  vfo_dds.cpp — DDS-тонгенератор на PLL_USB + CLOCK_GPOUT  
  *  См. архитектуру в vfo_dds.h.  
  *  
- *  Отличия от vfo_gpout:    
- *   - pll_sys разгоняется до 384 МГц ПОСТОЯННО (vsel=1.30 В):    
- *     vfo_dds_enter() вызывается один раз из setup() ДО TinyUSB —    
- *     clk_usb пересаживается на pll_sys/8 до старта стека, отвала нет;    
- *     дизер на Core 1 работает быстрее, спуры отодвинуты дальше;    
+ *  Отличия от vfo_gpout:      
+ *   - pll_sys разгоняется до 192 МГц ПОСТОЯННО (vsel=1.15 В):      
+ *     vfo_dds_enter() вызывается один раз из setup() ДО TinyUSB —      
+ *     clk_usb пересаживается на pll_sys/4 до старта стека, отвала нет;      
+ *     дизер на Core 1 работает быстрее, спуры отодвинуты дальше;      
+ *   - калибровка XOSC отключена: все расчёты от номинала 12 МГц;      
  *   - сетка тонов: каждому тону свой div_q8 + параметры дизера;  
  *   - vfo_dds_poll() пишет clk_gpout.div каждую итерацию (Σ-Δ по Брезенхэму);  
  *   - фаза непрерывна: смена div применяется на следующем такте без сброса.  
  * ============================================================================  
  */  
 #include "vfo_dds.h"  
-#include "vfo_vhf.h"                 // vhf_calibrated_xosc_hz()  
 #include "../led.h"                  // led_set() — маркеры отладки  
 #include "../trx/core_sync.h"        // core_sync_park_core1/unpark_core1 
 
@@ -33,16 +33,22 @@
 // ----------------------------------------------------------------------------  
 // Константы доменов  
 // ----------------------------------------------------------------------------  
-  
+
+// Единственное определение в прошивке (vfo_vhf.cpp переехал в old/).  
+// Калибровка отключена: возвращаем номинал кварца.  
+double calibrated_xosc_hz(void) {  
+    return 12000000.0;  
+}  
+
 // pll_usb номинал: 12*100/(5*5) = 48 МГц, VCO = 1200 МГц  
 #define DDS_USB_NOM_FBDIV  100u  
 #define DDS_USB_NOM_P1     5u  
 #define DDS_USB_NOM_P2     5u  
   
-// Домены при clk_sys=384 МГц  
-#define DDS_USB_HZ      48000000u    // 384/8  
-#define DDS_ADC_HZ      48000000u    // 384/8  
-#define DDS_RTC_HZ      46875u       // 384e6/8192 = 46875 ровно  
+// Домены при clk_sys=192 МГц    
+#define DDS_USB_HZ      48000000u    // 192/4    
+#define DDS_ADC_HZ      48000000u    // 192/4    
+#define DDS_RTC_HZ      46875u       // 192e6/4096 = 46875 ровно    
   
 // ----------------------------------------------------------------------------  
 // Состояние  
@@ -100,7 +106,7 @@ static void __not_in_flash_func(dds_set_flash_div)(uint32_t clk_sys_hz) {
 // Вызывается с выключенными прерываниями, код в RAM.  
 static bool __not_in_flash_func(dds_set_pll_sys)(uint32_t fbdiv, uint32_t p1,  
                                                  uint32_t p2, uint32_t out_hz) {  
-    uint32_t xosc = (uint32_t)vhf_calibrated_xosc_hz();  
+    uint32_t xosc = (uint32_t)calibrated_xosc_hz();  
   
     clock_configure(clk_sys,  
                     CLOCKS_CLK_SYS_CTRL_SRC_VALUE_CLKSRC_CLK_SYS_AUX,  
@@ -129,7 +135,7 @@ static bool __not_in_flash_func(dds_set_pll_sys)(uint32_t fbdiv, uint32_t p1,
 // clk_usb на pll_sys — USB не умрёт при сбросе pll_usb.  
 static bool __not_in_flash_func(dds_set_pll_usb)(const DdsPllConfig* cfg,  
                                                  uint32_t* out_hz) {  
-    uint32_t xosc = (uint32_t)vhf_calibrated_xosc_hz();  
+    uint32_t xosc = (uint32_t)calibrated_xosc_hz();  
     uint32_t refdiv = (cfg->refdiv == 0) ? 1u : cfg->refdiv;  
   
     uint32_t ints = save_and_disable_interrupts();  
@@ -168,7 +174,7 @@ static bool __not_in_flash_func(dds_set_pll_usb)(const DdsPllConfig* cfg,
   
 bool vfo_dds_enter(void) {    
     if (dds_inited) return true;    
-    uint32_t xosc = (uint32_t)vhf_calibrated_xosc_hz();    
+    uint32_t xosc = (uint32_t)calibrated_xosc_hz();    
     
     // Паркуем Core 1: перестройка pll_sys + BAUDR ломает XIP на Core 1    
     bool parked = core_sync_park_core1(0);   // 0 = дефолт 200 мс    
@@ -226,7 +232,7 @@ DdsPlan vfo_dds_find_nearest(uint32_t freq_hz) {
     DdsPlan best_clean; memset(&best_clean, 0, sizeof(best_clean));  
     best.err_hz = INT32_MAX; best_clean.err_hz = INT32_MAX;  
   
-    uint64_t xosc = vhf_calibrated_xosc_hz();  
+    uint64_t xosc = calibrated_xosc_hz();  
     uint64_t f = freq_hz;  
   
     // Перебор refdiv -> postdiv -> fbdiv. refdiv>1 даёт мелкий шаг VCO.  

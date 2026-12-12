@@ -34,9 +34,6 @@
 #include "src/trx/core_sync.h"  
 #include "src/vfo/vfo_iface.h"    
 #include "src/vfo/vfo.h"
-#include "src/vfo/vfo_vhf.h"
-#include "src/vfo/vhf_cw.h"
-#include "src/vfo/tonegen.h"      // tg_poll — итерация DDS-дизера на Core 1   
 #include "src/vfo/vfo_dds.h"      // vfo_dds_poll — дизер GPOUT на Core 1
 #include "hardware/watchdog.h"    // watchdog_hw->scratch — маркер OCTEST    
 
@@ -310,12 +307,12 @@ static void st_error_recovery() {
 void setup() {  
   core_sync_init();             // ДО flash_store_init/fm_init: append паркует core1        
   
-  // Разгон pll_sys -> 384 МГц и пересадка clk_usb -> pll_sys/8 = 48 МГц  
-  // ДО Serial.begin()/TinyUSBDevice: переключение clk_usb на лету вешает  
-  // работающий контроллер (проверено — tud_init не поднимает). Здесь стек  
-  // ещё не стартовал, USB поднимется сразу на pll_sys и не отвалится никогда.  
-  // pll_usb с этого момента свободен для ВЧ-синтеза (DDSRAW).  
-  vfo_dds_enter();  
+  // Разгон pll_sys -> 192 МГц и пересадка clk_usb -> pll_sys/4 = 48 МГц    
+  // ДО Serial.begin()/TinyUSBDevice: переключение clk_usb на лету вешает    
+  // работающий контроллер (проверено — tud_init не поднимает). Здесь стек    
+  // ещё не стартовал, USB поднимется сразу на pll_sys и не отвалится никогда.    
+  // pll_usb с этого момента свободен для ВЧ-синтеза (DDSRAW).    
+  vfo_dds_enter();    
   
   flash_store_init();           // ДО fm_init: скан слотов        
   log_ring_init();              // ДО fm_init: скан кольца → synth_len для каталога  
@@ -423,7 +420,6 @@ void loop() {
   // съели часть слота — тон выдаётся в этом же цикле, а не в следующем    
   if (rt.state == ST_TX_ACTIVE) st_tx_active();    
     
-  vhf_cw_poll();            // CW-автомат: ключевание по millis(), неблокирующий
   wd_service();    
 }    
 
@@ -434,8 +430,7 @@ void setup1() {}
 
 void loop1()  {      
   core_sync_core1_poll();   // парковка Flash-операций — первой      
-  tg_poll();                // одна итерация DDS-дизера (no-op, если !tg_running)    
   vfo_dds_poll();           // дизер clk_gpout.div (no-op, если !dds_running)  
   // Если ни один дизер не активен — спим здесь один раз вместо двух.    
-  if (!vfo_vhf_running() && !vfo_dds_running()) sleep_ms(1);  
+  if (!vfo_dds_running()) sleep_ms(1);  
 }  
