@@ -307,9 +307,17 @@ static void st_error_recovery() {
 // Core 0
 // ============================================================================  
 
-void setup() {
-  core_sync_init();             // ДО flash_store_init/fm_init: append паркует core1      
-  flash_store_init();           // ДО fm_init: скан слотов      
+void setup() {  
+  core_sync_init();             // ДО flash_store_init/fm_init: append паркует core1        
+  
+  // Разгон pll_sys -> 384 МГц и пересадка clk_usb -> pll_sys/8 = 48 МГц  
+  // ДО Serial.begin()/TinyUSBDevice: переключение clk_usb на лету вешает  
+  // работающий контроллер (проверено — tud_init не поднимает). Здесь стек  
+  // ещё не стартовал, USB поднимется сразу на pll_sys и не отвалится никогда.  
+  // pll_usb с этого момента свободен для ВЧ-синтеза (DDSRAW).  
+  vfo_dds_enter();  
+  
+  flash_store_init();           // ДО fm_init: скан слотов        
   log_ring_init();              // ДО fm_init: скан кольца → synth_len для каталога  
   report_store_init();          // ДО fm_init: скан кольца отчётов → dir-записи RPT_*  
   fm_init();                    // восстановление файлов + fm_set_ready()      

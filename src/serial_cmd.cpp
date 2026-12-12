@@ -134,7 +134,11 @@ static void cmd_status() {
       (long)pp->xosc_corr_ppb,  
       (unsigned long)pp->watchdog_resets,  
       (unsigned long)pp->boot_count);  
-  }  
+  }
+  Serial.printf("clk_sys=%lu clk_usb=%lu clk_rtc=%lu\r\n",  
+      (unsigned long)clock_get_hz(clk_sys),  
+      (unsigned long)clock_get_hz(clk_usb),  
+      (unsigned long)clock_get_hz(clk_rtc));    
 }    
   
 static void cmd_fmtable() {  

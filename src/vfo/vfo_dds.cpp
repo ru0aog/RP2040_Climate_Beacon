@@ -3,9 +3,11 @@
  *  vfo_dds.cpp — DDS-тонгенератор на PLL_USB + CLOCK_GPOUT  
  *  См. архитектуру в vfo_dds.h.  
  *  
- *  Отличия от vfo_gpout:  
- *   - pll_sys разгоняется до 384 МГц на время сеанса (vsel=1.30 В) —  
- *     дизер на Core 1 работает быстрее, спуры отодвинуты дальше;  
+ *  Отличия от vfo_gpout:    
+ *   - pll_sys разгоняется до 384 МГц ПОСТОЯННО (vsel=1.30 В):    
+ *     vfo_dds_enter() вызывается один раз из setup() ДО TinyUSB —    
+ *     clk_usb пересаживается на pll_sys/8 до старта стека, отвала нет;    
+ *     дизер на Core 1 работает быстрее, спуры отодвинуты дальше;    
  *   - сетка тонов: каждому тону свой div_q8 + параметры дизера;  
  *   - vfo_dds_poll() пишет clk_gpout.div каждую итерацию (Σ-Δ по Брезенхэму);  
  *   - фаза непрерывна: смена div применяется на следующем такте без сброса.  
@@ -26,7 +28,7 @@
 #include "hardware/structs/ssi.h"  
 #include "hardware/sync.h"  
 #include <math.h>  
-#include <string.h>  
+#include <string.h>
   
 // ----------------------------------------------------------------------------  
 // Константы доменов  
@@ -38,11 +40,6 @@
 #define DDS_SYS_P2      1u  
 #define DDS_SYS_HZ      384000000u  
 #define DDS_SYS_VSEL    VREG_VOLTAGE_1_30  
-  
-// pll_sys номинал проекта: 12*133/(6*2) = 133 МГц, VCO = 1596 МГц  
-#define DDS_SYS_NOM_FBDIV  133u  
-#define DDS_SYS_NOM_P1     6u  
-#define DDS_SYS_NOM_P2     2u  
   
 // pll_usb номинал: 12*100/(5*5) = 48 МГц, VCO = 1200 МГц  
 #define DDS_USB_NOM_FBDIV  100u  
@@ -201,22 +198,29 @@ bool vfo_dds_enter(void) {
         return false;    
     }    
   
-    // clk_usb -> pll_sys/8 = 48 МГц (USB независим от pll_usb)  
-    clock_configure(clk_usb, 0,  
-                    CLOCKS_CLK_USB_CTRL_AUXSRC_VALUE_CLKSRC_PLL_SYS,  
-                    DDS_SYS_HZ, DDS_USB_HZ);  
-    // clk_adc -> pll_sys/8 = 48 МГц  
-    clock_configure(clk_adc, 0,  
+    // clk_usb -> pll_sys/8 = 48 МГц.  
+    // Вызывается из setup() ДО старта TinyUSB — пересадка безопасна,  
+    // стек поднимется уже на pll_sys. НЕ вызывать при живом USB:  
+    // глитч auxsrc вешает контроллер, tud_init его не поднимает.  
+    clock_configure(clk_usb, 0,      
+                    CLOCKS_CLK_USB_CTRL_AUXSRC_VALUE_CLKSRC_PLL_SYS,      
+                    DDS_SYS_HZ, DDS_USB_HZ);      
+    busy_wait_us(50);                    // клок стабилизировался      
+  
+    clock_configure(clk_adc, 0,    
                     CLOCKS_CLK_ADC_CTRL_AUXSRC_VALUE_CLKSRC_PLL_SYS,  
                     DDS_SYS_HZ, DDS_ADC_HZ);  
     // clk_rtc -> pll_sys/8192 = 46875 Гц (делитель целый)  
     clock_configure(clk_rtc, 0,  
                     CLOCKS_CLK_RTC_CTRL_AUXSRC_VALUE_CLKSRC_PLL_SYS,  
                     DDS_SYS_HZ, DDS_RTC_HZ);  
-    // clk_peri -> clk_sys (384 МГц — APB на полной скорости для дизера)  
+    // clk_peri -> XOSC 12 МГц на весь сеанс: pll_usb — RF-синтезатор,  
+    // dds_set_pll_usb сбрасывает его при каждом DDSRAW — APB не должна  
+    // зависеть от него. Дизер пишет в clocks_hw (домен clk_sys) —  
+    // скорость записи от clk_peri не зависит.  
     clock_configure(clk_peri, 0,  
-                    CLOCKS_CLK_PERI_CTRL_AUXSRC_VALUE_CLKSRC_PLL_SYS,  
-                    DDS_SYS_HZ, DDS_SYS_HZ);  
+                    CLOCKS_CLK_PERI_CTRL_AUXSRC_VALUE_XOSC_CLKSRC,  
+                    12000000u, 12000000u);  
   
     if (parked) core_sync_unpark_core1();    
     dds_inited = true;    
@@ -307,7 +311,7 @@ bool vfo_dds_tune_raw(uint8_t pin, const DdsPllConfig* pll) {
     if (pll->gpout_div_q8 < 256u || pll->gpout_div_q8 > 0xFFFFFFu) return false;  
     if ((pll->gpout_div_q8 & 0xFFu) && pll->gpout_div_q8 < 512u) return false;  
     if (!dds_clk_for_pin(pin, &dds_clk_idx)) return false;  
-    if (!dds_inited && !vfo_dds_enter()) return false;  
+    if (!dds_inited) return false;   // enter — только из setup(), до TinyUSB  
   
     uint32_t out_hz = 0;  
     if (!dds_set_pll_usb(pll, &out_hz)) return false;  
@@ -370,10 +374,11 @@ bool vfo_dds_grid(uint32_t base_hz, double step_hz, uint8_t ntones) {
 void vfo_dds_set_tone(uint8_t tone_index) {  
     if (tone_index >= dds_ntones) return;  
     const DdsToneParams* tp = &dds_tones[tone_index];  
-    dds_target_div_q8 = tp->div_q8;  
-    dds_target_step   = tp->dither_step;  
-    dds_target_frac   = tp->frac;  
-    dds_tone_changed  = true;  
+    dds_target_div_q8 = tp->div_q8;    
+    dds_target_step   = tp->dither_step;    
+    dds_target_frac   = tp->frac;    
+    dds_dither_reset  = true;    // сброс накопителя Брезенхэма на новом тоне    
+    dds_tone_changed  = true;    
 }  
   
 // ----------------------------------------------------------------------------  
@@ -397,9 +402,10 @@ void __not_in_flash_func(vfo_dds_poll)(void) {
   
     // Разряженный опрос смены тона (раз в 64 итерации — как в tg_poll)  
     if ((poll_cnt & ((1u << 6) - 1u)) == 0u) {  
-        if (__builtin_expect(dds_tone_changed, 0)) {  
-            l_div_q8 = dds_target_div_q8;  
-            l_step   = dds_target_step;  
+        if (__builtin_expect(dds_tone_changed, 0)) {    
+            div_reg  = &clocks_hw->clk[dds_clk_idx].div;    
+            l_div_q8 = dds_target_div_q8;    
+            l_step   = dds_target_step;    
             if (dds_dither_reset) {  
                 l_acc = 0;  
                 dds_dither_reset = false;  
@@ -430,44 +436,24 @@ void vfo_dds_key(bool on) {
 // pll_sys -> 133 МГц, vsel -> дефолт  
 // ----------------------------------------------------------------------------  
   
-void vfo_dds_exit(void) {  
-    if (dds_running) {  
-        vfo_dds_key(false);  
-        gpio_set_function(dds_pin, GPIO_FUNC_SIO);  
-        gpio_set_dir(dds_pin, GPIO_IN);  
-        dds_running = false;  
-    }  
-    if (!dds_inited) return;  
-  
-    // pll_usb -> номинал 48 МГц (clk_usb/adc/rtc/peri возвращаем на него)  
-    pll_init(pll_usb, 1, 1200000000u, DDS_USB_NOM_P1, DDS_USB_NOM_P2);  
-  
-    clock_configure(clk_usb, 0,  
-                    CLOCKS_CLK_USB_CTRL_AUXSRC_VALUE_CLKSRC_PLL_USB,  
-                    48000000u, 48000000u);  
-    clock_configure(clk_adc, 0,  
-                    CLOCKS_CLK_ADC_CTRL_AUXSRC_VALUE_CLKSRC_PLL_USB,  
-                    48000000u, 48000000u);  
-    clock_configure(clk_rtc, 0,  
-                    CLOCKS_CLK_RTC_CTRL_AUXSRC_VALUE_CLKSRC_PLL_USB,  
-                    48000000u, DDS_RTC_HZ);  
-    clock_configure(clk_peri, 0,  
-                    CLOCKS_CLK_PERI_CTRL_AUXSRC_VALUE_CLKSRC_PLL_USB,  
-                    48000000u, 48000000u);  
-  
-    // pll_sys -> номинал 133 МГц, затем vsel -> дефолт (ПОСЛЕ снижения частоты)    
-    bool parked = core_sync_park_core1(0);    
-    uint32_t ints = save_and_disable_interrupts();    
-    dds_set_pll_sys(DDS_SYS_NOM_FBDIV, DDS_SYS_NOM_P1, DDS_SYS_NOM_P2,    
-                    DDS_SYS_NOM_HZ);    
-    restore_interrupts(ints);    
-    if (parked) core_sync_unpark_core1();    
+void vfo_dds_exit(void) {    
+    // Гасим несущую и отпускаем пин    
+    if (dds_running) {    
+        vfo_dds_key(false);    
+        gpio_set_function(dds_pin, GPIO_FUNC_SIO);    
+        gpio_set_dir(dds_pin, GPIO_IN);    
+        dds_running = false;    
+    }    
+    if (!dds_inited) return;    
     
-    busy_wait_us(100);                       // референс: пауза перед снижением vsel    
-    vreg_set_voltage(VREG_VOLTAGE_DEFAULT);    
-  
-    dds_inited = false;  
-}
+    // pll_usb -> номинал 48 МГц. clk_peri уже на XOSC (с enter),    
+    // clk_usb/adc/rtc на pll_sys — сброс pll_usb никому не мешает.    
+    pll_init(pll_usb, 1, 1200000000u, DDS_USB_NOM_P1, DDS_USB_NOM_P2);    
+    
+    // pll_sys остаётся на 384 МГц, vsel на 1.30 В — разгон постоянный.  
+    // dds_inited НЕ сбрасываем: enter выполняется один раз из setup(),  
+    // повторный вызов при живом USB пересадил бы clk_usb и уронил порт.  
+}  
 
 void vfo_dds_release(void) {    
     if (!dds_running) return;    
