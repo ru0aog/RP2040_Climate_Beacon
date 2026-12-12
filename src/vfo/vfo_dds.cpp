@@ -30,6 +30,11 @@
 #include <math.h>  
 #include <string.h>
   
+// Обходочка: 0 = дизер выключен, частота притягивается к ближайшему    
+// узлу div_q8 (округление ideal до целого, step=0).    
+// 1 = MASH-1-1 активен.    
+#define DDS_DITHER_EN  0  
+
 // ----------------------------------------------------------------------------  
 // Константы доменов  
 // ----------------------------------------------------------------------------  
@@ -37,7 +42,7 @@
 // Единственное определение в прошивке (vfo_vhf.cpp переехал в old/).  
 // Калибровка отключена: возвращаем номинал кварца.  
 double calibrated_xosc_hz(void) {  
-    return 12000000.0;   // измерено: +23.5 ppm на 100 МГц
+    return 12000000.0;   // калибровка отключена (измерено: +23.5 ppm на 100 МГц)
 }  
 
 // pll_usb номинал: 12*100/(5*5) = 48 МГц, VCO = 1200 МГц  
@@ -268,18 +273,22 @@ DdsPlan vfo_dds_find_nearest(uint32_t freq_hz) {
                         // Эффективный делитель с дизером: dq8 + step/65536.  
                         // Дизер только добавляет (carry -> +1 LSB), поэтому  
                         // при rem<0 притянуть вниз нельзя — step=0.  
-                        double rem = ideal - (double)dq8;          // -1..+1      
-                        uint32_t st = 0;      
-                        if (rem >= 1.0 - 1e-9) {                   // rem~1: перенос в div      
-                            dq8 += 1;      
-                            if (dq8 > 0xFFFFFFULL) continue;       // вышли за 24.8      
-                            st = 0;      
-                        } else if (rem > 0.0) {      
-                            st = (uint32_t)(rem * 4294967296.0 + 0.5);      
-                            if (st == 0u) st = 1u;                 // rem>0 -> минимум 1      
-                        }      
-                        // Snap-to-clean: остаток < ~0.4% LSB — не дизерим      
-                        if (st < (1u << 24)) st = 0;      
+                        double rem = ideal - (double)dq8;          // -1..+1        
+                        uint32_t st = 0;        
+                        if (rem >= 1.0 - 1e-9) {                   // rem~1: перенос в div          
+                            dq8 += 1;          
+                            if (dq8 > 0xFFFFFFULL) continue;       // вышли за 24.8          
+                            if ((dq8 & 0xFFu) && dq8 < 512) continue; // дробь при int<2      
+                            st = 0;          
+                        } else if (rem > 0.0) {        
+                            st = (uint32_t)(rem * 4294967296.0 + 0.5);        
+                            if (st == 0u) st = 1u;                 // rem>0 -> минимум 1        
+                        }        
+                        // Snap-to-clean: остаток < ~0.4% LSB — не дизерим        
+                        if (st < (1u << 24)) st = 0;        
+#if !DDS_DITHER_EN    
+                        st = 0;   // обходочка: ближайший узел div_q8, без дизера    
+#endif    
                         double eff = (double)dq8 + (double)st / 4294967296.0;    
                         uint64_t fa = (uint64_t)((double)pll_out * 256.0 / eff + 0.5);  
                         int64_t err = (int64_t)fa - (int64_t)f;    
@@ -335,7 +344,7 @@ bool vfo_dds_tune_raw(uint8_t pin, const DdsPllConfig* pll) {
   
     dds_pll_out_hz = out_hz;        
     dds_pin = pin;        
-    // f_act с дизером: pll_out/(div_q8 + step/65536) — совпадает с plan.f_act    
+    // f_act с дизером: pll_out/(div_q8 + step/2^32) — совпадает с plan.f_act      
     dds_carrier_hz = (double)out_hz * 256.0 /      
                      ((double)pll->gpout_div_q8 + (double)pll->dither_step / 4294967296.0);           
     
@@ -345,8 +354,12 @@ bool vfo_dds_tune_raw(uint8_t pin, const DdsPllConfig* pll) {
                     out_hz, (uint32_t)lrint(dds_carrier_hz));    
     clocks_hw->clk[dds_clk_idx].div = pll->gpout_div_q8;  // точный делитель    
     
-    dds_target_div_q8 = pll->gpout_div_q8;    
-    dds_target_step   = pll->dither_step;   // дизер из солвера, не 0    
+    dds_target_div_q8 = pll->gpout_div_q8;      
+#if DDS_DITHER_EN    
+    dds_target_step   = pll->dither_step;   // дизер из солвера    
+#else    
+    dds_target_step   = 0;                  // обходочка: статичный делитель    
+#endif    
     dds_target_frac   = pll->gpout_div_q8 & 0xFFu;    
     dds_dither_reset  = true;               // накопитель с нуля на новой раскладке    
     dds_tone_changed  = true;    
@@ -373,22 +386,31 @@ bool vfo_dds_grid(uint32_t base_hz, double step_hz, uint8_t ntones) {
         double f = (double)base_hz + (double)t * step_hz;  
         // Идеальный делитель 24.8 для этого тона  
         double ideal = (double)dds_pll_out_hz * 256.0 / f;  
-        uint32_t fl = (uint32_t)ideal;  
-        if (fl < 256) fl = 256;  
-        if (fl > 0xFFFFFFu) fl = 0xFFFFFFu;  
-        if ((fl & 0xFFu) && fl < 512u) fl = 512;   // дробь при int<2 запрещена  
+        uint32_t fl = (uint32_t)ideal;    
+#if !DDS_DITHER_EN    
+        if (ideal - (double)fl >= 0.5) fl += 1u;   // ближайший узел, не floor    
+#endif    
+        if (fl < 256) fl = 256;    
+        if (fl > 0xFFFFFFu) fl = 0xFFFFFFu;    
+        if ((fl & 0xFFu) && fl < 512u) fl = 512;   // дробь при int<2 запрещена    
   
         DdsToneParams* tp = &dds_tones[t];      
         tp->div_q8 = fl;      
         // Остаток ниже LSB делителя -> шаг MASH-1-1, 32 бит      
-        double rem = ideal - (double)fl;           // 0..1      
-        uint32_t st = (uint32_t)(rem * 4294967296.0 + 0.5);      
-        if (rem >= 1.0 - 1e-9) {                   // rem~1: перенос в div      
-            tp->div_q8 = fl + 1u;      
-            st = 0;      
-        }      
-        if (st < (1u << 24)) st = 0;               // snap-to-clean    
-        tp->dither_step = st;      
+        double rem = ideal - (double)fl;           // 0..1        
+        uint32_t st = 0;        
+        if (rem >= 1.0 - 1e-9) {                   // rem~1: перенос в div        
+            tp->div_q8 = fl + 1u;        
+            if (tp->div_q8 > 0xFFFFFFu) tp->div_q8 = 0xFFFFFFu;    
+        } else if (rem > 0.0) {        
+            st = (uint32_t)(rem * 4294967296.0 + 0.5);        
+            if (st == 0u) st = 1u;                 // rem>0 -> минимум 1    
+        }        
+        if (st < (1u << 24)) st = 0;               // snap-to-clean      
+#if !DDS_DITHER_EN    
+        st = 0;   // обходочка: ближайший узел div_q8    
+#endif    
+        tp->dither_step = st;        
         tp->frac = tp->div_q8 & 0xFFu;      
         // Средняя частота с учётом дизера: pll_out/(div + step/2^32)        
         tp->f_act_hz = (double)dds_pll_out_hz * 256.0 /        
@@ -402,8 +424,12 @@ bool vfo_dds_grid(uint32_t base_hz, double step_hz, uint8_t ntones) {
 void vfo_dds_set_tone(uint8_t tone_index) {  
     if (tone_index >= dds_ntones) return;  
     const DdsToneParams* tp = &dds_tones[tone_index];  
-    dds_target_div_q8 = tp->div_q8;      
-    dds_target_step   = tp->dither_step;      
+    dds_target_div_q8 = tp->div_q8;        
+#if DDS_DITHER_EN    
+    dds_target_step   = tp->dither_step;        
+#else    
+    dds_target_step   = 0;    
+#endif    
     dds_target_frac   = tp->frac;      
     // Накопители MASH НЕ сбрасываем: смена тона фазово-непрерывна,    
     // сброс давал бы всплеск фазы на каждом FSK-переходе.    
@@ -411,9 +437,9 @@ void vfo_dds_set_tone(uint8_t tone_index) {
 }  
   
 // ----------------------------------------------------------------------------  
-// Дизер: одна итерация — вызывать из loop1() на Core 1 каждый цикл.  
-// Σ-Δ первого порядка по Брезенхэму: накопитель err += step; при переполнении    
-// div_q8++ на один такт. Средняя частота = pll_out/(div + step/65536).    
+// Дизер: одна итерация — вызывать из loop1() на Core 1 каждый цикл.    
+// MASH-1-1 (2-й порядок): коррекция -1..+2 LSB фракции делителя.    
+// Средняя частота = pll_out/(div + step/2^32).      
 // ----------------------------------------------------------------------------  
   
 // MASH-1-1 (2-й порядок), порт уравнений из old/tonegen.cpp:    
