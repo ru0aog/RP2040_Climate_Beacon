@@ -25,7 +25,12 @@
 //   GPINIT        — пересадка clk_usb/adc/rtc на pll_sys=144 МГц (один раз)  
 //   GPNEAR        — ближайшая частота GPOUT: GPNEAR <freq_hz>  
 //   GPRAW         — ручная раскладка: GPRAW <pin> <refdiv> <fbdiv> <p1> <p2> <div_q8>  
-//   GPOFF         — стоп и возврат клоков к boot-конфигурации  
+//   GPOFF         — стоп и возврат клоков к boot-конфигурации    
+//   DDSINIT       — вход в режим передачи: pll_sys=384 МГц, pll_usb свободен    
+//   DDSNEAR       — ближайшая частота: DDSNEAR <freq_hz>    
+//   DDSRAW        — ручная раскладка: DDSRAW <pin> <refdiv> <fbdiv> <p1> <p2> <div_q8>    
+//   DDSGRID       — сетка тонов: DDSGRID <base_hz> <step_hz> <ntones>    
+//   DDSOFF        — выход: pll_sys=133 МГц, vsel -> дефолт    
 //   TXLOOP        — непрерывная JTTY-посылка до TXSTOP  
 //   RTTYTX        — RTTY-45 посылка: RTTYTX <freq_hz> [INV] <текст>
 //   RTTYLOOP      — RTTY-45 по кольцу: RTTYLOOP <freq_hz> [INV] <текст>
@@ -53,6 +58,7 @@
 #include "vfo/vhf_cw.h"         // циклическая CW-посылка на УКВ
 #include "scheduler.h"          // TaskItem, scheduler_tasks, MAX_SCHEDULE_TASKS
 #include "vfo/vfo_gpout.h"      // УКВ-несущая через PLL_USB + CLOCK_GPOUT
+#include "vfo/vfo_dds.h"        // DDS-тонгенератор на PLL_USB + CLOCK_GPOUT
 #include <hardware/flash.h>    
 #include <pico/platform.h>   // XIP_BASE   
 #include "tusb.h"   // tud_cdc_available, tud_cdc_read_char
@@ -98,7 +104,12 @@ static void cmd_help() {
   Serial.println(F("GPINIT — пересадка clk_usb/adc/rtc на pll_sys=144 МГц, освобождение pll_usb"));        
   Serial.println(F("GPNEAR <freq_hz> — ближайшая частота GPOUT (сухой расчёт)"));        
   Serial.println(F("GPRAW <pin> <refdiv> <fbdiv> <p1> <p2> <div_q8> — ручная раскладка + запуск"));        
-  Serial.println(F("GPOFF — стоп, возврат pll_usb/clk-доменов к boot-конфигурации"));        
+  Serial.println(F("GPOFF — стоп, возврат pll_usb/clk-доменов к boot-конфигурации"));          
+  Serial.println(F("DDSINIT — вход в TX-режим: pll_sys=384 MHz, pll_usb free"));          
+  Serial.println(F("DDSNEAR <freq_hz> — ближайшая частота DDS (сухой расчёт)"));          
+  Serial.println(F("DDSRAW <pin> <refdiv> <fbdiv> <p1> <p2> <div_q8> — раскладка + запуск"));          
+  Serial.println(F("DDSGRID <base_hz> <step_hz> <ntones> — сетка тонов (после DDSRAW)"));          
+  Serial.println(F("DDSOFF — выход: pll_sys=133 MHz, vsel -> дефолт"));           
   Serial.println(F("TXLOOP [freq_hz] — непрерывная JTTY-посылка, TXSTOP — стоп"));    
   Serial.println(F("RTTYTX <freq_hz> [INV] <текст> — RTTY-45 посылка"));    
   Serial.println(F("RTTYLOOP <freq_hz> [INV] <текст> — RTTY-45 по кольцу до TXSTOP"));
@@ -770,6 +781,113 @@ static void cmd_gpoff() {
   Serial.println(F("GP off: pll_usb/clk-домены -> boot-конфигурация"));  
 }  
 
+// DDSINIT — вход в режим передачи: pll_sys=384 МГц (vsel=1.30 В),  
+// clk_usb=48 МГц от pll_sys, pll_usb свободен под ВЧ-синтез.  
+static void cmd_ddsinit() {  
+  if (vfo_dds_running()) {  
+    Serial.println(F("DDSINIT: DDS уже работает — сначала DDSOFF"));  
+    return;  
+  }  
+  if (!vfo_dds_enter()) {  
+    Serial.println(F("DDSINIT: ошибка пересадки клоков"));  
+    return;  
+  }  
+  Serial.println(F("DDS init: pll_sys=384 MHz, clk_usb/adc/rtc <- pll_sys, pll_usb free"));  
+}  
+  
+// DDSNEAR <freq_hz> — поиск ближайшей раскладки. Сухой расчёт, ВЧ не включается.  
+static void cmd_ddsnear(const char* arg) {  
+  unsigned long f = 0;  
+  if (sscanf(arg, "%lu", &f) != 1 || f < 1000UL || f > 200000000UL) {  
+    Serial.println(F("Формат: DDSNEAR <freq_hz 1000..200000000>"));  
+    return;  
+  }  
+  DdsPlan p = vfo_dds_find_nearest((uint32_t)f);  
+  if (!p.valid) {  
+    Serial.println(F("DDSNEAR: нет решения"));  
+    return;  
+  }  
+  uint32_t xosc = vhf_calibrated_xosc_hz();  
+  uint32_t vco_hz = (uint32_t)((uint64_t)xosc * p.pll.fbdiv /  
+                               (p.pll.refdiv ? p.pll.refdiv : 1));  
+  Serial.printf("f=%lu -> pll_usb: refdiv=%lu fbdiv=%lu p1=%lu p2=%lu VCO=%lu MHz\r\n",  
+                f,  
+                (unsigned long)p.pll.refdiv,  
+                (unsigned long)p.pll.fbdiv,  
+                (unsigned long)p.pll.p1,  
+                (unsigned long)p.pll.p2,  
+                (unsigned long)(vco_hz / 1000000UL));  
+  Serial.printf("  gpout_div=%lu.%02lu f_act=%lu Hz err=%+ld Hz %s\r\n",  
+                (unsigned long)(p.pll.gpout_div_q8 >> 8),  
+                (unsigned long)((p.pll.gpout_div_q8 & 0xFF) * 100 / 256),  
+                (unsigned long)p.f_act_hz,  
+                (long)p.err_hz,  
+                p.clean ? "CLEAN" : "");  
+  Serial.printf("  DDSRAW %u %lu %lu %lu %lu %lu\r\n",  
+                21u,  
+                (unsigned long)p.pll.refdiv,  
+                (unsigned long)p.pll.fbdiv,  
+                (unsigned long)p.pll.p1,  
+                (unsigned long)p.pll.p2,  
+                (unsigned long)p.pll.gpout_div_q8);  
+}  
+  
+// DDSRAW <pin> <refdiv> <fbdiv> <p1> <p2> <div_q8> — раскладка + запуск несущей.  
+static void cmd_ddsraw(const char* arg) {  
+  unsigned long pin = 0, rd = 0, fb = 0, p1 = 0, p2 = 0, dq8 = 0;  
+  if (sscanf(arg, "%lu %lu %lu %lu %lu %lu",  
+             &pin, &rd, &fb, &p1, &p2, &dq8) != 6) {  
+    Serial.println(F("Формат: DDSRAW <pin 21/23/24/25> <refdiv> <fbdiv> <p1> <p2> <div_q8>"));  
+    return;  
+  }  
+  if (vfo_dds_running()) {  
+    Serial.println(F("DDSRAW: уже работает — сначала DDSOFF"));  
+    return;  
+  }  
+  if (!vfo_dds_inited()) {  
+    Serial.println(F("DDSRAW: сначала DDSINIT — иначе pll_usb занят clk_usb"));  
+    return;  
+  }  
+  DdsPllConfig pll; memset(&pll, 0, sizeof(pll));  
+  pll.refdiv = rd; pll.fbdiv = fb; pll.p1 = p1; pll.p2 = p2;  
+  pll.gpout_div_q8 = (uint32_t)dq8;  
+  if (!vfo_dds_tune_raw((uint8_t)pin, &pll)) {  
+    Serial.println(F("DDSRAW: параметры вне допустимых диапазонов (DDSINIT выполнен?)"));  
+    return;  
+  }  
+  Serial.printf("DDS raw on: pin=%lu f_act=%ld Hz (DDSOFF для остановки)\r\n",  
+                pin, (long)vfo_dds_carrier_hz());  
+}  
+  
+// DDSGRID <base_hz> <step_hz> <ntones> — сетка тонов поверх текущей раскладки.  
+// Требует DDSRAW: pll_out берётся из активной конфигурации.  
+static void cmd_ddsgrid(const char* arg) {  
+  unsigned long base = 0; double step = 0; unsigned long nt = 0;  
+  // %lf в sscanf может быть не слинкован — step парсим как целое в мГц  
+  long step_mhz = 0;  
+  int n = sscanf(arg, "%lu %ld %lu", &base, &step_mhz, &nt);  
+  if (n != 3 || !base || nt < 1 || nt > DDS_MAX_TONES) {  
+    Serial.println(F("Формат: DDSGRID <base_hz> <step_mHz> <ntones 1..64>"));  
+    return;  
+  }  
+  step = (double)step_mhz / 1000.0;  
+  if (!vfo_dds_running()) {  
+    Serial.println(F("DDSGRID: сначала DDSRAW — нужна активная раскладка pll_usb"));  
+    return;  
+  }  
+  if (!vfo_dds_grid((uint32_t)base, step, (uint8_t)nt)) {  
+    Serial.println(F("DDSGRID: тон вне диапазона делителя"));  
+    return;  
+  }  
+  Serial.printf("DDS grid: base=%lu Hz step=%ld mHz n=%lu (set_tone через тест)\r\n",  
+                base, step_mhz, nt);  
+}  
+  
+static void cmd_ddsoff() {  
+  vfo_dds_exit();  
+  Serial.println(F("DDS off: pll_sys -> 133 MHz, vsel -> default, домены -> boot"));  
+}  
+
 static void serial_cmd_exec(char* cmd) {        
   // обрезка пробелов, верхний регистр  
   while (*cmd == ' ') cmd++;  
@@ -874,7 +992,21 @@ static void serial_cmd_exec(char* cmd) {
             const char* a = cmd + 5;  
             while (*a == ' ') a++;  
             cmd_gpraw(a); }  
-  else if (!strcmp(cmd, "GPOFF")) cmd_gpoff();  
+  else if (!strcmp(cmd, "GPOFF")) cmd_gpoff();    
+  else if (!strcmp(cmd, "DDSINIT")) cmd_ddsinit();  
+  else if (!strncmp(cmd, "DDSNEAR", 7)) {  
+            const char* a = cmd + 7;  
+            while (*a == ' ') a++;  
+            cmd_ddsnear(a); }  
+  else if (!strncmp(cmd, "DDSRAW", 6)) {  
+            const char* a = cmd + 6;  
+            while (*a == ' ') a++;  
+            cmd_ddsraw(a); }  
+  else if (!strncmp(cmd, "DDSGRID", 7)) {  
+            const char* a = cmd + 7;  
+            while (*a == ' ') a++;  
+            cmd_ddsgrid(a); }  
+  else if (!strcmp(cmd, "DDSOFF")) cmd_ddsoff();  
   else if (!strcmp(cmd, "REBOOT"))  { Serial.println("reboot..."); delay(100);  
                                       rp2040.reboot(); }  
   else if (!strcmp(cmd, "WIPEDEV")) { static const uint8_t z = 0;  
