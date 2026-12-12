@@ -535,9 +535,19 @@ void vfo_dds_release(void) {
     dds_running = false;    
 }  
 
-double vfo_dds_carrier_hz(void) { return dds_carrier_hz; }  
-bool   vfo_dds_running(void)    { return dds_running; }  
-bool   vfo_dds_inited(void)     { return dds_inited; }
+double vfo_dds_carrier_hz(void) { return dds_carrier_hz; }    
+bool   vfo_dds_running(void)    { return dds_running; }    
+bool   vfo_dds_inited(void)     { return dds_inited; }  
+  
+// Доступ к сетке тонов: параметры тона idx (div_q8, dither_step, f_act_hz).  
+// false — сетка не построена или idx вне диапазона.  
+bool vfo_dds_tone_params(uint8_t idx, DdsToneParams* out) {  
+    if (!out || idx >= dds_ntones) return false;  
+    *out = dds_tones[idx];  
+    return true;  
+}  
+  
+uint8_t vfo_dds_tone_count(void) { return dds_ntones; }  
 
 // ============================================================================  
 // VfoEngine-обёртка: бэкенд DDS для vfo.cpp (RTTY/CW идут через vfo_tone())  

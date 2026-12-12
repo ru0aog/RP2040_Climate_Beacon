@@ -123,7 +123,14 @@ void     vfo_dds_poll(void);
 
 void vfo_dds_release(void);   // gpout off + running=false, разгон сохраняется
 
-/* Диагностика */  
-double   vfo_dds_carrier_hz(void);    
-bool     vfo_dds_running(void);  
-bool     vfo_dds_inited(void);
+/* Диагностика */    
+double   vfo_dds_carrier_hz(void);      
+bool     vfo_dds_running(void);    
+bool     vfo_dds_inited(void);  
+  
+/* Доступ к сетке тонов: параметры тона idx (div_q8, dither_step, f_act_hz).    
+   Возвращает false, если сетка не построена или idx вне диапазона.    
+   Для вывода реальных частот тонов после RTTYTX/JTTYTX. */    
+bool     vfo_dds_tone_params(uint8_t idx, DdsToneParams* out);    
+uint8_t  vfo_dds_tone_count(void);   // число тонов в активной сетке, 0 если нет
+

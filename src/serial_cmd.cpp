@@ -555,8 +555,8 @@ static void cmd_ddsraw(const char* arg) {
   unsigned long pin = 0, rd = 0, fb = 0, p1 = 0, p2 = 0, dq8 = 0, dst = 0;    
   int n = sscanf(arg, "%lu %lu %lu %lu %lu %lu %lu",    
                  &pin, &rd, &fb, &p1, &p2, &dq8, &dst);    
-  if (n < 6 || dst > 65535UL) {    
-    Serial.println(F("Формат: DDSRAW <pin 21/23/24/25> <refdiv> <fbdiv> <p1> <p2> <div_q8> [dither_step 0..65535]"));    
+  if (n < 6) {      
+    Serial.println(F("Формат: DDSRAW <pin 21/23/24/25> <refdiv> <fbdiv> <p1> <p2> <div_q8> [dither_step 0..4294967295]"));      
     return;    
   }    
   if (!vfo_dds_inited()) {    
@@ -615,7 +615,29 @@ static void cmd_ddstone(const char* arg) {
   vfo_dds_set_tone((uint8_t)idx);    
   Serial.printf("DDS tone -> %lu\r\n", idx);    
 }    
-    
+
+// TONES — дамп сетки тонов: целевая vs фактическая частота каждого тона.    
+// Работает после DDSGRID и во время TX (RTTY/JTTY) — показывает,    
+// на какие узлы div_q8 реально сели тоны.    
+static void cmd_tones() {    
+  uint8_t n = vfo_dds_tone_count();    
+  if (!n) {    
+    Serial.println(F("TONES: сетка не построена (DDSGRID или TX)"));    
+    return;    
+  }    
+  Serial.printf("--- tones: %u, pll_out=%ld Hz ---\r\n",    
+                n, (long)(vfo_dds_carrier_hz() * 0 + 0));  // pll_out при желании    
+  for (uint8_t i = 0; i < n; i++) {    
+    DdsToneParams tp;    
+    if (!vfo_dds_tone_params(i, &tp)) break;    
+    Serial.printf("  tone%u: div=%lu.%02lu dstep=%lu f_act=%lu Hz\r\n", i,    
+        (unsigned long)(tp.div_q8 >> 8),    
+        (unsigned long)((tp.div_q8 & 0xFFu) * 100 / 256),    
+        (unsigned long)tp.dither_step,    
+        (unsigned long)tp.f_act_hz);    
+  }    
+}    
+
 static void cmd_ddsoff() {    
   vfo_dds_exit();  
   Serial.println(F("DDS off: gpout off, pll_usb -> 48 MHz (pll_sys 192 MHz сохраняется)"));  
@@ -708,10 +730,11 @@ static void serial_cmd_exec(char* cmd) {
             const char* a = cmd + 7;    
             while (*a == ' ') a++;    
             cmd_ddsgrid(a); }    
-  else if (!strncmp(cmd, "DDSTONE", 7)) {    
-            const char* a = cmd + 7;    
-            while (*a == ' ') a++;    
-            cmd_ddstone(a); }    
+  else if (!strncmp(cmd, "DDSTONE", 7)) {      
+            const char* a = cmd + 7;      
+            while (*a == ' ') a++;      
+            cmd_ddstone(a); }      
+  else if (!strcmp(cmd, "TONES"))  cmd_tones();      
   else if (!strcmp(cmd, "DDSOFF")) cmd_ddsoff();    
   else if (!strcmp(cmd, "REBOOT"))  { Serial.println("reboot..."); delay(100);  
                                       rp2040.reboot(); }  
