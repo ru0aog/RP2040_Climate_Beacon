@@ -14,7 +14,8 @@
 #include "vfo_dds.h"  
 #include "vfo_vhf.h"                 // vhf_calibrated_xosc_hz()  
 #include "../led.h"                  // led_set() — маркеры отладки  
-  
+#include "../trx/core_sync.h"        // core_sync_park_core1/unpark_core1 
+
 #include "pico/stdlib.h"  
 #include "hardware/clocks.h"  
 #include "hardware/pll.h"  
@@ -175,21 +176,30 @@ static bool __not_in_flash_func(dds_set_pll_usb)(const DdsPllConfig* cfg,
 // DDSINIT — вход в режим передачи: pll_sys->384 МГц, домены на pll_sys  
 // ----------------------------------------------------------------------------  
   
-bool vfo_dds_enter(void) {  
-    if (dds_inited) return true;  
-    uint32_t xosc = (uint32_t)vhf_calibrated_xosc_hz();  
-  
-    // Повышаем VREG ДО разгона (двухранговый сдвиг — как в tg_set_clk_sys)  
-    vreg_set_voltage(DDS_SYS_VSEL);  
-    busy_wait_us(200);  
-  
-    uint32_t ints = save_and_disable_interrupts();  
-    bool ok = dds_set_pll_sys(DDS_SYS_FBDIV, DDS_SYS_P1, DDS_SYS_P2, DDS_SYS_HZ);  
-    restore_interrupts(ints);  
-    if (!ok) {  
-        vreg_set_voltage(VREG_VOLTAGE_DEFAULT);  
-        return false;  
-    }  
+bool vfo_dds_enter(void) {    
+    if (dds_inited) return true;    
+    uint32_t xosc = (uint32_t)vhf_calibrated_xosc_hz();    
+    
+    // Паркуем Core 1: перестройка pll_sys + BAUDR ломает XIP на Core 1    
+    bool parked = core_sync_park_core1(0);   // 0 = дефолт 200 мс    
+    
+    // Повышаем VREG ДО разгона (двухранговый сдвиг — как в tg_set_clk_sys)    
+    vreg_set_voltage(DDS_SYS_VSEL);    
+    busy_wait_us(500);                       // референс: 500 мкс на стабилизацию    
+    
+    // clk_peri -> pll_usb 48 МГц на время перестройки (как detach_peripheral_clock)    
+    clock_configure(clk_peri, 0,    
+                    CLOCKS_CLK_PERI_CTRL_AUXSRC_VALUE_CLKSRC_PLL_USB,    
+                    48000000u, 48000000u);    
+    
+    uint32_t ints = save_and_disable_interrupts();    
+    bool ok = dds_set_pll_sys(DDS_SYS_FBDIV, DDS_SYS_P1, DDS_SYS_P2, DDS_SYS_HZ);    
+    restore_interrupts(ints);    
+    if (!ok) {    
+        vreg_set_voltage(VREG_VOLTAGE_DEFAULT);    
+        if (parked) core_sync_unpark_core1();    
+        return false;    
+    }    
   
     // clk_usb -> pll_sys/8 = 48 МГц (USB независим от pll_usb)  
     clock_configure(clk_usb, 0,  
@@ -208,9 +218,10 @@ bool vfo_dds_enter(void) {
                     CLOCKS_CLK_PERI_CTRL_AUXSRC_VALUE_CLKSRC_PLL_SYS,  
                     DDS_SYS_HZ, DDS_SYS_HZ);  
   
-    dds_inited = true;  
-    return true;  
-}  
+    if (parked) core_sync_unpark_core1();    
+    dds_inited = true;    
+    return true;    
+}    
   
 // ----------------------------------------------------------------------------  
 // DDSNEAR — гибридный поиск (тот же перебор, что vfo_gp_find_nearest)  
@@ -398,16 +409,12 @@ void __not_in_flash_func(vfo_dds_poll)(void) {
     }  
     poll_cnt++;  
   
-    // Брезенхэм: накопитель 8 бит, переполнение -> +1 LSB делителя  
-    uint32_t old = l_acc;  
-    l_acc += l_step;  
-    uint32_t carry = (l_acc < old) ? 1u : 0u;   // переполнение 32 бит —  
-    // для шага 0..255 нужен 8-битный накопитель:  
-    // (точнее: l_acc &= 0xFF после сложения — см. ниже)  
-    l_acc &= 0xFFu;  
-    carry = (l_acc < (old & 0xFFu)) ? 1u : 0u;  
-  
-    *div_reg = l_div_q8 + carry;  
+    // Брезенхэм: накопитель 8 бит, переполнение -> +1 LSB делителя    
+    uint32_t old = l_acc & 0xFFu;    
+    l_acc = (l_acc + l_step) & 0xFFu;    
+    uint32_t carry = (l_acc < old) ? 1u : 0u;    
+    
+    *div_reg = l_div_q8 + carry;    
 }  
   
 // Ключевание: enable/disable clk_gpout — пин уходит в Z, без глитчей SRC  
@@ -448,13 +455,16 @@ void vfo_dds_exit(void) {
                     CLOCKS_CLK_PERI_CTRL_AUXSRC_VALUE_CLKSRC_PLL_USB,  
                     48000000u, 48000000u);  
   
-    // pll_sys -> номинал 133 МГц, затем vsel -> дефолт (ПОСЛЕ снижения частоты)  
-    uint32_t ints = save_and_disable_interrupts();  
-    dds_set_pll_sys(DDS_SYS_NOM_FBDIV, DDS_SYS_NOM_P1, DDS_SYS_NOM_P2,  
-                    DDS_SYS_NOM_HZ);  
-    restore_interrupts(ints);  
-  
-    vreg_set_voltage(VREG_VOLTAGE_DEFAULT);  
+    // pll_sys -> номинал 133 МГц, затем vsel -> дефолт (ПОСЛЕ снижения частоты)    
+    bool parked = core_sync_park_core1(0);    
+    uint32_t ints = save_and_disable_interrupts();    
+    dds_set_pll_sys(DDS_SYS_NOM_FBDIV, DDS_SYS_NOM_P1, DDS_SYS_NOM_P2,    
+                    DDS_SYS_NOM_HZ);    
+    restore_interrupts(ints);    
+    if (parked) core_sync_unpark_core1();    
+    
+    busy_wait_us(100);                       // референс: пауза перед снижением vsel    
+    vreg_set_voltage(VREG_VOLTAGE_DEFAULT);    
   
     dds_inited = false;  
 }
