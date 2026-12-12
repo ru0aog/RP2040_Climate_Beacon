@@ -11,9 +11,9 @@
  *     clk_gpoutN (делитель 24.8) -> GP21/23/24/25.  
  *   - Сетка тонов: f(tone) = base_hz + tone*step_hz; каждый тон — свой  
  *     div_q8 при фиксированном pll_out (автотюн по pll_usb).  
- *   - Дизер на Core 1 (384 МГц): Σ-Δ переключение clk_gpout.div между  
- *     соседними значениями — дотягивает до ~Гц; спуры отодвинуты на  
- *     десятки МГц от несущей.  
+ *   - Дизер на Core 1 (192 МГц): MASH-1-1 2-го порядка по дробной части    
+ *     clk_gpout.div (±1..2 LSB фракции, 32-битное разрешение) — спуры    
+ *     уходят в ВЧ-шум вместо периодических линий Брезенхэма.    
  *   - Фаза непрерывна: смена div применяется на следующем такте выходного  
  *     цикла без сброса делителя.  
  *   - vfo_dds_exit(): gpout off, домены -> pll_usb 48 МГц,  
@@ -60,13 +60,14 @@ double calibrated_xosc_hz(void);
 
 /* ------------------------------ Конфигурация PLL -------------------------- */  
 /* Раскладка pll_usb + делителя GPOUT (совместима с GpPllConfig) */  
-struct DdsPllConfig {  
-    uint32_t refdiv;        // 1..63  
-    uint32_t fbdiv;         // 16..320  
-    uint32_t p1;            // 1..7 (требуется p1 >= p2 — assert SDK)  
-    uint32_t p2;            // 1..7  
-    uint32_t gpout_div_q8;  // делитель GPOUT 24.8; 256 = 1.0  
-};  
+struct DdsPllConfig {    
+    uint32_t refdiv;        // 1..63    
+    uint32_t fbdiv;         // 16..320    
+    uint32_t p1;            // 1..7 (требуется p1 >= p2 — assert SDK)    
+    uint32_t p2;            // 1..7    
+    uint32_t gpout_div_q8;  // делитель GPOUT 24.8; 256 = 1.0      
+    uint32_t dither_step;   // шаг MASH-1-1, 32 бит (0..2^32-1); 0 = без дизера      
+};     
   
 struct DdsPlan {  
     DdsPllConfig pll;  
@@ -80,12 +81,12 @@ struct DdsPlan {
 #define DDS_MAX_TONES   64  
 #define DDS_TONE_NONE  255  
   
-struct DdsToneParams {    
-    uint32_t div_q8;        // делитель GPOUT для тона (базовое значение)    
-    uint32_t dither_step;   // шаг накопителя Брезенхэма (остаток ниже LSB)    
-    uint32_t frac;          // дробная часть делителя, 0..255 (диагностика)    
-    uint32_t f_act_hz;      // фактическая частота тона, Гц    
-};    
+struct DdsToneParams {      
+    uint32_t div_q8;        // делитель GPOUT для тона (базовое значение)      
+    uint32_t dither_step;   // шаг MASH-1-1, 32 бит (остаток ниже LSB делителя)      
+    uint32_t frac;          // дробная часть делителя, 0..255 (диагностика)      
+    uint32_t f_act_hz;      // фактическая частота тона, Гц      
+};      
   
 /* --------------------------------- API ------------------------------------ */  
   

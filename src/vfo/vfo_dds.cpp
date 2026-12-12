@@ -37,7 +37,7 @@
 // Единственное определение в прошивке (vfo_vhf.cpp переехал в old/).  
 // Калибровка отключена: возвращаем номинал кварца.  
 double calibrated_xosc_hz(void) {  
-    return 12000282.0;   // измерено: +23.5 ppm на 100 МГц
+    return 12000000.0;   // измерено: +23.5 ppm на 100 МГц
 }  
 
 // pll_usb номинал: 12*100/(5*5) = 48 МГц, VCO = 1200 МГц  
@@ -69,11 +69,11 @@ static uint32_t dds_base_hz  = 0;
 static double   dds_step_hz  = 0.0;  
   
 // Атомарный снимок активного тона (Core0 пишет, Core1 читает)  
-static volatile uint32_t dds_target_div_q8 = 256;  
-static volatile uint32_t dds_target_step   = 0;    // шаг Брезенхэма 16 бит (0..65535)    
-static volatile uint32_t dds_target_frac   = 0;    // базовая frac-часть  
-static volatile bool     dds_tone_changed  = false;  
-static volatile bool     dds_dither_reset  = false;  
+static volatile uint32_t dds_target_div_q8 = 256;    
+static volatile uint32_t dds_target_step   = 0;    // шаг MASH-1-1, 32 бит    
+static volatile uint32_t dds_target_frac   = 0;    // базовая frac-часть    
+static volatile bool     dds_tone_changed  = false;    
+static volatile bool     dds_dither_reset  = false;  // только при tune_raw    
   
 // ----------------------------------------------------------------------------  
 // Утилиты  
@@ -268,34 +268,42 @@ DdsPlan vfo_dds_find_nearest(uint32_t freq_hz) {
                         // Эффективный делитель с дизером: dq8 + step/65536.  
                         // Дизер только добавляет (carry -> +1 LSB), поэтому  
                         // при rem<0 притянуть вниз нельзя — step=0.  
-                        double rem = ideal - (double)dq8;          // -1..+1  
-                        uint32_t st = 0;  
-                        if (rem > 0.0) {  
-                            st = (uint32_t)(rem * 65536.0 + 0.5);  
-                            if (st >= 65536u) st = 65535u;  
-                        }  
-                        double eff = (double)dq8 + (double)st / 65536.0;  
+                        double rem = ideal - (double)dq8;          // -1..+1      
+                        uint32_t st = 0;      
+                        if (rem >= 1.0 - 1e-9) {                   // rem~1: перенос в div      
+                            dq8 += 1;      
+                            if (dq8 > 0xFFFFFFULL) continue;       // вышли за 24.8      
+                            st = 0;      
+                        } else if (rem > 0.0) {      
+                            st = (uint32_t)(rem * 4294967296.0 + 0.5);      
+                            if (st == 0u) st = 1u;                 // rem>0 -> минимум 1      
+                        }      
+                        // Snap-to-clean: остаток < ~0.4% LSB — не дизерим      
+                        if (st < (1u << 24)) st = 0;      
+                        double eff = (double)dq8 + (double)st / 4294967296.0;    
                         uint64_t fa = (uint64_t)((double)pll_out * 256.0 / eff + 0.5);  
                         int64_t err = (int64_t)fa - (int64_t)f;    
                         uint64_t aerr = (err < 0) ? (uint64_t)(-err) : (uint64_t)err;  
                         bool clean = ((dq8 & 0xFFu) == 0);  
   
-                        if (aerr < (uint64_t)llabs(best.err_hz)) {  
-                            best.pll.refdiv = refdiv; best.pll.fbdiv = fb;  
-                            best.pll.p1 = p1; best.pll.p2 = p2;  
-                            best.pll.gpout_div_q8 = (uint32_t)dq8;  
-                            best.f_act_hz = (uint32_t)fa;  
-                            best.err_hz = (int32_t)err;  
-                            best.clean = clean; best.valid = true;  
-                        }  
-                        if (clean && aerr < (uint64_t)llabs(best_clean.err_hz)) {  
-                            best_clean.pll.refdiv = refdiv; best_clean.pll.fbdiv = fb;  
-                            best_clean.pll.p1 = p1; best_clean.pll.p2 = p2;  
-                            best_clean.pll.gpout_div_q8 = (uint32_t)dq8;  
-                            best_clean.f_act_hz = (uint32_t)fa;  
-                            best_clean.err_hz = (int32_t)err;  
-                            best_clean.clean = true; best_clean.valid = true;  
-                        }  
+                        if (aerr < (uint64_t)llabs(best.err_hz)) {    
+                            best.pll.refdiv = refdiv; best.pll.fbdiv = fb;    
+                            best.pll.p1 = p1; best.pll.p2 = p2;    
+                            best.pll.gpout_div_q8 = (uint32_t)dq8;    
+                            best.pll.dither_step = st;    
+                            best.f_act_hz = (uint32_t)fa;    
+                            best.err_hz = (int32_t)err;    
+                            best.clean = clean; best.valid = true;    
+                        }    
+                        if (clean && aerr < (uint64_t)llabs(best_clean.err_hz)) {    
+                            best_clean.pll.refdiv = refdiv; best_clean.pll.fbdiv = fb;    
+                            best_clean.pll.p1 = p1; best_clean.pll.p2 = p2;    
+                            best_clean.pll.gpout_div_q8 = (uint32_t)dq8;    
+                            best_clean.pll.dither_step = st;    
+                            best_clean.f_act_hz = (uint32_t)fa;    
+                            best_clean.err_hz = (int32_t)err;    
+                            best_clean.clean = true; best_clean.valid = true;    
+                        }    
                         if (clean && err == 0) return best_clean;  
                     }  
                 }  
@@ -325,23 +333,23 @@ bool vfo_dds_tune_raw(uint8_t pin, const DdsPllConfig* pll) {
     uint32_t out_hz = 0;  
     if (!dds_set_pll_usb(pll, &out_hz)) return false;  
   
-    dds_pll_out_hz = out_hz;      
-    dds_pin = pin;      
-    // f_act по div_q8 без дизера: tune_raw не знает целевую частоту,    
-    // шаг дизера придёт позже через vfo_dds_grid. Точное значение    
-    // показывает plan.f_act_hz из find_nearest (там дизер учтён).    
-    dds_carrier_hz = (double)out_hz * 256.0 / (double)pll->gpout_div_q8;    
-  
-    // clk_gpoutN -> pll_usb, делитель 24.8, enable  
-    clock_configure(dds_clk_idx, 0,  
-                    CLOCKS_CLK_GPOUT0_CTRL_AUXSRC_VALUE_CLKSRC_PLL_USB,  
-                    out_hz, (uint32_t)lrint(dds_carrier_hz));  
-    clocks_hw->clk[dds_clk_idx].div = pll->gpout_div_q8;  // точный делитель  
-  
-    dds_target_div_q8 = pll->gpout_div_q8;  
-    dds_target_step   = 0;  
-    dds_target_frac   = pll->gpout_div_q8 & 0xFFu;  
-    dds_tone_changed  = true;  
+    dds_pll_out_hz = out_hz;        
+    dds_pin = pin;        
+    // f_act с дизером: pll_out/(div_q8 + step/65536) — совпадает с plan.f_act    
+    dds_carrier_hz = (double)out_hz * 256.0 /      
+                     ((double)pll->gpout_div_q8 + (double)pll->dither_step / 4294967296.0);           
+    
+    // clk_gpoutN -> pll_usb, делитель 24.8, enable    
+    clock_configure(dds_clk_idx, 0,    
+                    CLOCKS_CLK_GPOUT0_CTRL_AUXSRC_VALUE_CLKSRC_PLL_USB,    
+                    out_hz, (uint32_t)lrint(dds_carrier_hz));    
+    clocks_hw->clk[dds_clk_idx].div = pll->gpout_div_q8;  // точный делитель    
+    
+    dds_target_div_q8 = pll->gpout_div_q8;    
+    dds_target_step   = pll->dither_step;   // дизер из солвера, не 0    
+    dds_target_frac   = pll->gpout_div_q8 & 0xFFu;    
+    dds_dither_reset  = true;               // накопитель с нуля на новой раскладке    
+    dds_tone_changed  = true;    
   
     gpio_set_function(pin, GPIO_FUNC_GPCK);  
     dds_running = true;  
@@ -370,20 +378,21 @@ bool vfo_dds_grid(uint32_t base_hz, double step_hz, uint8_t ntones) {
         if (fl > 0xFFFFFFu) fl = 0xFFFFFFu;  
         if ((fl & 0xFFu) && fl < 512u) fl = 512;   // дробь при int<2 запрещена  
   
-        DdsToneParams* tp = &dds_tones[t];    
-        tp->div_q8 = fl;    
-        // Остаток ниже LSB делителя -> шаг Брезенхэма 16 бит (0..65535)    
-        double rem = ideal - (double)fl;           // 0..1    
-        uint32_t st = (uint32_t)(rem * 65536.0 + 0.5);    
-        if (st >= 65536u) {                        // rem~1: перенос в div    
-            tp->div_q8 = fl + 1u;    
-            st = 0;    
-        }    
-        tp->dither_step = st;    
-        tp->frac = tp->div_q8 & 0xFFu;    
-        // Средняя частота с учётом дизера: pll_out/(div + step/65536)      
-        tp->f_act_hz = (double)dds_pll_out_hz * 256.0 /      
-                       ((double)tp->div_q8 + (double)st / 65536.0);       
+        DdsToneParams* tp = &dds_tones[t];      
+        tp->div_q8 = fl;      
+        // Остаток ниже LSB делителя -> шаг MASH-1-1, 32 бит      
+        double rem = ideal - (double)fl;           // 0..1      
+        uint32_t st = (uint32_t)(rem * 4294967296.0 + 0.5);      
+        if (rem >= 1.0 - 1e-9) {                   // rem~1: перенос в div      
+            tp->div_q8 = fl + 1u;      
+            st = 0;      
+        }      
+        if (st < (1u << 24)) st = 0;               // snap-to-clean    
+        tp->dither_step = st;      
+        tp->frac = tp->div_q8 & 0xFFu;      
+        // Средняя частота с учётом дизера: pll_out/(div + step/2^32)        
+        tp->f_act_hz = (double)dds_pll_out_hz * 256.0 /        
+                       ((double)tp->div_q8 + (double)st / 4294967296.0);          
     }  
     return true;  
 }  
@@ -393,11 +402,12 @@ bool vfo_dds_grid(uint32_t base_hz, double step_hz, uint8_t ntones) {
 void vfo_dds_set_tone(uint8_t tone_index) {  
     if (tone_index >= dds_ntones) return;  
     const DdsToneParams* tp = &dds_tones[tone_index];  
-    dds_target_div_q8 = tp->div_q8;    
-    dds_target_step   = tp->dither_step;    
-    dds_target_frac   = tp->frac;    
-    dds_dither_reset  = true;    // сброс накопителя Брезенхэма на новом тоне    
-    dds_tone_changed  = true;    
+    dds_target_div_q8 = tp->div_q8;      
+    dds_target_step   = tp->dither_step;      
+    dds_target_frac   = tp->frac;      
+    // Накопители MASH НЕ сбрасываем: смена тона фазово-непрерывна,    
+    // сброс давал бы всплеск фазы на каждом FSK-переходе.    
+    dds_tone_changed  = true;      
 }  
   
 // ----------------------------------------------------------------------------  
@@ -406,41 +416,60 @@ void vfo_dds_set_tone(uint8_t tone_index) {
 // div_q8++ на один такт. Средняя частота = pll_out/(div + step/65536).    
 // ----------------------------------------------------------------------------  
   
-void __not_in_flash_func(vfo_dds_poll)(void) {  
-    if (!dds_running) return;  
-  
-    static uint32_t l_div_q8 = 256;  
-    static uint32_t l_step   = 0;  
-    static uint32_t l_acc    = 0;  
-    static uint32_t poll_cnt = 0;  
-    static volatile uint32_t* div_reg = nullptr;  
-  
-    if (div_reg == nullptr) {  
-        div_reg = &clocks_hw->clk[dds_clk_idx].div;  
-    }  
-  
-    // Разряженный опрос смены тона (раз в 64 итерации — как в tg_poll)  
-    if ((poll_cnt & ((1u << 6) - 1u)) == 0u) {  
-        if (__builtin_expect(dds_tone_changed, 0)) {    
-            div_reg  = &clocks_hw->clk[dds_clk_idx].div;    
-            l_div_q8 = dds_target_div_q8;    
-            l_step   = dds_target_step;    
-            if (dds_dither_reset) {  
-                l_acc = 0;  
-                dds_dither_reset = false;  
-            }  
-            dds_tone_changed = false;  
-        }  
-    }  
-    poll_cnt++;  
-  
-    // Брезенхэм: накопитель 16 бит, переполнение -> +1 LSB делителя      
-    uint32_t old = l_acc & 0xFFFFu;      
-    l_acc = (l_acc + l_step) & 0xFFFFu;      
-    uint32_t carry = (l_acc < old) ? 1u : 0u;      
-      
-    *div_reg = l_div_q8 + carry;      
-}  
+// MASH-1-1 (2-й порядок), порт уравнений из old/tonegen.cpp:    
+//   carry1 = overflow(acc1 += step)    
+//   carry2 = overflow(acc2 += acc1)      // acc2 интегрирует ОСТАТОК 1-й ступени    
+//   correction = carry1 + carry2 - carry2_prev   // -1..+2 LSB фракции    
+// Накопители 32 бита -> разрешение f/(div*2^32); noise shaping выносит    
+// шум квантования в ВЧ, где он фильтруется. Накопители живут между тонами    
+// (фазово-непрерывный FSK), сброс — только при новой раскладке (tune_raw).    
+void __not_in_flash_func(vfo_dds_poll)(void) {    
+    if (!dds_running) return;    
+    
+    static uint32_t l_div_q8     = 256;    
+    static uint32_t l_step       = 0;    
+    static uint32_t l_acc1       = 0;    
+    static uint32_t l_acc2       = 0;    
+    static uint32_t l_carry2_prv = 0;    
+    static uint32_t poll_cnt     = 0;    
+    static volatile uint32_t* div_reg = nullptr;    
+    
+    if (div_reg == nullptr) {    
+        div_reg = &clocks_hw->clk[dds_clk_idx].div;    
+    }    
+    
+    // Разряженный опрос смены тона (раз в 64 итерации — как в tg_poll)    
+    if ((poll_cnt & ((1u << 6) - 1u)) == 0u) {    
+        if (__builtin_expect(dds_tone_changed, 0)) {      
+            div_reg  = &clocks_hw->clk[dds_clk_idx].div;      
+            l_div_q8 = dds_target_div_q8;      
+            l_step   = dds_target_step;      
+            if (dds_dither_reset) {          // только tune_raw    
+                l_acc1 = 0; l_acc2 = 0; l_carry2_prv = 0;    
+                dds_dither_reset = false;    
+            }    
+            dds_tone_changed = false;    
+        }    
+    }    
+    poll_cnt++;    
+    
+    if (!l_step) {                    // CLEAN-тон: делитель статичен    
+        *div_reg = l_div_q8;    
+        return;    
+    }    
+    
+    // MASH-1-1: вторая ступень интегрирует остаток первой    
+    uint32_t carry1 = __builtin_add_overflow(l_acc1, l_step, &l_acc1) ? 1u : 0u;    
+    uint32_t carry2 = __builtin_add_overflow(l_acc2, l_acc1, &l_acc2) ? 1u : 0u;    
+    int32_t corr = (int32_t)carry1 + (int32_t)carry2 - (int32_t)l_carry2_prv;    
+    l_carry2_prv = carry2;    
+    
+    // corr в -1..+2; применяем к младшим 8 битам делителя с переносом    
+    int32_t div = (int32_t)l_div_q8 + corr;    
+    if (div < 512) div = 512;         // дробь при int<2 запрещена    
+    if (div > 0xFFFFFF) div = 0xFFFFFF;    
+    *div_reg = (uint32_t)div;    
+}    
   
 // Ключевание: enable/disable clk_gpout — пин уходит в Z, без глитчей SRC  
 void vfo_dds_key(bool on) {  

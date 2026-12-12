@@ -63,7 +63,7 @@ static void cmd_help() {
   Serial.println(F("CARRIER <clk> <freq_hz> | CARRIER OFF — тестовая несущая"));  
   Serial.println(F("DDSINIT — вход в TX-режим: pll_sys=192 MHz, pll_usb free"));          
   Serial.println(F("DDSNEAR <freq_hz> — ближайшая частота DDS: расчёт + запуск на GP21"));            
-  Serial.println(F("DDSRAW <pin> <refdiv> <fbdiv> <p1> <p2> <div_q8> — раскладка + запуск"));          
+  Serial.println(F("DDSRAW <pin> <refdiv> <fbdiv> <p1> <p2> <div_q8> [dstep] — раскладка + запуск"));             
   Serial.println(F("DDSGRID <base_hz> <step_hz> <ntones> — сетка тонов (после DDSRAW)"));
   Serial.println(F("DDSTONE <idx> — переключить тон сетки (после DDSGRID)"));
   Serial.println(F("DDSOFF — стоп: gpout off, pll_usb -> 48 MHz"));
@@ -530,9 +530,9 @@ static void cmd_ddsnear(const char* arg) {
     Serial.println(F("DDSNEAR: tune_raw отклонил раскладку"));    
     return;    
   }    
-  uint32_t xosc = 12000000u;   // калибровка XOSC отключена — номинал кварца    
-  uint32_t vco_hz = (uint32_t)((uint64_t)xosc * p.pll.fbdiv /    
-                               (p.pll.refdiv ? p.pll.refdiv : 1));    
+  uint32_t xosc = (uint32_t)calibrated_xosc_hz();   // тот же источник, что в солвере  
+  uint32_t vco_hz = (uint32_t)((uint64_t)xosc * p.pll.fbdiv /      
+                               (p.pll.refdiv ? p.pll.refdiv : 1));      
   Serial.printf("f=%lu -> pll_usb: refdiv=%lu fbdiv=%lu p1=%lu p2=%lu VCO=%lu MHz\r\n",    
                 f,    
                 (unsigned long)p.pll.refdiv,    
@@ -552,23 +552,24 @@ static void cmd_ddsnear(const char* arg) {
   
 // DDSRAW <pin> <refdiv> <fbdiv> <p1> <p2> <div_q8> — раскладка + запуск несущей.  
 static void cmd_ddsraw(const char* arg) {  
-  unsigned long pin = 0, rd = 0, fb = 0, p1 = 0, p2 = 0, dq8 = 0;  
-  if (sscanf(arg, "%lu %lu %lu %lu %lu %lu",  
-             &pin, &rd, &fb, &p1, &p2, &dq8) != 6) {  
-    Serial.println(F("Формат: DDSRAW <pin 21/23/24/25> <refdiv> <fbdiv> <p1> <p2> <div_q8>"));  
-    return;  
-  }  
-  if (vfo_dds_running()) {  
-    Serial.println(F("DDSRAW: уже работает — сначала DDSOFF"));  
-    return;  
-  }  
-  if (!vfo_dds_inited()) {  
-    Serial.println(F("DDSRAW: сначала DDSINIT — иначе pll_usb занят clk_usb"));  
-    return;  
-  }  
-  DdsPllConfig pll; memset(&pll, 0, sizeof(pll));  
-  pll.refdiv = rd; pll.fbdiv = fb; pll.p1 = p1; pll.p2 = p2;  
-  pll.gpout_div_q8 = (uint32_t)dq8;  
+  unsigned long pin = 0, rd = 0, fb = 0, p1 = 0, p2 = 0, dq8 = 0, dst = 0;    
+  int n = sscanf(arg, "%lu %lu %lu %lu %lu %lu %lu",    
+                 &pin, &rd, &fb, &p1, &p2, &dq8, &dst);    
+  if (n < 6 || dst > 65535UL) {    
+    Serial.println(F("Формат: DDSRAW <pin 21/23/24/25> <refdiv> <fbdiv> <p1> <p2> <div_q8> [dither_step 0..65535]"));    
+    return;    
+  }    
+  if (!vfo_dds_inited()) {    
+    Serial.println(F("DDSRAW: сначала DDSINIT — иначе pll_usb занят clk_usb"));    
+    return;    
+  }    
+  if (vfo_dds_running()) {      
+    vfo_dds_exit();   // гасим предыдущую раскладку, как в DDSNEAR      
+  }    
+  DdsPllConfig pll; memset(&pll, 0, sizeof(pll));    
+  pll.refdiv = rd; pll.fbdiv = fb; pll.p1 = p1; pll.p2 = p2;    
+  pll.gpout_div_q8 = (uint32_t)dq8;    
+  pll.dither_step  = (uint32_t)dst;   // 0 = без дизера (по умолчанию)    
   if (!vfo_dds_tune_raw((uint8_t)pin, &pll)) {  
     Serial.println(F("DDSRAW: параметры вне допустимых диапазонов (DDSINIT выполнен?)"));  
     return;  
