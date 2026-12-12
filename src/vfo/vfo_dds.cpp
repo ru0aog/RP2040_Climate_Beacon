@@ -746,13 +746,11 @@ void vfo_dds_init(unsigned long base_freq_hz, double step_hz) {
         dds_spin_lock = spin_lock_init(lock_id);  
     }  
   
-    // Автотюн: при boost — до потолка, иначе в пределах номинала  
-    PllConfig target_pll;  
-    if (dds_clk_boosted) {  
-        target_pll = vfo_dds_find_optimal_pll(base_freq_hz, DDS_CLK_SYS_MAX_HZ);  
-    } else {  
-        target_pll = vfo_dds_find_optimal_pll(base_freq_hz, DDS_CLK_SYS_NOMINAL_HZ);  
-    }  
+    // Автотюн: всегда до аппаратного потолка — метрика сама выберет  
+    // лучший clk_sys (включая разгон, если он даёт чище спектр/больший D).  
+    // vsel под частоту применяется в set_clk_sys.  
+    PllConfig target_pll =  
+        vfo_dds_find_optimal_pll(base_freq_hz, DDS_CLK_SYS_MAX_HZ);  
   
     uint32_t selected_vsel = target_pll.vsel;  
     if (selected_vsel == 0 || selected_vsel < (uint32_t)VREG_VOLTAGE_1_10) {  
