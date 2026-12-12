@@ -338,7 +338,7 @@ static void cmd_rttyloop(const char* args) {
   }    
   unsigned long f = 0;    
   int n = sscanf(args, "%lu", &f);    
-  if (n != 1 || f < 8000UL || f > 145000000UL) {    
+  if (n != 1 || f < 8000UL || f > 256000000UL) {    
     Serial.println(F("Формат: RTTYLOOP <freq_hz> [INV] <текст>"));    
     return;    
   }    
