@@ -7,15 +7,6 @@
  *  дизерится MASH-1-1 + RPDF/TPDF на Core 1 (тело — vfo_dds_poll(),  
  *  вызывается из loop1). Автотюн перебирает pll_sys (refdiv×fbdiv×p1×p2)  
  *  с метрикой спуров — clk_sys подстраивается под целевую частоту.  
- *  
- *  Отличия от референса:  
- *   - нет термогварда, квадратуры, OCTEST/SHURM, энкодера, ДПФ;  
- *   - Core 1 не запускается отдельно — vfo_dds_poll() крутится в loop1(),  
- *     парковка на время перестройки PLL через core_sync_park_core1();  
- *   - калибровка XOSC — проектная calibrated_xosc_hz() (vfo_1tone.h);  
- *   - лимиты clk_sys/VCO — константы (persist_clock_limits не перенесён);  
- *   - clk_usb НЕ трогаем: автотюн крутит pll_sys, USB на pll_usb живёт;  
- *     clk_peri на время перестройки уходит на pll_usb (как в референсе).  
  * ============================================================================  
  */  
   
@@ -42,11 +33,8 @@
 // ----------------------------------------------------------------------------  
 // Лимиты (в референсе — из flash persist_clock_limits; здесь константы)  
 // ----------------------------------------------------------------------------  
-#define DDS_CLK_SYS_NOMINAL_HZ  133000000ULL   // номинал шины  
-#define DDS_CLK_SYS_MIN_HZ      100000000ULL   // нижняя граница скана  
-#define DDS_CLK_SYS_MAX_HZ      400000000ULL   // потолок clk_sys (overclock)  
-#define DDS_PLL_VCO_MIN_HZ      750000000ULL   // даташит  
-#define DDS_PLL_VCO_MAX_HZ      2400000000ULL  // overclock-лимит VCO  
+// DDS_CLK_SYS_MIN/MAX_HZ, DDS_PLL_VCO_MIN/MAX_HZ — в vfo_dds.h    
+#define DDS_CLK_SYS_NOMINAL_HZ  133000000ULL   // номинал шины    
   
 // ----------------------------------------------------------------------------  
 // Константы метрики автотюна (как в референсе)  
@@ -56,8 +44,10 @@
 #define DDS_DMIN_CEILING       280000000ULL // гейт близкой гребёнки дизера  
 #define DDS_K8_BELT            (1u << 25)   // пояс отсечения у якорей k/8  
 #define DDS_SPUR_HORIZON_HZ    3000000ULL   // спур ближе 3 МГц — штраф за уровень  
-#define DDS_SIMPLE_FRAC_INT_MAX 56u         // вето простых дробей при int<=56  
-  
+
+PllConfig dds_pll_overclock = { 133, 6, 2, 133000000ULL,  
+                                (uint32_t)VREG_VOLTAGE_DEFAULT, false, 1 };  
+
 // ----------------------------------------------------------------------------  
 // Типы  
 // ----------------------------------------------------------------------------  
@@ -108,8 +98,8 @@ static bool         dds_pio_loaded = false;
 int                 dds_pin_freq_out = 21;  // пин меандра (GP21 по умолчанию)  
   
 // Таблица тонов в RAM (горячий доступ из poll)  
-VfoParameters __attribute__((section(".time_critical.dds_tones")))  
-    dds_tones[DDS_TONES_COUNT];  
+VfoParameters __attribute__((section(".time_critical.vfo_tones")))    
+    dds_tones[DDS_TONES_COUNT];    
   
 static uint8_t          dds_active_tone = DDS_TONE_NONE;  
 static volatile bool    dds_tone_changed = false;  
@@ -132,7 +122,7 @@ static volatile bool dds_inited  = false;    // модуль инициализ�
 #define DDS_RAND_SEED_INIT 0xACE1u  
 static volatile uint32_t dds_xorshift_state = DDS_RAND_SEED_INIT;  
   
-static uint32_t dds_current_clk_sys_hz = 0;   // 0 = не измерен    
+uint64_t dds_current_clk_sys_hz = 0;   // 0 = не измерен (extern в .h)    
 static uint64_t dds_base_mhz = 0;           // базовый тон сетки, мГц  
 static uint64_t dds_step_mhz = 0;           // шаг сетки, мГц  
 static uint32_t dds_current_freq_hz = 0;    // диагностика  
@@ -822,8 +812,9 @@ void __not_in_flash_func(vfo_dds_set_tone_instant)(uint8_t tone_index) {
     dds_step            = dds_tones[tone_index].dds_step;  
   
     // Глубина FRAC-дизера по величине делителя (как в референсе)  
-    if (dds_narrowband_mode) {  
-        dds_frac_dither_mask = 0x00u;   // узкая полоса: чистые линии  
+    if (dds_narrowband_mode) {    
+        dds_frac_dither_mask = 0x00u;   // узкая полоса: чистые линии    
+        dds_step = 0;                   // и MASH не крутим — статичный делитель 
     } else if (dds_target_pio_int >= 38) {  
         dds_frac_dither_mask = 0x03u;   // ±3 (НЧ)  
     } else if (dds_target_pio_int >= 19) {  
@@ -941,8 +932,8 @@ static bool pdds_eng_prepare_grid(uint64_t base_mHz, uint64_t step_mHz,
     uint32_t base_hz = (uint32_t)(base_mHz / 1000ULL);  
     double step_hz   = (double)step_mHz / 1000.0;  
     // Полная инициализация: автотюн pll_sys + таблица тонов  
-    vfo_dds_init(base_hz, step_hz);  
-    return true;  
+    vfo_dds_init(base_hz, step_hz);    
+    return dds_inited;    
 }  
   
 static bool pdds_eng_start(void) {  
@@ -962,7 +953,7 @@ static bool pdds_eng_set_tone(uint8_t idx) {
   
 static void pdds_eng_poll(void) { /* дизер в vfo_dds_poll() на Core 1 */ }  
   
-static bool pdds_eng_is_ready(void) { return true; }  
+static bool pdds_eng_is_ready(void) { return dds_inited; }    
   
 static uint64_t pdds_eng_actual_mHz(void) {  
     // f_act тона0 = clk_sys / (2·D), D = int + frac/256 + step/(256·2^32)  

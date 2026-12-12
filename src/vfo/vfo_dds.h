@@ -42,9 +42,9 @@
 #define DDS_CLK_SYS_MAX_HZ      420000000ULL  // АБСОЛЮТНЫЙ аппаратный барьер clk_sys  
 #define DDS_PLL_VCO_MAX_HZ     4300000000ULL  // АБСОЛЮТНЫЙ барьер VCO pll_sys  
 #define DDS_FLASH_SCK_MAX_HZ     50000000ULL  // потолок clk_peri для flash SCK  
+#define DDS_PLL_VCO_MIN_HZ      750000000ULL  // даташит: VCO 750..1600 МГц
   
-#define DDS_SIMPLE_FRAC_INT_MAX  50   // выше этого int вето простых дробей  
-                                    // не применяется (НЧ: 1/2 на железе чисто)  
+#define DDS_SIMPLE_FRAC_INT_MAX  56u  // вето простых дробей при int<=56 (как в референсе)  
   
 /* ------------------------------ Конфигурация PLL -------------------------- */  
 // Раскладка pll_sys (как в референсе): fbdiv/postdiv + вычисленный clk_sys.  
@@ -119,9 +119,11 @@ extern volatile uint8_t dds_narrowband_mode;   // 1 = дизер выключе�
 void vfo_dds_clk_boost_enter(uint32_t target_freq_hz);  
 void vfo_dds_clk_boost_exit(void);  
   
-/* Тело дизера MASH-1-1 — вызывать из loop1() на Core 1 каждый цикл.  
-   Пишет sm.clkdiv каждую итерацию при активной генерации. */  
+/* Тело дизера MASH-1-1 — вызывать из loop1() на Core 1 каждый цикл. */  
 void vfo_dds_poll(void);  
+  
+/* Полный сброс MASH-накопителей — только при init/перестройке PLL. */  
+void vfo_dds_dither_reset(void);  
   
 /* Диагностика */  
 bool     vfo_dds_running(void);    // генерация активна (key_down)  
