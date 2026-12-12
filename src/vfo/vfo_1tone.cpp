@@ -268,10 +268,15 @@ DdsPlan vfo_1tone_find_nearest(uint32_t freq_hz) {
                     // Идеальный делитель 24.8 для этой частоты — нужен  
                     // для остатка дизера (16 бит, как в vfo_1tone_grid)  
                     double ideal = (double)pll_out * 256.0 / (double)f;  
-                    for (int c = 0; c < 4; c++) {    
-                        uint64_t dq8 = cand[c];    
-                        if (dq8 < 256 || dq8 > 0xFFFFFFULL) continue;    
-                        if ((dq8 & 0xFFu) && dq8 < 512) continue; // дробь при int<2    
+                    for (int c = 0; c < 4; c++) {      
+                        uint64_t dq8 = cand[c];      
+                        if (dq8 < 256 || dq8 > 0xFFFFFFULL) continue;      
+                        if ((dq8 & 0xFFu) && dq8 < 512) continue; // дробь при int<2  
+                        // Гейт на малый делитель: при D<16 один LSB frac  
+                        // = f/(256*D) > ~f/4096 — на 21 МГц это >5 кГц,  
+                        // тоны FSK (170 Гц) не развести ни узлами, ни  
+                        // дизером. Как в vfo_dds: гейт pll_out*int.  
+                        if (dq8 < 16u * 256u) continue;  
                         // Эффективный делитель с дизером: dq8 + step/65536.  
                         // Дизер только добавляет (carry -> +1 LSB), поэтому  
                         // при rem<0 притянуть вниз нельзя — step=0.  
@@ -494,7 +499,8 @@ void vfo_1tone_exit(void) {
     // clk_usb/adc/rtc на pll_sys — сброс pll_usb никому не мешает.    
     pll_init(pll_usb, 1, 1200000000u, DDS_USB_NOM_P1, DDS_USB_NOM_P2);    
     
-    // pll_sys остаётся на 384 МГц, vsel на 1.30 В — разгон постоянный.  
+    // pll_sys остаётся на DDS_SYS_HZ (192 МГц), vsel на DDS_SYS_VSEL —  
+    // разгон постоянный.  
     // dds_inited НЕ сбрасываем: enter выполняется один раз из setup(),  
     // повторный вызов при живом USB пересадил бы clk_usb и уронил порт.  
 }  
@@ -532,7 +538,11 @@ static bool dds_eng_prepare_grid(uint64_t base_mHz, uint64_t step_mHz, uint8_t n
     uint32_t base_hz = (uint32_t)(base_mHz / 1000ULL);  
   
     // Солвер по базовому тону: общий pll_out для всей сетки.  
-    // Тоны близкие (170 Гц), один pll_out покрывает всех.  
+    // ВАРИАНТ «по центру сетки» отклонён: метрика выбирала pll_out с  
+    // малым D (~12.7), где один LSB frac = 3.2 кГц >> шага тонов 170 Гц —  
+    // оба тона снапились на один узел div_q8 и слиплись в одну частоту.  
+    // По базовому тону метрика берёт pll_out~600 МГц (D~28-44), тоны  
+    // разводятся по соседним узлам + step.  
     DdsPlan plan = vfo_1tone_find_nearest(base_hz);  
     if (!plan.valid) return false;  
   
@@ -540,6 +550,9 @@ static bool dds_eng_prepare_grid(uint64_t base_mHz, uint64_t step_mHz, uint8_t n
     uint64_t xosc = (uint64_t)calibrated_xosc_hz();  
     uint64_t pll_out = xosc * plan.pll.fbdiv /  
                        ((uint64_t)plan.pll.refdiv * plan.pll.p1 * plan.pll.p2);  
+  
+    Serial.printf("[1T] grid: base=%lu Hz pll_out=%lu\n",  
+                  (unsigned long)base_hz, (unsigned long)pll_out);  
   
     // Для каждого тона — свой div_q8 + step при том же pll_out  
     for (uint8_t i = 0; i < ntones; i++) {  
@@ -561,9 +574,21 @@ static bool dds_eng_prepare_grid(uint64_t base_mHz, uint64_t step_mHz, uint8_t n
         dds_tone_step[i]   = st;  
         dds_tone_hz[i]     = (double)pll_out * 256.0 /  
                              ((double)dq8 + (double)st / 4294967296.0);  
-        Serial.printf("[1T] tone%u: f=%.0f div_q8=%lu step=%lu f_act=%.1f\n",  
-                      (unsigned)i, f_i,  
-                      (unsigned long)dq8, (unsigned long)st, dds_tone_hz[i]);  
+  
+        // Размах дизера: сдвиг мгновенной частоты на 1 LSB frac делителя.  
+        // swing ~ f/(256*D); MASH даёт коррекцию -1..+2 -> полка ~±2*swing.  
+        double D = (double)dq8 / 256.0 + (double)st / (256.0 * 4294967296.0);  
+        double swing = (D > 0.0)  
+            ? (double)pll_out / (2.0 * D) -  
+              (double)pll_out / (2.0 * (D + 1.0 / 256.0))  
+            : 0.0;  
+  
+        Serial.printf("[1T] tone%u: f=%lu div_q8=%lu step=%lu f_act=%lu swing=%lu Hz/frac\n",  
+                      (unsigned)i,  
+                      (unsigned long)(f_i + 0.5),  
+                      (unsigned long)dq8, (unsigned long)st,  
+                      (unsigned long)(dds_tone_hz[i] + 0.5),  
+                      (unsigned long)(swing + 0.5));  
     }  
     dds_ntones = ntones;  
   
