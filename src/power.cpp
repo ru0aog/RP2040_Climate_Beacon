@@ -54,8 +54,8 @@ void power_enter_idle() {
   //    power.cpp не знает внутреннее устройство DDS — только  
   //    публичные точки vfo_dds_release()/core_sync.  
   if (vfo_active_backend() == VFO_BACKEND_DDS) {  
-    extern void vfo_dds_release(void);  
-    vfo_dds_release();              // tonegen_key(false) + clk_boost_exit  
+    extern void vfo_1tone_release(void); // vfo_1tone.cpp  
+    vfo_1tone_release();  
     // Core 1 остаётся в loop1() и обслуживает запросы парковки —  
     // полного сна ядра нет, но MASH-дизер остановлен.  
   }  

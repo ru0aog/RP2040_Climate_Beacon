@@ -41,6 +41,6 @@ bool vfo_is_ready();
 // остановлен вызывающим через TX_ABORT.  
 bool vfo_fallback();  
 
-void vfo_dds_release(void);              // снять boost clk_sys (только DDS-бэкенд)  
+void vfo_1tone_release(void);             // снять boost clk_sys (только DDS-бэкенд)  
 void vfo_si5351_set_deadline(uint64_t t_us);  // граница символа для Si5351  
 

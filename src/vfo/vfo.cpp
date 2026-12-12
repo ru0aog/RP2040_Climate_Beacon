@@ -116,7 +116,7 @@ bool vfo_fallback() {
   if (s_eng) s_eng->stop();    
   // Уходим с DDS — снять boost clk_sys (no-op, если бэкенд не DDS    
   // или boost не поднимался)    
-  if (s_active == VFO_BACKEND_DDS) vfo_dds_release();    
+  if (s_active == VFO_BACKEND_DDS) vfo_1tone_release();  
   s_keyed = false;    
   s_eng = nullptr;    
   s_active = VFO_BACKEND_NONE;    
