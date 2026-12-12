@@ -879,15 +879,13 @@ static void cmd_ddsraw(const char* arg) {
 // DDSGRID <base_hz> <step_hz> <ntones> — сетка тонов поверх текущей раскладки.  
 // Требует DDSRAW: pll_out берётся из активной конфигурации.  
 static void cmd_ddsgrid(const char* arg) {  
-  unsigned long base = 0; double step = 0; unsigned long nt = 0;  
-  // %lf в sscanf может быть не слинкован — step парсим как целое в мГц  
-  long step_mhz = 0;  
-  int n = sscanf(arg, "%lu %ld %lu", &base, &step_mhz, &nt);  
-  if (n != 3 || !base || nt < 1 || nt > DDS_MAX_TONES) {  
-    Serial.println(F("Формат: DDSGRID <base_hz> <step_mHz> <ntones 1..64>"));  
+  unsigned long base = 0, step_hz = 0, nt = 0;  
+  int n = sscanf(arg, "%lu %lu %lu", &base, &step_hz, &nt);  
+  if (n != 3 || !base || !step_hz || nt < 1 || nt > DDS_MAX_TONES) {  
+    Serial.println(F("Формат: DDSGRID <base_hz> <step_hz> <ntones 1..64>"));  
     return;  
   }  
-  step = (double)step_mhz / 1000.0;  
+  double step = (double)step_hz;  
   if (!vfo_dds_running()) {  
     Serial.println(F("DDSGRID: сначала DDSRAW — нужна активная раскладка pll_usb"));  
     return;  
@@ -896,13 +894,13 @@ static void cmd_ddsgrid(const char* arg) {
     Serial.println(F("DDSGRID: тон вне диапазона делителя"));  
     return;  
   }  
-  Serial.printf("DDS grid: base=%lu Hz step=%ld mHz n=%lu (set_tone через тест)\r\n",  
-                base, step_mhz, nt);  
+  Serial.printf("DDS grid: base=%lu Hz step=%lu Hz n=%lu (set_tone через тест)\r\n",  
+                base, step_hz, nt);  
 }  
   
 static void cmd_ddsoff() {  
   vfo_dds_exit();  
-  Serial.println(F("DDS off: pll_sys -> 133 MHz, vsel -> default, домены -> boot"));  
+  Serial.println(F("DDS off: gpout off, pll_usb -> 48 MHz (pll_sys 192 MHz сохраняется)"));  
 }  
 
 static void serial_cmd_exec(char* cmd) {        
