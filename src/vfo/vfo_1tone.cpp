@@ -551,8 +551,12 @@ static bool dds_eng_prepare_grid(uint64_t base_mHz, uint64_t step_mHz, uint8_t n
         DdsPlan cand = vfo_1tone_find_nearest(anchor_hz);  
         if (!cand.valid) continue;  
   
-        uint64_t c_out = (xosc / cand.pll.refdiv) * cand.pll.fbdiv /  
-                         ((uint64_t)cand.pll.p1 * cand.pll.p2);  
+        // Та же формула, что в dds_set_pll_usb: умножение ДО деления.  
+        // (xosc/refdiv)*fbdiv усекает дробь до умножения — pll_out  
+        // расходится с реальным на десятки Гц, и таблица step  
+        // перестаёт соответствовать железу.  
+        uint64_t c_out = (xosc * cand.pll.fbdiv) /  
+                         ((uint64_t)cand.pll.refdiv * cand.pll.p1 * cand.pll.p2);  
         if (c_out == 0) continue;  
   
         // Худший step_dist по всем тонам при этом pll_out.  
@@ -575,6 +579,7 @@ static bool dds_eng_prepare_grid(uint64_t base_mHz, uint64_t step_mHz, uint8_t n
             else if (st > (0xFFFFFFFFu - (1u << 26))) { dq8 += 1; st = 0; }  
             if (dq8 < 256 || dq8 > 0xFFFFFFULL) { cand_ok = false; break; }  
             if ((dq8 & 0xFFu) && dq8 < 512) { cand_ok = false; break; }  
+            if (dq8 < 16u * 256u) { cand_ok = false; break; }  // D<16 — как в солвере  
             uint32_t dist = (st < (0xFFFFFFFFu - st)) ? st : (0xFFFFFFFFu - st);    
             if (dist > worst) worst = dist;    
         }    
