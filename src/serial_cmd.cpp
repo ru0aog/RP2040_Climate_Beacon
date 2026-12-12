@@ -62,6 +62,9 @@
 #include <hardware/flash.h>    
 #include <pico/platform.h>   // XIP_BASE   
 #include "tusb.h"   // tud_cdc_available, tud_cdc_read_char
+#include "hardware/vreg.h"
+#include "hardware/structs/vreg_and_chip_reset.h"
+#include "hardware/structs/ssi.h"
 #include <Adafruit_TinyUSB.h>
 
 extern BeaconRuntime rt;    
@@ -138,7 +141,17 @@ static void cmd_status() {
   Serial.printf("clk_sys=%lu clk_usb=%lu clk_rtc=%lu\r\n",  
       (unsigned long)clock_get_hz(clk_sys),  
       (unsigned long)clock_get_hz(clk_usb),  
-      (unsigned long)clock_get_hz(clk_rtc));    
+      (unsigned long)clock_get_hz(clk_rtc));
+uint32_t vsel = (vreg_and_chip_reset_hw->vreg & VREG_AND_CHIP_RESET_VREG_VSEL_BITS)  
+                >> VREG_AND_CHIP_RESET_VREG_VSEL_LSB;  
+Serial.printf("vsel=0x%02lx (~%lu mV)\r\n",  
+    (unsigned long)vsel,  
+    (unsigned long)(550 + 50 * vsel));   // 0x0b->1100, 0x0f->1300  
+
+uint32_t baudr = ssi_hw->baudr & 0xFFu;   // SCKDV — биты [7:0]  
+Serial.printf("clk_flash=%lu Hz (BAUDR=%lu)\r\n",  
+    (unsigned long)(baudr ? clock_get_hz(clk_sys) / baudr : 0),  
+    (unsigned long)baudr);
 }    
   
 static void cmd_fmtable() {  

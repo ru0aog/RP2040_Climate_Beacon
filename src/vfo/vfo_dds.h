@@ -46,13 +46,13 @@
 #define DDS_CLEAN_ERR_HZ        10         // чистый узел при |err| <= 10 Гц  
   
 /* Профиль разгона на время передачи */  
-#define DDS_SYS_OC_HZ    384000000ULL      // clk_sys в режиме передачи  
-#define DDS_SYS_OC_FBDIV       96u         // VCO = 12М*96/... см. .cpp  
-#define DDS_SYS_OC_P1           3u  
-#define DDS_SYS_OC_P2           1u  
-#define DDS_SYS_OC_VSEL  VREG_VOLTAGE_1_30  
+#define DDS_SYS_HZ      192000000ULL  
+#define DDS_SYS_FBDIV    96u  
+#define DDS_SYS_P1        6u  
+#define DDS_SYS_P2        1u  
+#define DDS_SYS_VSEL    VREG_VOLTAGE_1_15 
 #define DDS_SYS_NOM_HZ   133000000ULL      // возврат при выходе  
-  
+
 /* ------------------------------ Конфигурация PLL -------------------------- */  
 /* Раскладка pll_usb + делителя GPOUT (совместима с GpPllConfig) */  
 struct DdsPllConfig {  

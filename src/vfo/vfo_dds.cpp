@@ -34,13 +34,6 @@
 // Константы доменов  
 // ----------------------------------------------------------------------------  
   
-// pll_sys рабочий (TX): 12 МГц * 96 / (3*1) = 384 МГц, VCO = 1152 МГц  
-#define DDS_SYS_FBDIV   96u  
-#define DDS_SYS_P1      3u  
-#define DDS_SYS_P2      1u  
-#define DDS_SYS_HZ      384000000u  
-#define DDS_SYS_VSEL    VREG_VOLTAGE_1_30  
-  
 // pll_usb номинал: 12*100/(5*5) = 48 МГц, VCO = 1200 МГц  
 #define DDS_USB_NOM_FBDIV  100u  
 #define DDS_USB_NOM_P1     5u  
@@ -198,13 +191,10 @@ bool vfo_dds_enter(void) {
         return false;    
     }    
   
-    // clk_usb -> pll_sys/8 = 48 МГц.  
-    // Вызывается из setup() ДО старта TinyUSB — пересадка безопасна,  
-    // стек поднимется уже на pll_sys. НЕ вызывать при живом USB:  
-    // глитч auxsrc вешает контроллер, tud_init его не поднимает.  
-    clock_configure(clk_usb, 0,      
-                    CLOCKS_CLK_USB_CTRL_AUXSRC_VALUE_CLKSRC_PLL_SYS,      
-                    DDS_SYS_HZ, DDS_USB_HZ);      
+    // clk_usb -> pll_sys/3 = 48 МГц (144/3, как в vfo_gpout)  
+    clock_configure(clk_usb, 0,  
+                    CLOCKS_CLK_USB_CTRL_AUXSRC_VALUE_CLKSRC_PLL_SYS,  
+                    DDS_SYS_HZ, DDS_USB_HZ);  
     busy_wait_us(50);                    // клок стабилизировался      
   
     clock_configure(clk_adc, 0,    
