@@ -39,9 +39,10 @@ extern uint8_t  g_tx_mode_override; // 0xFF = мода задачи/дефолт
 extern bool     g_rtty_invert;      // инверсия mark/space для RTTY (главный файл)  
 extern char     g_tx_text[64];      // текст посылки для RTTY (главный файл)  
 extern uint8_t  g_rsid_code;        // код RSID для RSIDTX (главный файл)    
-  
+extern uint8_t  g_cw_wpm;           // скорость CW, WPM (главный файл)
+
 static void cmd_fmap(void);         // определение в конце файла    
-  
+
 // ----------------------------------------------------------------------------    
 // Приём строки    
 // ----------------------------------------------------------------------------    
@@ -71,7 +72,9 @@ static void cmd_help() {
   Serial.println(F("TXLOOP [freq_hz] — непрерывная JTTY-посылка, TXSTOP — стоп"));    
   Serial.println(F("RTTYTX <freq_hz> [INV] <текст> — RTTY-45 посылка"));    
   Serial.println(F("RTTYLOOP <freq_hz> [INV] <текст> — RTTY-45 по кольцу до TXSTOP"));
-  Serial.println(F("RSIDTX <freq_hz> <код> — RSID-маркер (RTTY-45 = 39)"));    
+  Serial.println(F("RSIDTX <freq_hz> <код> — RSID-маркер (RTTY-45 = 39)"));
+  Serial.println(F("CWTX <freq_hz> [WPM] <текст> — CW-посылка (A1A)"));    
+  Serial.println(F("CWLOOP <freq_hz> [WPM] <текст> — CW по кольцу до TXSTOP"));
   Serial.println(F("TXTEST [freq_hz] — одна посылка (по умолч. 14.097 МГц)"));  
 }  
   
@@ -380,7 +383,78 @@ static void cmd_rsidtx(const char* args) {
   g_tx_mode_override = MODE_RSID;  
   Serial.printf("TX: RSID -> ST_TX_PREPARE f=%lu Hz code=%u\n", f, code);  
   beacon_set_state(ST_TX_PREPARE);  
-}  
+}
+
+// CWTX <freq_hz> [WPM] <текст> — одна CW-посылка (A1A, on-off keying)    
+// WPM — скорость 5..40 (по умолчанию g_cw_wpm=20).    
+// Пример: CWTX 14097000 20 TEST RU0AOG    
+static void cmd_cwtx(const char* args) {    
+  if (rt.state != ST_IDLE) {    
+    Serial.println(F("CWTX: автомат занят"));    
+    return;    
+  }    
+  unsigned long f = 0;    
+  int n = sscanf(args, "%lu", &f);    
+  if (n != 1 || f < 8000UL || f > 256000000UL) {    
+    Serial.println(F("Формат: CWTX <freq_hz> [WPM] <текст>"));    
+    return;    
+  }    
+  // пропускаем число и пробелы    
+  while (*args && *args != ' ') args++;    
+  while (*args == ' ') args++;    
+  // опциональный WPM: число 5..40 перед текстом    
+  unsigned wpm = 0;    
+  if (sscanf(args, "%u", &wpm) == 1 && wpm >= 5 && wpm <= 40) {    
+    while (*args && *args != ' ') args++;    
+    while (*args == ' ') args++;    
+    g_cw_wpm = (uint8_t)wpm;    
+  }    
+  if (!*args) {    
+    Serial.println(F("CWTX: пустой текст"));    
+    return;    
+  }    
+  strncpy(g_tx_text, args, sizeof(g_tx_text) - 1);    
+  g_tx_text[sizeof(g_tx_text) - 1] = 0;    
+  g_tx_freq_override = (uint32_t)f;    
+  g_tx_mode_override = MODE_CW;    
+  Serial.printf("TX: CW -> ST_TX_PREPARE f=%lu Hz wpm=%u text='%s'\n",    
+                f, (unsigned)g_cw_wpm, g_tx_text);    
+  beacon_set_state(ST_TX_PREPARE);    
+}    
+  
+// CWLOOP <freq_hz> [WPM] <текст> — CW по кольцу до TXSTOP    
+static void cmd_cwloop(const char* args) {    
+  if (rt.state != ST_IDLE) {    
+    Serial.println(F("CWLOOP: автомат занят"));    
+    return;    
+  }    
+  unsigned long f = 0;    
+  int n = sscanf(args, "%lu", &f);    
+  if (n != 1 || f < 8000UL || f > 256000000UL) {    
+    Serial.println(F("Формат: CWLOOP <freq_hz> [WPM] <текст>"));    
+    return;    
+  }    
+  while (*args && *args != ' ') args++;    
+  while (*args == ' ') args++;    
+  unsigned wpm = 0;    
+  if (sscanf(args, "%u", &wpm) == 1 && wpm >= 5 && wpm <= 40) {    
+    while (*args && *args != ' ') args++;    
+    while (*args == ' ') args++;    
+    g_cw_wpm = (uint8_t)wpm;    
+  }    
+  if (!*args) {    
+    Serial.println(F("CWLOOP: пустой текст"));    
+    return;    
+  }    
+  strncpy(g_tx_text, args, sizeof(g_tx_text) - 1);    
+  g_tx_text[sizeof(g_tx_text) - 1] = 0;    
+  g_tx_freq_override = (uint32_t)f;    
+  g_tx_mode_override = MODE_CW;    
+  txloop_set(true);    
+  Serial.printf("TX: CW loop -> ST_TX_PREPARE f=%lu Hz wpm=%u text='%s' (TXSTOP для остановки)\n",    
+                f, (unsigned)g_cw_wpm, g_tx_text);    
+  beacon_set_state(ST_TX_PREPARE);    
+}    
 
 // ----------------------------------------------------------------------------  
 // Диспетчер  
@@ -673,10 +747,18 @@ static void serial_cmd_exec(char* cmd) {
             const char* a = cmd + 8;    
             while (*a == ' ') a++;    
             cmd_rttyloop(a); }    
-  else if (!strncmp(cmd, "RSIDTX", 6)) {  
-            const char* a = cmd + 6;  
-            while (*a == ' ') a++;  
-            cmd_rsidtx(a); }  
+  else if (!strncmp(cmd, "RSIDTX", 6)) {    
+            const char* a = cmd + 6;    
+            while (*a == ' ') a++;    
+            cmd_rsidtx(a); }    
+  else if (!strncmp(cmd, "CWLOOP", 6)) {    
+            const char* a = cmd + 6;    
+            while (*a == ' ') a++;    
+            cmd_cwloop(a); }    
+  else if (!strncmp(cmd, "CWTX", 4)) {    
+            const char* a = cmd + 4;    
+            while (*a == ' ') a++;    
+            cmd_cwtx(a); }    
   else if (!strcmp(cmd, "TXSTOP"))  cmd_txstop();      
   else if (!strncmp(cmd, "SETTIME", 7)) {      
             // пропускаем "SETTIME" и пробелы перед аргументами      

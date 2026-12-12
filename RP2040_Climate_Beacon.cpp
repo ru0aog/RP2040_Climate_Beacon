@@ -22,6 +22,7 @@
 #include "src/scheduler.h"  
 #include "src/serial_cmd.h"
 #include "src/modes/mode_iface.h"  
+#include "src/modes/cw.h"
 #include "src/modes/jtty_codec.h"
 #include "src/modes/jtty.h"
 #include "src/modes/rtty.h"        // rtty_load_message  
@@ -46,7 +47,7 @@ extern BeaconRuntime rt;      // определён в beacon_state.cpp
 extern HwConfig      hw_cfg;  // определён в config_parser.cpp  
 extern TxConfig      tx_cfg;  // определён в config_parser.cpp  
 bool          debug_flag = true;   // до загрузки SET.TXT — отладка включена  
-  
+
 // ----------------------------------------------------------------------------  
 // Служебные переменные автомата  
 // ----------------------------------------------------------------------------  
@@ -162,7 +163,8 @@ uint8_t  g_tx_mode_override = 0xFF; // 0xFF = из задачи; иначе Mode
 char     g_tx_text[64] = {0};       // текст из RTTYTX <текст>; "" = build_tx_message      
 bool     g_rtty_invert = false;     // RTTYTX INV — инверсия mark/space      
 uint8_t  g_rsid_code = 39;          // код из RSIDTX <код>; 39 = RTTY-45 по умолчанию       
-  
+uint8_t g_cw_wpm = 20;              // скорость CW по умолчанию  
+
 static void st_tx_prepare() {      
   if (s_tx_task < 0 || s_tx_task >= MAX_SCHEDULE_TASKS) {    
     s_tx_task = 0;    
@@ -214,11 +216,12 @@ static void st_tx_prepare() {
     build_tx_message(msg, sizeof(msg));         // телеметрия по умолчанию    
   }    
   bool load_ok;    
-  switch (mode_id) {    
-    case MODE_RTTY: load_ok = rtty_load_message(msg, g_rtty_invert); break;    
-    // Код RSID: из задачи (t->param) или из RSIDTX <код> (g_rsid_code)      
-    case MODE_RSID: load_ok = rsid_load_code(t->active ? t->param : g_rsid_code); break;      
-    default:        load_ok = jtty_load_message(msg); break;    
+  switch (mode_id) {
+    case MODE_CW:   load_ok = cw_load_message(msg, g_cw_wpm); break;
+    case MODE_RTTY: load_ok = rtty_load_message(msg, g_rtty_invert); break;
+    // Код RSID: из задачи (t->param) или из RSIDTX <код> (g_rsid_code)
+    case MODE_RSID: load_ok = rsid_load_code(t->active ? t->param : g_rsid_code); break;
+    default:        load_ok = jtty_load_message(msg); break;
   }    
   if (!load_ok) {        
     Serial.printf("[TX] encode FAIL mode=%u len=%u msg='%s'\n",      
