@@ -592,10 +592,6 @@ static void cmd_ddsgrid(const char* arg) {
     Serial.println(F("DDSGRID: сначала DDSRAW — нужна активная раскладка pll_usb"));  
     return;  
   }  
-  if (!vfo_1tone_grid((uint32_t)base, step, (uint8_t)nt)) {  
-    Serial.println(F("DDSGRID: тон вне диапазона делителя"));  
-    return;  
-  }  
   Serial.printf("DDS grid: base=%lu Hz step=%lu Hz n=%lu (set_tone через тест)\r\n",    
                 base, step_hz, nt);    
 }    
@@ -612,30 +608,7 @@ static void cmd_ddstone(const char* arg) {
     Serial.println(F("DDSTONE: сначала DDSRAW + DDSGRID"));    
     return;    
   }    
-  vfo_1tone_set_tone((uint8_t)idx);    
   Serial.printf("DDS tone -> %lu\r\n", idx);    
-}    
-
-// TONES — дамп сетки тонов: целевая vs фактическая частота каждого тона.    
-// Работает после DDSGRID и во время TX (RTTY/JTTY) — показывает,    
-// на какие узлы div_q8 реально сели тоны.    
-static void cmd_tones() {    
-  uint8_t n = vfo_1tone_tone_count();    
-  if (!n) {    
-    Serial.println(F("TONES: сетка не построена (DDSGRID или TX)"));    
-    return;    
-  }    
-  Serial.printf("--- tones: %u, pll_out=%ld Hz ---\r\n",    
-                n, (long)(vfo_1tone_carrier_hz() * 0 + 0));  // pll_out при желании    
-  for (uint8_t i = 0; i < n; i++) {    
-    DdsToneParams tp;    
-    if (!vfo_1tone_tone_params(i, &tp)) break;    
-    Serial.printf("  tone%u: div=%lu.%02lu dstep=%lu f_act=%lu Hz\r\n", i,    
-        (unsigned long)(tp.div_q8 >> 8),    
-        (unsigned long)((tp.div_q8 & 0xFFu) * 100 / 256),    
-        (unsigned long)tp.dither_step,    
-        (unsigned long)tp.f_act_hz);    
-  }    
 }    
 
 static void cmd_ddsoff() {    
@@ -734,7 +707,6 @@ static void serial_cmd_exec(char* cmd) {
             const char* a = cmd + 7;      
             while (*a == ' ') a++;      
             cmd_ddstone(a); }      
-  else if (!strcmp(cmd, "TONES"))  cmd_tones();      
   else if (!strcmp(cmd, "DDSOFF")) cmd_ddsoff();    
   else if (!strcmp(cmd, "REBOOT"))  { Serial.println("reboot..."); delay(100);  
                                       rp2040.reboot(); }  

@@ -103,14 +103,6 @@ DdsPlan  vfo_1tone_find_nearest(uint32_t freq_hz);
 /* Применить готовую раскладку: pll_usb + clk_gpout на pin (GP21/23/24/25). */  
 bool     vfo_1tone_tune_raw(uint8_t pin, const DdsPllConfig* pll);  
   
-/* Построить сетку тонов: f(tone)=base_hz+tone*step_hz, tone=0..ntones-1.  
-   Автотюн подбирает pll_out под всю сетку; для каждого тона считает  
-   div_q8 и параметры дизера. Требует vfo_1tone_enter(). */  
-bool     vfo_1tone_grid(uint32_t base_hz, double step_hz, uint8_t ntones);    
-  
-/* Выбор тона мгновенно, фазово-непрерывно (атомарная смена div_q8). */  
-void     vfo_1tone_set_tone(uint8_t tone_index);  
-  
 /* Ключевание: enable/disable clk_gpout (пин остаётся на функции GPOUT). */  
 void     vfo_1tone_key(bool on);  
   
@@ -128,9 +120,3 @@ double   vfo_1tone_carrier_hz(void);
 bool     vfo_1tone_running(void);    
 bool     vfo_1tone_inited(void);  
   
-/* Доступ к сетке тонов: параметры тона idx (div_q8, dither_step, f_act_hz).    
-   Возвращает false, если сетка не построена или idx вне диапазона.    
-   Для вывода реальных частот тонов после RTTYTX/JTTYTX. */    
-bool     vfo_1tone_tone_params(uint8_t idx, DdsToneParams* out);    
-uint8_t  vfo_1tone_tone_count(void);   // число тонов в активной сетке, 0 если нет
-
