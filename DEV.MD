@@ -273,3 +273,36 @@ ST_CONFIG_UPDATE, когда нет TX. Прямой set_state вырывает 
             запуска без GPINIT (5f99e02)
 
 
+2026-12-12  vfo_1tone: GPOUT-DDS на PLL_USB+CLOCK_GPOUT (GP21) —  
+            единственный DDS-движок 8 кГц..256 МГц. Minimax-сетка  
+            тонов, адаптивный d_min, динамический snap. Мода CW  
+            (CWTX/CWLOOP, wpm). RTTY-декод полный до 144 МГц,  
+            частичный до 225 МГц.  
+  
+# GPOUT-DDS (vfo_1tone.cpp) — архитектура  
+  
+- `pll_sys` разогнан до 192 МГц постоянно (vsel=1.15 В),  
+  `vfo_1tone_enter()` из setup() до TinyUSB; `pll_usb` свободен для ВЧ.  
+- Несущая: `pll_usb` → `clk_gpout` (делитель 24.8) → GP21.  
+  Дизер MASH-1-1 в `vfo_1tone_poll()` на Core 1 пишет `clk_gpout.div`  
+  каждую итерацию; `corr = carry1+carry2-prev` в младшие 8 бит делителя.  
+- Солвер `find_nearest`: перебор refdiv×postdiv×fbdiv, скоринг  
+  `aerr + (step_dist>>20) + (frac==0 && step!=0 ? 1<<30 : 0)`,  
+  гейт `D ≥ min(16, pll_out_max/f)`, `step |= 1`.  
+- Сетка (`prepare_grid`): minimax — `find_nearest` от каждого тона,  
+  выбор `pll_out` с минимальным худшим `step_dist`; snap динамический  
+  `min(1<<26, Δstep/4)`; `set_tone` без сброса накопителей —  
+  фазово-непрерывный FSK.  
+- Ключ CW: `vfo_1tone_key()` — ENABLE-бит `clk_gpout`.  
+- Пределы: FSK стабилен при `D≥4` (≤~180 МГц); несущая/CW — до  
+  `pll_out_max/D_min ≈ 375 МГц`; GPIO практически до ~200 МГц.  
+  
+# Мода CW (modes/cw.cpp)  
+  
+- `ntones=1`, `base_offset_mHz=0`; ключевание через `vfo_key()`.  
+- `cw_encode`: текст → элементы (точка=1, тире=3, паузы 1/3/7 по  
+  PARIS), `s_key[]`/`s_dur[]` в единицах dot; `symbol_us` не используется.  
+- `cw_load_message(msg, wpm)`; `g_cw_wpm` — глобалка из CWTX/CWLOOP.  
+- Команды: `CWTX <freq_hz> [WPM] <текст>`, `CWLOOP <freq_hz> [WPM] <текст>`.
+
+
