@@ -235,7 +235,9 @@ bool vfo_1tone_enter(void) {
 DdsPlan vfo_1tone_find_nearest(uint32_t freq_hz) {  
     DdsPlan best; memset(&best, 0, sizeof(best));  
     DdsPlan best_clean; memset(&best_clean, 0, sizeof(best_clean));  
-    best.err_hz = INT32_MAX; best_clean.err_hz = INT32_MAX;  
+    best.err_hz = INT32_MAX; best_clean.err_hz = INT32_MAX;    
+    uint64_t best_score = UINT64_MAX;    
+    uint64_t best_clean_score = UINT64_MAX;    
   
     uint64_t xosc = calibrated_xosc_hz();  
     uint64_t f = freq_hz;  
@@ -298,13 +300,27 @@ DdsPlan vfo_1tone_find_nearest(uint32_t freq_hz) {
 #if !DDS_DITHER_EN    
                         st = 0;   // обходочка: ближайший узел div_q8, без дизера    
 #endif    
-                        double eff = (double)dq8 + (double)st / 4294967296.0;    
-                        uint64_t fa = (uint64_t)((double)pll_out * 256.0 / eff + 0.5);  
-                        int64_t err = (int64_t)fa - (int64_t)f;    
-                        uint64_t aerr = (err < 0) ? (uint64_t)(-err) : (uint64_t)err;  
-                        bool clean = ((dq8 & 0xFFu) == 0);  
-  
-                        if (aerr < (uint64_t)llabs(best.err_hz)) {    
+                        double eff = (double)dq8 + (double)st / 4294967296.0;      
+                        uint64_t fa = (uint64_t)((double)pll_out * 256.0 / eff + 0.5);    
+                        int64_t err = (int64_t)fa - (int64_t)f;      
+                        uint64_t aerr = (err < 0) ? (uint64_t)(-err) : (uint64_t)err;    
+                        bool clean = ((dq8 & 0xFFu) == 0);    
+    
+                        // Скоринг как в vfo_dds: ошибка частоты + штраф за    
+                        // дизер. step_dist = расстояние step до ближайшего    
+                        // целого узла (0..2^31). step=0 -> чистый статичный    
+                        // делитель; step~2^31 -> максимальный «холм».    
+                        // Вес: 1 Гц ошибки ~ 1 ед.; step штрафуется через    
+                        // сдвиг >>20 — 1% LSB (~43 млн) ~ +41 ед.    
+                        uint64_t step_dist = (st < (0xFFFFFFFFu - st))    
+                                             ? st : (0xFFFFFFFFu - st);    
+                        uint64_t score = aerr + (step_dist >> 20);    
+                        // Жёсткий штраф: frac==0 при step!=0 — худший случай    
+                        // (как в vfo_dds: frac=0 + step>0 -> +1<<42).    
+                        if (clean && st != 0) score += (1ULL << 30);    
+    
+                        if (score < best_score) {      
+                            best_score = score;  
                             best.pll.refdiv = refdiv; best.pll.fbdiv = fb;    
                             best.pll.p1 = p1; best.pll.p2 = p2;    
                             best.pll.gpout_div_q8 = (uint32_t)dq8;    
@@ -313,7 +329,8 @@ DdsPlan vfo_1tone_find_nearest(uint32_t freq_hz) {
                             best.err_hz = (int32_t)err;    
                             best.clean = clean; best.valid = true;    
                         }    
-                        if (clean && aerr < (uint64_t)llabs(best_clean.err_hz)) {    
+                        if (clean && score < best_clean_score) {      
+                            best_clean_score = score;  
                             best_clean.pll.refdiv = refdiv; best_clean.pll.fbdiv = fb;    
                             best_clean.pll.p1 = p1; best_clean.pll.p2 = p2;    
                             best_clean.pll.gpout_div_q8 = (uint32_t)dq8;    
@@ -322,16 +339,19 @@ DdsPlan vfo_1tone_find_nearest(uint32_t freq_hz) {
                             best_clean.err_hz = (int32_t)err;    
                             best_clean.clean = true; best_clean.valid = true;    
                         }    
-                        if (clean && err == 0) return best_clean;  
+                        if (clean && err == 0 && st == 0) return best_clean;    
                     }  
                 }  
             }  
         }  
     }  // refdiv  
   
-    if (best_clean.valid && llabs(best_clean.err_hz) <= DDS_CLEAN_ERR_HZ)  
-        return best_clean;  
-    return best;  
+    // CLEAN-ветка принимается только с нулевым step — иначе это    
+    // дизерный узел с целым frac, который даёт «холм» хуже обычного.    
+    if (best_clean.valid && best_clean.pll.dither_step == 0 &&    
+        llabs(best_clean.err_hz) <= DDS_CLEAN_ERR_HZ)    
+        return best_clean;    
+    return best;    
 }  
   
 // ----------------------------------------------------------------------------  
