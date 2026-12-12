@@ -34,7 +34,7 @@
 #include "src/trx/core_sync.h"  
 #include "src/vfo/vfo_iface.h"    
 #include "src/vfo/vfo.h"
-#include "src/vfo/vfo_1tone.h"    // vfo_dds_poll — дизер GPOUT на Core 1
+#include "src/vfo/vfo_1tone.h"    // vfo_1tone_poll — дизер GPOUT на Core 1
 #include "hardware/watchdog.h"    // watchdog_hw->scratch — маркер OCTEST    
 
 extern bool report_generate_save(uint32_t t0, uint32_t t1, int16_t thr, bool auto_rpt);    
@@ -266,7 +266,7 @@ static void st_tx_stop() {
   // Физическая последовательность гашения — только здесь  
   if (hw_cfg.pin_amp_act >= 0) digitalWrite(hw_cfg.pin_amp_act, LOW);  
   vfo_key(false);  
-  vfo_dds_release();          // снять boost, если бэкенд DDS  
+  vfo_1tone_release();          // снять boost, если бэкенд DDS  
   rt.is_transmitting = false;  
   wd_suspend(WD_CH_TX);  
   
@@ -312,7 +312,7 @@ void setup() {
   // работающий контроллер (проверено — tud_init не поднимает). Здесь стек    
   // ещё не стартовал, USB поднимется сразу на pll_sys и не отвалится никогда.    
   // pll_usb с этого момента свободен для ВЧ-синтеза (DDSRAW).    
-  vfo_dds_enter();    
+  vfo_1tone_enter();    
   
   flash_store_init();           // ДО fm_init: скан слотов        
   log_ring_init();              // ДО fm_init: скан кольца → synth_len для каталога  
@@ -430,7 +430,7 @@ void setup1() {}
 
 void loop1()  {      
   core_sync_core1_poll();   // парковка Flash-операций — первой      
-  vfo_dds_poll();           // дизер clk_gpout.div (no-op, если !dds_running)  
+  vfo_1tone_poll();           // дизер clk_gpout.div (no-op, если !dds_running)  
   // Если ни один дизер не активен — спим здесь один раз вместо двух.    
-  if (!vfo_dds_running()) sleep_ms(1);  
+  if (!vfo_1tone_running()) sleep_ms(1);  
 }  

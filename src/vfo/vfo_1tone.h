@@ -1,9 +1,9 @@
 /**  
  * ============================================================================  
- *  vfo_dds.h — DDS-тонгенератор на PLL_USB + CLOCK_GPOUT (кГц..~200 МГц)  
+ *  vfo_1tone.h — DDS-тонгенератор на PLL_USB + CLOCK_GPOUT (1кГц..225 МГц)  
  *  
  *  Архитектура (разгон ядра только на время передачи):  
- *   - vfo_dds_enter(): pll_sys -> 384 МГц (vsel=1.30 В, BAUDR-fix,  
+ *   - vfo_1tone_enter(): pll_sys -> 384 МГц (vsel=1.30 В, BAUDR-fix,  
  *     запрет прерываний); clk_usb -> pll_sys/8 = 48 МГц (USB жив);  
  *     clk_adc -> pll_sys/8 = 48 МГц; clk_rtc -> pll_sys/8192 ~ 46.9 кГц;  
  *     clk_peri -> clk_sys; pll_usb полностью свободен для ВЧ-синтеза.  
@@ -16,7 +16,7 @@
  *     уходят в ВЧ-шум вместо периодических линий Брезенхэма.    
  *   - Фаза непрерывна: смена div применяется на следующем такте выходного  
  *     цикла без сброса делителя.  
- *   - vfo_dds_exit(): gpout off, домены -> pll_usb 48 МГц,  
+ *   - vfo_1tone_exit(): gpout off, домены -> pll_usb 48 МГц,  
  *     pll_sys -> 133 МГц, vsel -> дефолт.  
  *  
  *  Измеренные пределы железа (плата RU0AOG):  
@@ -94,43 +94,43 @@ struct DdsToneParams {
    домены usb/adc/rtc/peri -> pll_sys, pll_usb свободен.  
    Вызывать один раз перед первым DDSRAW/DDSGRID.  
    Возвращает false при срыве LOCK. */  
-bool     vfo_dds_enter(void);  
+bool     vfo_1tone_enter(void);  
   
 /* Сухой поиск ближайшей раскладки pll_usb+GPOUT (гибрид: чистый узел  
    при err<=DDS_CLEAN_ERR_HZ, иначе лучший дробный). ВЧ не включается. */  
-DdsPlan  vfo_dds_find_nearest(uint32_t freq_hz);  
+DdsPlan  vfo_1tone_find_nearest(uint32_t freq_hz);  
   
 /* Применить готовую раскладку: pll_usb + clk_gpout на pin (GP21/23/24/25). */  
-bool     vfo_dds_tune_raw(uint8_t pin, const DdsPllConfig* pll);  
+bool     vfo_1tone_tune_raw(uint8_t pin, const DdsPllConfig* pll);  
   
 /* Построить сетку тонов: f(tone)=base_hz+tone*step_hz, tone=0..ntones-1.  
    Автотюн подбирает pll_out под всю сетку; для каждого тона считает  
-   div_q8 и параметры дизера. Требует vfo_dds_enter(). */  
-bool     vfo_dds_grid(uint32_t base_hz, double step_hz, uint8_t ntones);    
+   div_q8 и параметры дизера. Требует vfo_1tone_enter(). */  
+bool     vfo_1tone_grid(uint32_t base_hz, double step_hz, uint8_t ntones);    
   
 /* Выбор тона мгновенно, фазово-непрерывно (атомарная смена div_q8). */  
-void     vfo_dds_set_tone(uint8_t tone_index);  
+void     vfo_1tone_set_tone(uint8_t tone_index);  
   
 /* Ключевание: enable/disable clk_gpout (пин остаётся на функции GPOUT). */  
-void     vfo_dds_key(bool on);  
+void     vfo_1tone_key(bool on);  
   
 /* Полный выход: gpout off, домены -> pll_usb 48 МГц,  
    pll_sys -> 133 МГц, vsel -> дефолт. Идемпотентен. */  
-void     vfo_dds_exit(void);  
+void     vfo_1tone_exit(void);  
   
 /* Одна итерация дизера — вызывать из loop1() на Core 1 каждый цикл. */  
-void     vfo_dds_poll(void);  
+void     vfo_1tone_poll(void);  
 
-void vfo_dds_release(void);   // gpout off + running=false, разгон сохраняется
+void vfo_1tone_release(void);   // gpout off + running=false, разгон сохраняется
 
 /* Диагностика */    
-double   vfo_dds_carrier_hz(void);      
-bool     vfo_dds_running(void);    
-bool     vfo_dds_inited(void);  
+double   vfo_1tone_carrier_hz(void);      
+bool     vfo_1tone_running(void);    
+bool     vfo_1tone_inited(void);  
   
 /* Доступ к сетке тонов: параметры тона idx (div_q8, dither_step, f_act_hz).    
    Возвращает false, если сетка не построена или idx вне диапазона.    
    Для вывода реальных частот тонов после RTTYTX/JTTYTX. */    
-bool     vfo_dds_tone_params(uint8_t idx, DdsToneParams* out);    
-uint8_t  vfo_dds_tone_count(void);   // число тонов в активной сетке, 0 если нет
+bool     vfo_1tone_tone_params(uint8_t idx, DdsToneParams* out);    
+uint8_t  vfo_1tone_tone_count(void);   // число тонов в активной сетке, 0 если нет
 

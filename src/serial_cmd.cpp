@@ -492,11 +492,11 @@ static void cmd_logtest(const char* arg);   // определена ниже
 // DDSINIT — вход в режим передачи: pll_sys=192 МГц (vsel=1.15 В),    
 // clk_usb=48 МГц от pll_sys, pll_usb свободен под ВЧ-синтез.    
 static void cmd_ddsinit() {  
-  if (vfo_dds_running()) {  
+  if (vfo_1tone_running()) {  
     Serial.println(F("DDSINIT: DDS уже работает — сначала DDSOFF"));  
     return;  
   }  
-  if (!vfo_dds_enter()) {  
+  if (!vfo_1tone_enter()) {  
     Serial.println(F("DDSINIT: ошибка пересадки клоков"));  
     return;  
   }  
@@ -504,29 +504,29 @@ static void cmd_ddsinit() {
 }  
   
 // DDSNEAR <freq_hz> — поиск ближайшей раскладки + запуск несущей на GP21.  
-// Если генерация активна — сначала гасится (vfo_dds_exit), затем новая раскладка.  
+// Если генерация активна — сначала гасится (vfo_1tone_exit), затем новая раскладка.  
 static void cmd_ddsnear(const char* arg) {    
   unsigned long f = 0;    
   if (sscanf(arg, "%lu", &f) != 1 || f < 499UL || f > 255000000UL) {    
     Serial.println(F("Формат: DDSNEAR <freq_hz 500..255000000>"));    
     return;    
   }    
-  DdsPlan p = vfo_dds_find_nearest((uint32_t)f);    
+  DdsPlan p = vfo_1tone_find_nearest((uint32_t)f);    
   if (!p.valid) {    
     Serial.println(F("DDSNEAR: нет решения"));    
     return;    
   }    
-  if (!vfo_dds_inited()) {    
+  if (!vfo_1tone_inited()) {    
     Serial.println(F("DDSNEAR: сначала DDSINIT — pll_usb занят clk_usb"));    
     return;    
   }    
   // Гасим предыдущую генерацию, если была — чистое состояние перед pll_init    
-  if (vfo_dds_running()) {    
-    vfo_dds_exit();    
+  if (vfo_1tone_running()) {    
+    vfo_1tone_exit();    
     Serial.println(F("DDSNEAR: предыдущая генерация остановлена"));    
   }    
   // Применяем найденную раскладку на GP21    
-  if (!vfo_dds_tune_raw(21u, &p.pll)) {    
+  if (!vfo_1tone_tune_raw(21u, &p.pll)) {    
     Serial.println(F("DDSNEAR: tune_raw отклонил раскладку"));    
     return;    
   }    
@@ -547,7 +547,7 @@ static void cmd_ddsnear(const char* arg) {
                 (long)p.err_hz,    
                 p.clean ? "CLEAN" : "");    
   Serial.printf("DDS on: pin=21 f_act=%ld Hz (DDSOFF для остановки)\r\n",    
-                (long)vfo_dds_carrier_hz());    
+                (long)vfo_1tone_carrier_hz());    
 }    
   
 // DDSRAW <pin> <refdiv> <fbdiv> <p1> <p2> <div_q8> — раскладка + запуск несущей.  
@@ -559,23 +559,23 @@ static void cmd_ddsraw(const char* arg) {
     Serial.println(F("Формат: DDSRAW <pin 21/23/24/25> <refdiv> <fbdiv> <p1> <p2> <div_q8> [dither_step 0..4294967295]"));      
     return;    
   }    
-  if (!vfo_dds_inited()) {    
+  if (!vfo_1tone_inited()) {    
     Serial.println(F("DDSRAW: сначала DDSINIT — иначе pll_usb занят clk_usb"));    
     return;    
   }    
-  if (vfo_dds_running()) {      
-    vfo_dds_exit();   // гасим предыдущую раскладку, как в DDSNEAR      
+  if (vfo_1tone_running()) {      
+    vfo_1tone_exit();   // гасим предыдущую раскладку, как в DDSNEAR      
   }    
   DdsPllConfig pll; memset(&pll, 0, sizeof(pll));    
   pll.refdiv = rd; pll.fbdiv = fb; pll.p1 = p1; pll.p2 = p2;    
   pll.gpout_div_q8 = (uint32_t)dq8;    
   pll.dither_step  = (uint32_t)dst;   // 0 = без дизера (по умолчанию)    
-  if (!vfo_dds_tune_raw((uint8_t)pin, &pll)) {  
+  if (!vfo_1tone_tune_raw((uint8_t)pin, &pll)) {  
     Serial.println(F("DDSRAW: параметры вне допустимых диапазонов (DDSINIT выполнен?)"));  
     return;  
   }  
   Serial.printf("DDS raw on: pin=%lu f_act=%ld Hz (DDSOFF для остановки)\r\n",  
-                pin, (long)vfo_dds_carrier_hz());  
+                pin, (long)vfo_1tone_carrier_hz());  
 }  
   
 // DDSGRID <base_hz> <step_hz> <ntones> — сетка тонов поверх текущей раскладки.  
@@ -588,11 +588,11 @@ static void cmd_ddsgrid(const char* arg) {
     return;  
   }  
   double step = (double)step_hz;  
-  if (!vfo_dds_running()) {  
+  if (!vfo_1tone_running()) {  
     Serial.println(F("DDSGRID: сначала DDSRAW — нужна активная раскладка pll_usb"));  
     return;  
   }  
-  if (!vfo_dds_grid((uint32_t)base, step, (uint8_t)nt)) {  
+  if (!vfo_1tone_grid((uint32_t)base, step, (uint8_t)nt)) {  
     Serial.println(F("DDSGRID: тон вне диапазона делителя"));  
     return;  
   }  
@@ -608,11 +608,11 @@ static void cmd_ddstone(const char* arg) {
     Serial.println(F("Формат: DDSTONE <idx 0..63>"));    
     return;    
   }    
-  if (!vfo_dds_running()) {    
+  if (!vfo_1tone_running()) {    
     Serial.println(F("DDSTONE: сначала DDSRAW + DDSGRID"));    
     return;    
   }    
-  vfo_dds_set_tone((uint8_t)idx);    
+  vfo_1tone_set_tone((uint8_t)idx);    
   Serial.printf("DDS tone -> %lu\r\n", idx);    
 }    
 
@@ -620,16 +620,16 @@ static void cmd_ddstone(const char* arg) {
 // Работает после DDSGRID и во время TX (RTTY/JTTY) — показывает,    
 // на какие узлы div_q8 реально сели тоны.    
 static void cmd_tones() {    
-  uint8_t n = vfo_dds_tone_count();    
+  uint8_t n = vfo_1tone_tone_count();    
   if (!n) {    
     Serial.println(F("TONES: сетка не построена (DDSGRID или TX)"));    
     return;    
   }    
   Serial.printf("--- tones: %u, pll_out=%ld Hz ---\r\n",    
-                n, (long)(vfo_dds_carrier_hz() * 0 + 0));  // pll_out при желании    
+                n, (long)(vfo_1tone_carrier_hz() * 0 + 0));  // pll_out при желании    
   for (uint8_t i = 0; i < n; i++) {    
     DdsToneParams tp;    
-    if (!vfo_dds_tone_params(i, &tp)) break;    
+    if (!vfo_1tone_tone_params(i, &tp)) break;    
     Serial.printf("  tone%u: div=%lu.%02lu dstep=%lu f_act=%lu Hz\r\n", i,    
         (unsigned long)(tp.div_q8 >> 8),    
         (unsigned long)((tp.div_q8 & 0xFFu) * 100 / 256),    
@@ -639,7 +639,7 @@ static void cmd_tones() {
 }    
 
 static void cmd_ddsoff() {    
-  vfo_dds_exit();  
+  vfo_1tone_exit();  
   Serial.println(F("DDS off: gpout off, pll_usb -> 48 MHz (pll_sys 192 MHz сохраняется)"));  
 }  
 

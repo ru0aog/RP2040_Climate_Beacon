@@ -4,12 +4,12 @@
  *  
  *  Отличия от vfo_gpout:      
  *   - pll_sys разгоняется до 192 МГц ПОСТОЯННО (vsel=1.15 В):      
- *     vfo_dds_enter() вызывается один раз из setup() ДО TinyUSB —      
+ *     vfo_1tone_enter() вызывается один раз из setup() ДО TinyUSB —      
  *     clk_usb пересаживается на pll_sys/4 до старта стека, отвала нет;      
  *     дизер на Core 1 работает быстрее, спуры отодвинуты дальше;      
  *   - калибровка XOSC отключена: все расчёты от номинала 12 МГц;      
  *   - сетка тонов: каждому тону свой div_q8 + параметры дизера;  
- *   - vfo_dds_poll() пишет clk_gpout.div каждую итерацию (Σ-Δ по Брезенхэму);  
+ *   - vfo_1tone_poll() пишет clk_gpout.div каждую итерацию (Σ-Δ по Брезенхэму);  
  *   - фаза непрерывна: смена div применяется на следующем такте без сброса.  
  * ============================================================================  
  */  
@@ -176,7 +176,7 @@ static bool __not_in_flash_func(dds_set_pll_usb)(const DdsPllConfig* cfg,
 // DDSINIT — вход в режим передачи: pll_sys->192 МГц, домены на pll_sys    
 // ----------------------------------------------------------------------------  
   
-bool vfo_dds_enter(void) {    
+bool vfo_1tone_enter(void) {    
     if (dds_inited) return true;    
     uint32_t xosc = (uint32_t)calibrated_xosc_hz();    
     
@@ -231,7 +231,7 @@ bool vfo_dds_enter(void) {
 // DDSNEAR — гибридный поиск (тот же перебор, что vfo_gp_find_nearest)  
 // ----------------------------------------------------------------------------  
   
-DdsPlan vfo_dds_find_nearest(uint32_t freq_hz) {  
+DdsPlan vfo_1tone_find_nearest(uint32_t freq_hz) {  
     DdsPlan best; memset(&best, 0, sizeof(best));  
     DdsPlan best_clean; memset(&best_clean, 0, sizeof(best_clean));  
     best.err_hz = INT32_MAX; best_clean.err_hz = INT32_MAX;  
@@ -263,7 +263,7 @@ DdsPlan vfo_dds_find_nearest(uint32_t freq_hz) {
                                          fl & ~0xFFULL,  
                                          (fl & ~0xFFULL) + 256 };  
                     // Идеальный делитель 24.8 для этой частоты — нужен  
-                    // для остатка дизера (16 бит, как в vfo_dds_grid)  
+                    // для остатка дизера (16 бит, как в vfo_1tone_grid)  
                     double ideal = (double)pll_out * 256.0 / (double)f;  
                     for (int c = 0; c < 4; c++) {    
                         uint64_t dq8 = cand[c];    
@@ -328,7 +328,7 @@ DdsPlan vfo_dds_find_nearest(uint32_t freq_hz) {
 // DDSRAW — применить раскладку: pll_usb + clk_gpout на pin  
 // ----------------------------------------------------------------------------  
   
-bool vfo_dds_tune_raw(uint8_t pin, const DdsPllConfig* pll) {  
+bool vfo_1tone_tune_raw(uint8_t pin, const DdsPllConfig* pll) {  
     if (!pll) return false;  
     if (pll->refdiv < 1 || pll->refdiv > 63) return false;  
     if (pll->fbdiv < 16 || pll->fbdiv > 320) return false;  
@@ -365,7 +365,7 @@ bool vfo_dds_tune_raw(uint8_t pin, const DdsPllConfig* pll) {
   
     gpio_set_function(pin, GPIO_FUNC_GPCK);  
     dds_running = true;  
-    vfo_dds_key(true);  
+    vfo_1tone_key(true);  
     return true;  
 }  
   
@@ -373,7 +373,7 @@ bool vfo_dds_tune_raw(uint8_t pin, const DdsPllConfig* pll) {
 // Сетка тонов: для каждого тона свой div_q8 + параметры дизера  
 // ----------------------------------------------------------------------------  
   
-bool vfo_dds_grid(uint32_t base_hz, double step_hz, uint8_t ntones) {  
+bool vfo_1tone_grid(uint32_t base_hz, double step_hz, uint8_t ntones) {  
     if (ntones == 0 || ntones > DDS_MAX_TONES) return false;  
     if (!dds_running || dds_pll_out_hz == 0) return false;  
   
@@ -420,7 +420,7 @@ bool vfo_dds_grid(uint32_t base_hz, double step_hz, uint8_t ntones) {
   
 // Смена тона: атомарная смена целевого div_q8 — Core1 подхватывает в poll.  
 // Фаза непрерывна: делитель применяет новое значение на следующем такте.  
-void vfo_dds_set_tone(uint8_t tone_index) {  
+void vfo_1tone_set_tone(uint8_t tone_index) {  
     if (tone_index >= dds_ntones) return;  
     const DdsToneParams* tp = &dds_tones[tone_index];  
     dds_target_div_q8 = tp->div_q8;        
@@ -448,7 +448,7 @@ void vfo_dds_set_tone(uint8_t tone_index) {
 // Накопители 32 бита -> разрешение f/(div*2^32); noise shaping выносит    
 // шум квантования в ВЧ, где он фильтруется. Накопители живут между тонами    
 // (фазово-непрерывный FSK), сброс — только при новой раскладке (tune_raw).    
-void __not_in_flash_func(vfo_dds_poll)(void) {    
+void __not_in_flash_func(vfo_1tone_poll)(void) {    
     if (!dds_running) return;    
     
     static uint32_t l_div_q8     = 256;    
@@ -497,7 +497,7 @@ void __not_in_flash_func(vfo_dds_poll)(void) {
 }    
   
 // Ключевание: enable/disable clk_gpout — пин уходит в Z, без глитчей SRC  
-void vfo_dds_key(bool on) {  
+void vfo_1tone_key(bool on) {  
     if (!dds_running) return;  
     if (on)  clocks_hw->clk[dds_clk_idx].ctrl |=  CLOCKS_CLK_GPOUT0_CTRL_ENABLE_BITS;  
     else     clocks_hw->clk[dds_clk_idx].ctrl &= ~CLOCKS_CLK_GPOUT0_CTRL_ENABLE_BITS;  
@@ -509,10 +509,10 @@ void vfo_dds_key(bool on) {
 // pll_sys -> 133 МГц, vsel -> дефолт  
 // ----------------------------------------------------------------------------  
   
-void vfo_dds_exit(void) {    
+void vfo_1tone_exit(void) {    
     // Гасим несущую и отпускаем пин    
     if (dds_running) {    
-        vfo_dds_key(false);    
+        vfo_1tone_key(false);    
         gpio_set_function(dds_pin, GPIO_FUNC_SIO);    
         gpio_set_dir(dds_pin, GPIO_IN);    
         dds_running = false;    
@@ -528,25 +528,25 @@ void vfo_dds_exit(void) {
     // повторный вызов при живом USB пересадил бы clk_usb и уронил порт.  
 }  
 
-void vfo_dds_release(void) {    
+void vfo_1tone_release(void) {    
     if (!dds_running) return;    
     hw_clear_bits(&clocks_hw->clk[dds_clk_idx].ctrl, CLOCKS_CLK_GPOUT0_CTRL_ENABLE_BITS);    
     dds_running = false;    
 }  
 
-double vfo_dds_carrier_hz(void) { return dds_carrier_hz; }    
-bool   vfo_dds_running(void)    { return dds_running; }    
-bool   vfo_dds_inited(void)     { return dds_inited; }  
+double vfo_1tone_carrier_hz(void) { return dds_carrier_hz; }    
+bool   vfo_1tone_running(void)    { return dds_running; }    
+bool   vfo_1tone_inited(void)     { return dds_inited; }  
   
 // Доступ к сетке тонов: параметры тона idx (div_q8, dither_step, f_act_hz).  
 // false — сетка не построена или idx вне диапазона.  
-bool vfo_dds_tone_params(uint8_t idx, DdsToneParams* out) {  
+bool vfo_1tone_tone_params(uint8_t idx, DdsToneParams* out) {  
     if (!out || idx >= dds_ntones) return false;  
     *out = dds_tones[idx];  
     return true;  
 }  
   
-uint8_t vfo_dds_tone_count(void) { return dds_ntones; }  
+uint8_t vfo_1tone_tone_count(void) { return dds_ntones; }  
 
 // ============================================================================  
 // VfoEngine-обёртка: бэкенд DDS для vfo.cpp (RTTY/CW идут через vfo_tone())  
@@ -559,42 +559,42 @@ uint8_t vfo_dds_tone_count(void) { return dds_ntones; }
   
 static bool dds_eng_init(void) {  
     // enter уже выполнен из setup() до TinyUSB; здесь только проверка  
-    return vfo_dds_inited();  
+    return vfo_1tone_inited();  
 }  
   
 static bool dds_eng_prepare_grid(uint64_t base_mHz, uint64_t step_mHz, uint8_t ntones) {  
     uint32_t base_hz = (uint32_t)(base_mHz / 1000ULL);  
     double   step_hz = (double)step_mHz / 1000.0;  
     // Автотюн pll_usb под тон 0, затем сетка поверх активной раскладки  
-    DdsPlan plan = vfo_dds_find_nearest(base_hz);  
+    DdsPlan plan = vfo_1tone_find_nearest(base_hz);  
     if (!plan.valid) return false;  
-    if (!vfo_dds_tune_raw(DDS_GPOUT_PIN, &plan.pll)) return false;  
-    return vfo_dds_grid(base_hz, step_hz, ntones);  
+    if (!vfo_1tone_tune_raw(DDS_GPOUT_PIN, &plan.pll)) return false;  
+    return vfo_1tone_grid(base_hz, step_hz, ntones);  
 }  
   
 static bool dds_eng_start(void) {  
-    if (!vfo_dds_running()) return false;  
-    vfo_dds_set_tone(0);        // несущая = тон 0  
-    vfo_dds_key(true);  
+    if (!vfo_1tone_running()) return false;  
+    vfo_1tone_set_tone(0);        // несущая = тон 0  
+    vfo_1tone_key(true);  
     return true;  
 }  
   
 static void dds_eng_stop(void) {  
-    vfo_dds_key(false);         // gpout off, раскладка pll_usb сохраняется  
+    vfo_1tone_key(false);         // gpout off, раскладка pll_usb сохраняется  
 }  
   
 static bool dds_eng_set_tone(uint8_t idx) {  
-    if (!vfo_dds_running()) return false;  
-    vfo_dds_set_tone(idx);      // атомарная смена div_q8, фаза непрерывна  
+    if (!vfo_1tone_running()) return false;  
+    vfo_1tone_set_tone(idx);      // атомарная смена div_q8, фаза непрерывна  
     return true;  
 }  
   
-static void dds_eng_poll(void) { /* дизер крутится в vfo_dds_poll() на Core 1 */ }  
+static void dds_eng_poll(void) { /* дизер крутится в vfo_1tone_poll() на Core 1 */ }  
   
-static bool dds_eng_is_ready(void) { return vfo_dds_inited(); }  
+static bool dds_eng_is_ready(void) { return vfo_1tone_inited(); }  
   
 static uint64_t dds_eng_actual_mHz(void) {  
-    return (uint64_t)(vfo_dds_carrier_hz() * 1000.0);  
+    return (uint64_t)(vfo_1tone_carrier_hz() * 1000.0);  
 }  
   
 static const VfoEngine s_dds_engine = {  
