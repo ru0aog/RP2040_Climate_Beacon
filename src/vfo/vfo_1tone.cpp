@@ -272,11 +272,15 @@ DdsPlan vfo_1tone_find_nearest(uint32_t freq_hz) {
                         uint64_t dq8 = cand[c];      
                         if (dq8 < 256 || dq8 > 0xFFFFFFULL) continue;      
                         if ((dq8 & 0xFFu) && dq8 < 512) continue; // дробь при int<2  
-                        // Гейт на малый делитель: при D<16 один LSB frac  
-                        // = f/(256*D) > ~f/4096 — на 21 МГц это >5 кГц,  
-                        // тоны FSK (170 Гц) не развести ни узлами, ни  
-                        // дизером. Как в vfo_dds: гейт pll_out*int.  
-                        if (dq8 < 16u * 256u) continue;  
+                        // Гейт на малый делитель: при D<D_min один LSB frac    
+                        // = f/(256*D) слишком велик для FSK. Адаптивно:    
+                        // если pll_out_max/f < 16 (ВЧ, ~47+ МГц), порог    
+                        // опускается до физически достижимого D_max —    
+                        // иначе на 50 МГц нет ни одного кандидата.    
+                        uint32_t d_min = (uint32_t)(DDS_PLL_OUT_MAX / f);    
+                        if (d_min > 16) d_min = 16;    
+                        if (d_min < 2)  d_min = 2;    
+                        if (dq8 < d_min * 256u) continue;    
                         // Эффективный делитель с дизером: dq8 + step/65536.  
                         // Дизер только добавляет (carry -> +1 LSB), поэтому  
                         // при rem<0 притянуть вниз нельзя — step=0.  
@@ -577,9 +581,14 @@ static bool dds_eng_prepare_grid(uint64_t base_mHz, uint64_t step_mHz, uint8_t n
             }  
             if (st < (1u << 26)) st = 0;  
             else if (st > (0xFFFFFFFFu - (1u << 26))) { dq8 += 1; st = 0; }  
-            if (dq8 < 256 || dq8 > 0xFFFFFFULL) { cand_ok = false; break; }  
-            if ((dq8 & 0xFFu) && dq8 < 512) { cand_ok = false; break; }  
-            if (dq8 < 16u * 256u) { cand_ok = false; break; }  // D<16 — как в солвере  
+            if (dq8 < 256 || dq8 > 0xFFFFFFULL) { cand_ok = false; break; }    
+            if ((dq8 & 0xFFu) && dq8 < 512) { cand_ok = false; break; }    
+            // Тот же адаптивный гейт D_min, что в find_nearest —    
+            // иначе minimax отбросит кандидата, которого солвер принял.    
+            uint32_t d_min = (uint32_t)(DDS_PLL_OUT_MAX / (uint64_t)(f_i + 0.5));    
+            if (d_min > 16) d_min = 16;    
+            if (d_min < 2)  d_min = 2;    
+            if (dq8 < d_min * 256u) { cand_ok = false; break; }    
             uint32_t dist = (st < (0xFFFFFFFFu - st)) ? st : (0xFFFFFFFFu - st);    
             if (dist > worst) worst = dist;    
         }    
@@ -610,8 +619,12 @@ static bool dds_eng_prepare_grid(uint64_t base_mHz, uint64_t step_mHz, uint8_t n
         }  
         if (st < (1u << 26)) st = 0;                    // snap, как в солвере  
         else if (st > (0xFFFFFFFFu - (1u << 26))) { dq8 += 1; st = 0; }  
-        if (dq8 < 256 || dq8 > 0xFFFFFFULL) return false;  
-        if ((dq8 & 0xFFu) && dq8 < 512) return false;   // дробь при int<2  
+        if (dq8 < 256 || dq8 > 0xFFFFFFULL) return false;    
+        if ((dq8 & 0xFFu) && dq8 < 512) return false;   // дробь при int<2    
+        uint32_t d_min = (uint32_t)(DDS_PLL_OUT_MAX / (uint64_t)(f_i + 0.5));    
+        if (d_min > 16) d_min = 16;    
+        if (d_min < 2)  d_min = 2;    
+        if (dq8 < d_min * 256u) return false;           // D<D_min — как в солвере    
         dds_tone_div_q8[i] = (uint32_t)dq8;  
         dds_tone_step[i]   = st;  
         dds_tone_hz[i]     = (double)pll_out * 256.0 /  
