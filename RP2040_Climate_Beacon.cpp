@@ -34,7 +34,7 @@
 #include "src/trx/core_sync.h"  
 #include "src/vfo/vfo_iface.h"    
 #include "src/vfo/vfo.h"
-#include "src/vfo/vfo_dds.h"      // vfo_dds_poll — дизер GPOUT на Core 1
+#include "src/vfo/vfo_1tone.h"    // vfo_dds_poll — дизер GPOUT на Core 1
 #include "hardware/watchdog.h"    // watchdog_hw->scratch — маркер OCTEST    
 
 extern bool report_generate_save(uint32_t t0, uint32_t t1, int16_t thr, bool auto_rpt);    

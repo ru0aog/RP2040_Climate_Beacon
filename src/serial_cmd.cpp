@@ -20,7 +20,7 @@
 #include "vfo/vfo.h"  
 #include "vfo/si5351_driver.h"
 #include "scheduler.h"          // TaskItem, scheduler_tasks, MAX_SCHEDULE_TASKS
-#include "vfo/vfo_dds.h"        // DDS-тонгенератор на PLL_USB + CLOCK_GPOUT
+#include "vfo/vfo_1tone.h"        // DDS-тонгенератор на PLL_USB + CLOCK_GPOUT
 #include <hardware/flash.h>    
 #include <pico/platform.h>   // XIP_BASE   
 #include "tusb.h"   // tud_cdc_available, tud_cdc_read_char
