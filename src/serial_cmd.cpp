@@ -62,7 +62,7 @@ static void cmd_help() {
   Serial.println(F("TIME — текущее время RTC"));
   Serial.println(F("CARRIER <clk> <freq_hz> | CARRIER OFF — тестовая несущая"));  
   Serial.println(F("DDSINIT — вход в TX-режим: pll_sys=192 MHz, pll_usb free"));          
-  Serial.println(F("DDSNEAR <freq_hz> — ближайшая частота DDS (сухой расчёт)"));          
+  Serial.println(F("DDSNEAR <freq_hz> — ближайшая частота DDS: расчёт + запуск на GP21"));            
   Serial.println(F("DDSRAW <pin> <refdiv> <fbdiv> <p1> <p2> <div_q8> — раскладка + запуск"));          
   Serial.println(F("DDSGRID <base_hz> <step_hz> <ntones> — сетка тонов (после DDSRAW)"));
   Serial.println(F("DDSTONE <idx> — переключить тон сетки (после DDSGRID)"));
@@ -503,42 +503,52 @@ static void cmd_ddsinit() {
   Serial.println(F("DDS init: pll_sys=192 MHz, clk_usb/adc/rtc <- pll_sys, pll_usb free"));
 }  
   
-// DDSNEAR <freq_hz> — поиск ближайшей раскладки. Сухой расчёт, ВЧ не включается.  
-static void cmd_ddsnear(const char* arg) {  
-  unsigned long f = 0;  
-  if (sscanf(arg, "%lu", &f) != 1 || f < 1000UL || f > 200000000UL) {  
-    Serial.println(F("Формат: DDSNEAR <freq_hz 1000..200000000>"));  
-    return;  
-  }  
-  DdsPlan p = vfo_dds_find_nearest((uint32_t)f);  
-  if (!p.valid) {  
-    Serial.println(F("DDSNEAR: нет решения"));  
-    return;  
-  }  
-  uint32_t xosc = 12000000u;   // калибровка XOSC отключена — номинал кварца  
-  uint32_t vco_hz = (uint32_t)((uint64_t)xosc * p.pll.fbdiv /  
-                               (p.pll.refdiv ? p.pll.refdiv : 1));  
-  Serial.printf("f=%lu -> pll_usb: refdiv=%lu fbdiv=%lu p1=%lu p2=%lu VCO=%lu MHz\r\n",  
-                f,  
-                (unsigned long)p.pll.refdiv,  
-                (unsigned long)p.pll.fbdiv,  
-                (unsigned long)p.pll.p1,  
-                (unsigned long)p.pll.p2,  
-                (unsigned long)(vco_hz / 1000000UL));  
-  Serial.printf("  gpout_div=%lu.%02lu f_act=%lu Hz err=%+ld Hz %s\r\n",  
-                (unsigned long)(p.pll.gpout_div_q8 >> 8),  
-                (unsigned long)((p.pll.gpout_div_q8 & 0xFF) * 100 / 256),  
-                (unsigned long)p.f_act_hz,  
-                (long)p.err_hz,  
-                p.clean ? "CLEAN" : "");  
-  Serial.printf("  DDSRAW %u %lu %lu %lu %lu %lu\r\n",  
-                21u,  
-                (unsigned long)p.pll.refdiv,  
-                (unsigned long)p.pll.fbdiv,  
-                (unsigned long)p.pll.p1,  
-                (unsigned long)p.pll.p2,  
-                (unsigned long)p.pll.gpout_div_q8);  
-}  
+// DDSNEAR <freq_hz> — поиск ближайшей раскладки + запуск несущей на GP21.  
+// Если генерация активна — сначала гасится (vfo_dds_exit), затем новая раскладка.  
+static void cmd_ddsnear(const char* arg) {    
+  unsigned long f = 0;    
+  if (sscanf(arg, "%lu", &f) != 1 || f < 499UL || f > 255000000UL) {    
+    Serial.println(F("Формат: DDSNEAR <freq_hz 500..255000000>"));    
+    return;    
+  }    
+  DdsPlan p = vfo_dds_find_nearest((uint32_t)f);    
+  if (!p.valid) {    
+    Serial.println(F("DDSNEAR: нет решения"));    
+    return;    
+  }    
+  if (!vfo_dds_inited()) {    
+    Serial.println(F("DDSNEAR: сначала DDSINIT — pll_usb занят clk_usb"));    
+    return;    
+  }    
+  // Гасим предыдущую генерацию, если была — чистое состояние перед pll_init    
+  if (vfo_dds_running()) {    
+    vfo_dds_exit();    
+    Serial.println(F("DDSNEAR: предыдущая генерация остановлена"));    
+  }    
+  // Применяем найденную раскладку на GP21    
+  if (!vfo_dds_tune_raw(21u, &p.pll)) {    
+    Serial.println(F("DDSNEAR: tune_raw отклонил раскладку"));    
+    return;    
+  }    
+  uint32_t xosc = 12000000u;   // калибровка XOSC отключена — номинал кварца    
+  uint32_t vco_hz = (uint32_t)((uint64_t)xosc * p.pll.fbdiv /    
+                               (p.pll.refdiv ? p.pll.refdiv : 1));    
+  Serial.printf("f=%lu -> pll_usb: refdiv=%lu fbdiv=%lu p1=%lu p2=%lu VCO=%lu MHz\r\n",    
+                f,    
+                (unsigned long)p.pll.refdiv,    
+                (unsigned long)p.pll.fbdiv,    
+                (unsigned long)p.pll.p1,    
+                (unsigned long)p.pll.p2,    
+                (unsigned long)(vco_hz / 1000000UL));    
+  Serial.printf("  gpout_div=%lu.%02lu f_act=%lu Hz err=%+ld Hz %s\r\n",    
+                (unsigned long)(p.pll.gpout_div_q8 >> 8),    
+                (unsigned long)((p.pll.gpout_div_q8 & 0xFF) * 100 / 256),    
+                (unsigned long)p.f_act_hz,    
+                (long)p.err_hz,    
+                p.clean ? "CLEAN" : "");    
+  Serial.printf("DDS on: pin=21 f_act=%ld Hz (DDSOFF для остановки)\r\n",    
+                (long)vfo_dds_carrier_hz());    
+}    
   
 // DDSRAW <pin> <refdiv> <fbdiv> <p1> <p2> <div_q8> — раскладка + запуск несущей.  
 static void cmd_ddsraw(const char* arg) {  

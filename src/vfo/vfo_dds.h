@@ -41,8 +41,8 @@
 double calibrated_xosc_hz(void);  
 
 /* ------------------------- Лимиты частотного плана ------------------------ */  
-#define DDS_FREQ_MIN_HZ      1000UL        // нижний край — делитель 24.8 до 2^24  
-#define DDS_FREQ_MAX_HZ  200000000UL       // практический потолок GPIO-пада  
+#define DDS_FREQ_MIN_HZ      499UL         // нижний край — делитель 24.8 до 2^24  
+#define DDS_FREQ_MAX_HZ  255000000UL       // практический потолок GPIO-пада  
   
 #define DDS_VCO_MIN_HZ   400000000ULL  
 #define DDS_VCO_MAX_HZ  3500000000ULL      // запас от измеренных 3.84 ГГц  
