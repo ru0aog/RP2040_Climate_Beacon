@@ -315,15 +315,22 @@ DdsPlan vfo_1tone_find_nearest(uint32_t freq_hz) {
                         uint64_t aerr = (err < 0) ? (uint64_t)(-err) : (uint64_t)err;    
                         bool clean = ((dq8 & 0xFFu) == 0);    
     
-                        // Скоринг как в vfo_dds: ошибка частоты + штраф за    
-                        // дизер. step_dist = расстояние step до ближайшего    
-                        // целого узла (0..2^31). step=0 -> чистый статичный    
-                        // делитель; step~2^31 -> максимальный «холм».    
-                        // Вес: 1 Гц ошибки ~ 1 ед.; step штрафуется через    
-                        // сдвиг >>20 — 1% LSB (~43 млн) ~ +41 ед.    
-                        uint64_t step_dist = (st < (0xFFFFFFFFu - st))    
-                                             ? st : (0xFFFFFFFFu - st);    
-                        uint64_t score = aerr + (step_dist >> 20);    
+                        // Скоринг как в vfo_dds: ошибка частоты + штраф за      
+                        // дизер. step_dist = расстояние step до ближайшего      
+                        // целого узла (0..2^31). step=0 -> чистый статичный      
+                        // делитель; step~2^31 -> максимальный «холм».      
+                        // Вес усилен: сдвиг >>14 — 1% LSB (~43 млн) ~ +2600 ед.    
+                        // Узел с малым step побеждает даже ценой ошибки в    
+                        // десятки Гц — для FSK 170 Гц это приемлемо, а полка    
+                        // дизера критичнее точности несущей.    
+                        // Мягкий потолок ошибки: ±20 кГц — отсекает совсем  
+                        // дикие промахи, но пропускает step=0-узлы с err в  
+                        // единицы кГц. Чистая линия важнее точности несущей:  
+                        // на 2м дизерный тон = шумовой горб (swing~113 кГц).  
+                        if (aerr > 20000) continue;  
+                        uint64_t step_dist = (st < (0xFFFFFFFFu - st))        
+                                             ? st : (0xFFFFFFFFu - st);        
+                        uint64_t score = aerr + (step_dist >> 14);        
                         // Жёсткий штраф: frac==0 при step!=0 — худший случай    
                         // (как в vfo_dds: frac=0 + step>0 -> +1<<42).    
                         if (clean && st != 0) score += (1ULL << 30);    
@@ -550,9 +557,11 @@ static bool dds_eng_prepare_grid(uint64_t base_mHz, uint64_t step_mHz, uint8_t n
     uint64_t  pll_out = 0;  
     uint32_t  best_worst = 0xFFFFFFFFu;  
   
-    for (uint8_t a = 0; a < ntones; a++) {  
-        uint32_t anchor_hz = (uint32_t)((base_mHz + step_mHz * a) / 1000ULL);  
-        DdsPlan cand = vfo_1tone_find_nearest(anchor_hz);  
+    // Опорные точки с шагом step/2: тоны сетки + середины между ними —  
+    // больше кандидатов pll_out, выше шанс малого worst_step.  
+    for (uint8_t a = 0; a < 2u * ntones; a++) {    
+        uint32_t anchor_hz = (uint32_t)((base_mHz + step_mHz * a / 2) / 1000ULL);    
+        DdsPlan cand = vfo_1tone_find_nearest(anchor_hz);    
         if (!cand.valid) continue;  
   
         // Та же формула, что в dds_set_pll_usb: умножение ДО деления.  
@@ -629,20 +638,30 @@ static bool dds_eng_prepare_grid(uint64_t base_mHz, uint64_t step_mHz, uint8_t n
         if (snap_lim < (1u << 20)) snap_lim = (1u << 20);  // не уже ~0.000024  
     }  
   
-    // Для каждого тона — свой div_q8 + step при том же pll_out  
-    for (uint8_t i = 0; i < ntones; i++) {  
-        double f_i = (double)(base_mHz + (uint64_t)i * step_mHz) / 1000.0;  
-        double ideal = (double)pll_out * 256.0 / f_i;  
-        uint64_t dq8 = (uint64_t)ideal;  
-        double rem = ideal - (double)dq8;  
-        uint32_t st = 0;  
-        if (rem >= 1.0 - 1e-9) { dq8 += 1; st = 0; }  
-        else if (rem > 0.0) {  
-            st = (uint32_t)(rem * 4294967296.0 + 0.5);  
-            if (st == 0u) st = 1u;  
-        }  
-        if (st < snap_lim) st = 0;                    // snap, как в солвере  
-        else if (st > (0xFFFFFFFFu - snap_lim)) { dq8 += 1; st = 0; }  
+    // Для каждого тона — свой div_q8 + step при том же pll_out    
+    for (uint8_t i = 0; i < ntones; i++) {    
+        double f_i = (double)(base_mHz + (uint64_t)i * step_mHz) / 1000.0;    
+        uint64_t dq8;    
+        uint32_t st;    
+        if (ntones == 1) {    
+            // Одиночный тон (CW): берём div_q8/step прямо из плана солвера —    
+            // тот же узел, что DDSNEAR (step=0 STATIC, чистая иголка).    
+            // Пересчёт от pll_out давал бы дизерный step и шумовой горб.    
+            dq8 = plan.pll.gpout_div_q8;    
+            st  = plan.pll.dither_step;    
+        } else {    
+            double ideal = (double)pll_out * 256.0 / f_i;    
+            dq8 = (uint64_t)ideal;    
+            double rem = ideal - (double)dq8;    
+            st = 0;    
+            if (rem >= 1.0 - 1e-9) { dq8 += 1; st = 0; }    
+            else if (rem > 0.0) {    
+                st = (uint32_t)(rem * 4294967296.0 + 0.5);    
+                if (st == 0u) st = 1u;    
+            }    
+            if (st < snap_lim) st = 0;                    // snap, как в солвере    
+            else if (st > (0xFFFFFFFFu - snap_lim)) { dq8 += 1; st = 0; }    
+        }    
         if (dq8 < 256 || dq8 > 0xFFFFFFULL) return false;    
         if ((dq8 & 0xFFu) && dq8 < 512) return false;   // дробь при int<2    
         uint32_t d_min = (uint32_t)(DDS_PLL_OUT_MAX / (uint64_t)(f_i + 0.5));    
