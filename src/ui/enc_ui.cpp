@@ -26,7 +26,7 @@
 extern BeaconRuntime rt;
 extern HwConfig      hw_cfg;
 extern TxConfig      tx_cfg;
-extern void          beacon_manual_run_task(uint8_t idx); // хелпер в RP2040_CW_Beacon.cpp
+extern void          beacon_manual_run_task(uint8_t idx); // хелпер в RP2040_Climate_Beacon.cpp
 extern void          oled_get_tx_marquee(char* out_utf8, size_t out_len);
 
 // ----------------------------------------------------------------------------
@@ -93,10 +93,7 @@ static void enc_isr(void) {
 // Экраны UI и состояние курсора
 // ----------------------------------------------------------------------------
 enum UiScreen : uint8_t {
-  UI_NORMAL = 0,        // главный экран (CW VFO 16x24 или статус маяка)
-  UI_CW_WPM_BIG,        // быстрая установка скорости WPM крупными цифрами 16x24
-  UI_CW_LIST,           // меню CW-передатчика
-  UI_CW_EDIT,           // правка параметра CW
+  UI_NORMAL = 0,        // главный экран маяка (частота 16x24 / бегущая строка / карточки)
   UI_BCN_ROOT,          // главное меню Маяка
   UI_BCN_TASKS,         // выбор задачи TASK_00..31 или "+ Новая задача"
   UI_BCN_TASK_FIELDS,   // поля выбранной задачи
@@ -146,49 +143,15 @@ static bool     s_hold_3s_done    = false;
 static uint8_t  s_click_cnt       = 0;
 static uint32_t s_click_wait_ms   = 0;
 
-// Автосохранение в SET.TXT / TX.TXT через 10 с бездействия
-static bool     s_dirty_set     = false;
+// Автосохранение в TX.TXT через 10 с бездействия
 static bool     s_dirty_tx      = false;
 static uint32_t s_save_due_ms   = 0;
 
-static void touch_set_save(void) { s_dirty_set = true; s_save_due_ms = millis() + 10000UL; }
 static void touch_tx_save(void)  { s_dirty_tx  = true; s_save_due_ms = millis() + 10000UL; }
 
 // ----------------------------------------------------------------------------
-// Сериализация SET.TXT и TX.TXT во Flash
+// Сериализация TX.TXT во Flash
 // ----------------------------------------------------------------------------
-static void set_txt_update_u32(const char* tag, uint32_t val) {
-  const uint8_t* src = fm_file_data(FM_SET);
-  uint32_t len = fm_file_size(FM_SET);
-  char* const buf = g_txt_work_buf;
-  const uint32_t cap = 4076u;
-  char pat[24];
-  int plen = snprintf(pat, sizeof(pat), "[%s]", tag);
-  uint32_t out = 0, i = 0;
-  bool replaced = false;
-  while (i < len && out + 64 < cap) {
-    uint32_t ls = i;
-    while (i < len && src[i] != '\n') i++;
-    uint32_t le = i;
-    if (i < len && src[i] == '\n') i++;
-    if (!replaced && (int)(le - ls) >= plen && memcmp(src + ls, pat, (size_t)plen) == 0) {
-      out += (uint32_t)snprintf(buf + out, cap - out, "[%s]=%lu\r\n", tag, (unsigned long)val);
-      replaced = true;
-    } else {
-      uint32_t cn = le - ls;
-      if (out + cn + 2 < cap) {
-        memcpy(buf + out, src + ls, cn);
-        out += cn;
-        while (out > 0 && (buf[out - 1] == '\r' || buf[out - 1] == '\n')) out--;
-        buf[out++] = '\r'; buf[out++] = '\n';
-      }
-    }
-  }
-  if (!replaced && out + 48 < cap) {
-    out += (uint32_t)snprintf(buf + out, cap - out, "[%s]=%lu\r\n", tag, (unsigned long)val);
-  }
-  fm_file_write(FM_SET, (const uint8_t*)buf, out);
-}
 
 static const char* mode_to_tx_str(uint8_t m) {
   switch (m) {
@@ -262,23 +225,13 @@ static void save_tx_tasks_to_fm(void) {
 }
 
 static void flush_autosave_to_flash(void) {
-  if (!s_dirty_set && !s_dirty_tx) return;
-  if (rt.is_transmitting || keyer_tx() || millis() < 5000UL) {
+  if (!s_dirty_tx) return;
+  if (rt.is_transmitting || millis() < 5000UL) {
     s_save_due_ms = millis() + 2000UL;
     return;
   }
-  if (s_dirty_set) {
-    s_dirty_set = false;
-    set_txt_update_u32("KEY_FREQ",    keyer_get_freq_hz());
-    set_txt_update_u32("KEY_WPM",     keyer_wpm());
-    set_txt_update_u32("KEY_TONE_HZ", keyer_tone_hz());
-    set_txt_update_u32("KEY_MODE",    keyer_mode());
-    set_txt_update_u32("KEY_WEIGHT",  hw_cfg.key_weight);
-  }
-  if (s_dirty_tx) {
-    s_dirty_tx = false;
-    save_tx_tasks_to_fm();
-  }
+  s_dirty_tx = false;
+  save_tx_tasks_to_fm();
   flash_store_request(FREQ_CONFIG);
   rt.config_pending = true;
   Serial.println(F("[ENC] автосохранение настроек во Flash"));
@@ -304,17 +257,6 @@ static uint32_t calc_step_freq(uint32_t cur, int32_t steps, uint8_t d_idx) {
 // src/ui/enc_ui.cpp — Часть 2 из 2: Меню CW + Меню Маяка (TX.TXT, RTC, рендер)
 // ============================================================================
 
-struct QrpBand { const char* name; uint32_t freq_hz; };
-static const QrpBand kQrpBands[] = {
-  { "160m (1.836)",  1836000UL }, { "80m  (3.555)",  3555000UL },
-  { "40m  (7.030)",  7030000UL }, { "30m  (10.116)", 10116000UL },
-  { "20m  (14.060)", 14060000UL }, { "17m  (18.086)", 18086000UL },
-  { "15m  (21.060)", 21060000UL }, { "12m  (24.906)", 24906000UL },
-  { "10m  (28.060)", 28060000UL },
-};
-static uint8_t s_band_idx = 4;
-
-enum CwMenuItem   : uint8_t { M_CW_WPM = 0, M_CW_TONE, M_CW_MODE, M_CW_WEIGHT, M_CW_BAND, M_CW_COUNT };
 enum BcnRootItem  : uint8_t { M_BCN_TASKS = 0, M_BCN_RTC, M_BCN_RUN, M_BCN_INFO, M_BCN_COUNT };
 enum TaskFieldItem: uint8_t {
   TF_ACTIVE = 0, TF_MODE, TF_PARAM, TF_FREQ, TF_TRIG, TF_START, TF_END, TF_IVL, TF_TEXT, TF_COUNT
@@ -335,14 +277,6 @@ static const uint8_t  kIfkpSubs[]   = { 5, 10, 20 };
 
 static const char kTextAlphabet[] =
   " ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/.,-?{}=";
-
-static const char* key_mode_label(uint8_t m) {
-  switch (m) {
-    case 1: return "Iambic A"; case 2: return "Iambic B"; case 3: return "Straight";
-    case 4: return "Bug";      case 5: return "Ultimatic"; case 6: return "Plain";
-    default: return "OFF";
-  }
-}
 
 static int wrap_idx(int cur, int delta, int count) {
   if (count <= 0) return 0;
@@ -416,61 +350,13 @@ static void handle_rotate(int32_t steps) {
   if (steps == 0 || s_locked) return;
 
   if (s_screen == UI_NORMAL) {
-    if (!keyer_cw_tx_mode()) {
-      uint8_t tlist[MAX_SCHEDULE_TASKS];
-      uint8_t total = (uint8_t)(3 + bcn_collect_tasks(tlist));
-      s_bcn_view = (uint8_t)wrap_idx((int)s_bcn_view, (int)steps, (int)total);
-      return;
-    }
-    if (s_cursor_mode) {
-      s_digit_idx = (uint8_t)wrap_idx((int)s_digit_idx, (int)steps, 8);
-    } else {
-      keyer_set_freq_hz(calc_step_freq(keyer_get_freq_hz(), steps, s_digit_idx));
-      touch_set_save();
-    }
+    uint8_t tlist[MAX_SCHEDULE_TASKS];
+    uint8_t total = (uint8_t)(3 + bcn_collect_tasks(tlist));
+    s_bcn_view = (uint8_t)wrap_idx((int)s_bcn_view, (int)steps, (int)total);
     return;
   }
 
-  if (s_screen == UI_CW_WPM_BIG) {
-    uint8_t w = (uint8_t)constrain((int)keyer_wpm() + (int)steps, 5, 60);
-    keyer_set_wpm(w);
-    hw_cfg.key_wpm = w;
-    touch_set_save();
-  } else if (s_screen == UI_CW_LIST) {
-    s_menu_idx = (uint8_t)wrap_idx((int)s_menu_idx, (int)steps, M_CW_COUNT);
-  } else if (s_screen == UI_CW_EDIT) {
-
-    switch (s_menu_idx) {
-      case M_CW_WPM: {
-        uint8_t w = (uint8_t)constrain((int)keyer_wpm() + (int)steps, 5, 60);
-        keyer_set_wpm(w); hw_cfg.key_wpm = w; touch_set_save();
-        break;
-      }
-      case M_CW_TONE: {
-        uint16_t t = (uint16_t)constrain((int)keyer_tone_hz() + (int)steps * 10, 200, 2000);
-        hw_cfg.key_tone_hz = t; keyer_set_tone_hz(t); touch_set_save();
-        break;
-      }
-      case M_CW_MODE: {
-        uint8_t m = (uint8_t)(wrap_idx((int)keyer_mode() - 1, (int)steps, 6) + 1);
-        hw_cfg.key_mode = m; keyer_set_mode(m); touch_set_save();
-        break;
-      }
-      case M_CW_WEIGHT: {
-        hw_cfg.key_weight = (uint8_t)constrain((int)hw_cfg.key_weight + (int)steps, 50, 150);
-        touch_set_save();
-        break;
-      }
-      case M_CW_BAND: {
-        int cnt = (int)(sizeof(kQrpBands) / sizeof(kQrpBands[0]));
-        s_band_idx = (uint8_t)wrap_idx((int)s_band_idx, (int)steps, cnt);
-        keyer_set_freq_hz(kQrpBands[s_band_idx].freq_hz);
-        touch_set_save();
-        break;
-      }
-      default: break;
-    }
-  } else if (s_screen == UI_BCN_ROOT) {
+  if (s_screen == UI_BCN_ROOT) {
     s_menu_idx = (uint8_t)wrap_idx((int)s_menu_idx, (int)steps, M_BCN_COUNT);
   } else if (s_screen == UI_BCN_TASKS || s_screen == UI_BCN_RUN_LIST) {
     s_menu_idx = (uint8_t)wrap_idx((int)s_menu_idx, (int)steps, MAX_SCHEDULE_TASKS);
@@ -557,14 +443,8 @@ static void handle_rotate(int32_t steps) {
 }
 
 static void on_single_click(void) {
-  if (s_screen == UI_CW_WPM_BIG) {
-    s_screen = UI_NORMAL;
-    return;
-  }
   if (s_screen == UI_NORMAL) {
-    if (keyer_cw_tx_mode()) {
-      s_cursor_mode = !s_cursor_mode;
-    } else if (rt.is_transmitting || rt.state == ST_TX_PREPARE || rt.state == ST_TX_ACTIVE) {
+    if (rt.is_transmitting || rt.state == ST_TX_PREPARE || rt.state == ST_TX_ACTIVE) {
       beacon_request_tx_stop(TX_STOP_CMD);
     } else if (s_bcn_view >= 3) {
       uint8_t tlist[MAX_SCHEDULE_TASKS];
@@ -575,11 +455,6 @@ static void on_single_click(void) {
         s_bcn_view = 0; // автопереход на крупный экран бегущей строки эфира
       }
     }
-  }
-  else if (s_screen == UI_CW_LIST) {
-    s_screen = UI_CW_EDIT;
-  } else if (s_screen == UI_CW_EDIT) {
-    s_screen = UI_CW_LIST;
   } else if (s_screen == UI_BCN_ROOT) {
     if (s_menu_idx == M_BCN_TASKS) { s_menu_idx = 0; s_screen = UI_BCN_TASKS; }
     else if (s_menu_idx == M_BCN_RTC) {
@@ -615,22 +490,7 @@ static void on_single_click(void) {
 }
 
 static void on_double_click(void) {
-  if (s_screen == UI_CW_WPM_BIG) {
-    s_screen = UI_NORMAL;
-    return;
-  }
-  if (s_screen == UI_NORMAL && keyer_cw_tx_mode()) {
-    if (s_cursor_mode) {
-      if (s_digit_idx < 7) {
-        uint32_t step = kPow10[s_digit_idx];
-        uint32_t nf = (keyer_get_freq_hz() / step) * step;
-        keyer_set_freq_hz(nf < 8000UL ? 8000UL : nf);
-        touch_set_save();
-      }
-    } else {
-      s_screen = UI_CW_WPM_BIG;
-    }
-  } else if (s_screen == UI_BCN_TASK_FREQ && s_cursor_mode && s_digit_idx < 7) {
+  if (s_screen == UI_BCN_TASK_FREQ && s_cursor_mode && s_digit_idx < 7) {
     TaskItem* t = &scheduler_tasks()[s_task_idx];
     uint32_t step = kPow10[s_digit_idx];
     uint32_t nf = (t->freq_hz / step) * step;
@@ -641,13 +501,9 @@ static void on_double_click(void) {
 
 static void on_medium_hold(void) {
   s_cursor_mode = false;
-  if (s_screen == UI_CW_WPM_BIG) {
-    s_screen = UI_NORMAL;
-    return;
-  }
   if (s_screen == UI_NORMAL) {
     s_menu_idx = 0;
-    s_screen = keyer_cw_tx_mode() ? UI_CW_LIST : UI_BCN_ROOT;
+    s_screen = UI_BCN_ROOT;
   } else if (s_screen == UI_BCN_TASK_FREQ || s_screen == UI_BCN_TASK_TEXT || s_screen == UI_BCN_TASK_EDIT) {
     s_screen = UI_BCN_TASK_FIELDS;
   } else if (s_screen == UI_BCN_TASK_FIELDS) {
@@ -683,9 +539,6 @@ void enc_ui_init(void) {
 
 void enc_ui_poll(void) {
   uint32_t now = millis();
-  if (!keyer_cw_tx_mode() && (s_screen == UI_CW_LIST || s_screen == UI_CW_EDIT)) s_screen = UI_NORMAL;
-  if (keyer_cw_tx_mode() && s_screen >= UI_BCN_ROOT) s_screen = UI_NORMAL;
-
   int32_t steps = 0;
   noInterrupts(); steps = s_enc_steps; s_enc_steps = 0; interrupts();
   // Игнорируем случайное микро-проворачивание вала при нажатии/отпускании кнопки
@@ -735,7 +588,7 @@ void enc_ui_poll(void) {
     }
   }
 
-  if ((s_dirty_set || s_dirty_tx) && (int32_t)(now - s_save_due_ms) >= 0) flush_autosave_to_flash();
+  if (s_dirty_tx && (int32_t)(now - s_save_due_ms) >= 0) flush_autosave_to_flash();
 }
 
 bool enc_ui_owns_oled(void) {
@@ -744,8 +597,8 @@ bool enc_ui_owns_oled(void) {
 
 bool enc_ui_is_big_freq(void) {
   if (s_locked) return true;
-  if (s_screen == UI_NORMAL) return (keyer_cw_tx_mode() || s_bcn_view == 0);
-  return (s_screen == UI_CW_WPM_BIG) || (s_screen == UI_BCN_TASK_FREQ);
+  if (s_screen == UI_NORMAL) return (s_bcn_view == 0);
+  return (s_screen == UI_BCN_TASK_FREQ);
 }
 
 void enc_ui_render_big_freq(char* line0, size_t len0, char* big_txt, size_t big_len,
@@ -755,13 +608,9 @@ void enc_ui_render_big_freq(char* line0, size_t len0, char* big_txt, size_t big_
   uint32_t f = 0;
 
   if (s_locked) {
-    if (keyer_cw_tx_mode()) {
-      f = keyer_get_freq_hz();
-    } else {
-      f = tx_seq_freq_hz();
-      if (f == 0) f = scheduler_next_task_freq_hz();
-      if (f == 0) f = hw_cfg.panel_freq_hz;
-    }
+    f = tx_seq_freq_hz();
+    if (f == 0) f = scheduler_next_task_freq_hz();
+    if (f == 0) f = hw_cfg.panel_freq_hz;
     if (f > 256000000UL) f = 256000000UL;
     snprintf(big_txt, big_len, "%8lu", (unsigned long)(f / 10UL));
     if (s_btn_lvl && !s_hold_3s_done) {
@@ -776,14 +625,8 @@ void enc_ui_render_big_freq(char* line0, size_t len0, char* big_txt, size_t big_
     return;
   }
 
-  if (s_screen == UI_CW_WPM_BIG) {
-    snprintf(line0, len0, " СКОРОСТЬ КЛЮЧА WPM");
-    snprintf(big_txt, big_len, "   %2u   ", (unsigned)keyer_wpm());
-    return;
-  }
-
-  // Главный экран Маяка (s_screen == UI_NORMAL && !keyer_cw_tx_mode() && s_bcn_view == 0)
-  if (s_screen == UI_NORMAL && !keyer_cw_tx_mode()) {
+  // Главный экран Маяка (s_screen == UI_NORMAL && s_bcn_view == 0)
+  if (s_screen == UI_NORMAL) {
     uint32_t wsec = gui_status_wait_sec();
     if (wsec > 0) {
       snprintf(line0, len0, "ЖДЁМ %-4s %8lu", tx_seq_mode_name(), (unsigned long)tx_seq_freq_hz());
@@ -818,23 +661,17 @@ void enc_ui_render_big_freq(char* line0, size_t len0, char* big_txt, size_t big_
     return;
   }
 
-  f = (s_screen == UI_BCN_TASK_FREQ) ? scheduler_tasks()[s_task_idx].freq_hz : keyer_get_freq_hz();
+  f = scheduler_tasks()[s_task_idx].freq_hz;
   if (f > 256000000UL) f = 256000000UL;
   snprintf(big_txt, big_len, "%8lu", (unsigned long)(f / 10UL));
-  if (s_screen == UI_BCN_TASK_FREQ) {
-    snprintf(line0, len0, "TASK_%02u FREQ (Hz)", (unsigned)s_task_idx);
-  } else {
-    snprintf(line0, len0, "ТЛГ %s %2uWPM %4uHz",
-             keyer_tx() ? "ВКЛ" : "OFF",
-             (unsigned)keyer_wpm(), (unsigned)keyer_tone_hz());
-  }
+  snprintf(line0, len0, "TASK_%02u FREQ (Hz)", (unsigned)s_task_idx);
   *underline_col = s_cursor_mode ? (int8_t)s_digit_idx : -1;
 }
 
 void enc_ui_render_menu(char lines[4][48]) {
   for (uint8_t r = 0; r < 4; r++) lines[r][0] = 0;
 
-  if (s_screen == UI_NORMAL && !keyer_cw_tx_mode() && s_bcn_view > 0) {
+  if (s_screen == UI_NORMAL && s_bcn_view > 0) {
     uint8_t tlist[MAX_SCHEDULE_TASKS];
     uint8_t n = bcn_collect_tasks(tlist);
     uint8_t total = (uint8_t)(3 + n);
@@ -883,22 +720,6 @@ void enc_ui_render_menu(char lines[4][48]) {
       snprintf(lines[2], 48, "Сетка : %u мин", (unsigned)t->interval_min);
     bool tx_busy = (rt.is_transmitting || rt.state == ST_TX_PREPARE || rt.state == ST_TX_ACTIVE);
     snprintf(lines[3], 48, "%s", tx_busy ? "TX... Клик -> СТОП" : "Клик -> ПУСК СЕЙЧАС");
-    return;
-  }
-
-  if (s_screen == UI_CW_LIST || s_screen == UI_CW_EDIT) {
-    snprintf(lines[0], 48, "=== МЕНЮ CW %s ===", s_locked ? "[LOCK]" : "");
-    uint8_t top = (s_menu_idx >= 3) ? (s_menu_idx - 2) : 0;
-    for (uint8_t r = 0; r < 3; r++) {
-      uint8_t idx = top + r;
-      if (idx >= M_CW_COUNT) break;
-      char m = (idx == s_menu_idx) ? ((s_screen == UI_CW_EDIT) ? '*' : '>') : ' ';
-      if (idx == M_CW_WPM)    snprintf(lines[r + 1], 48, "%cСкорость: %u WPM", m, (unsigned)keyer_wpm());
-      if (idx == M_CW_TONE)   snprintf(lines[r + 1], 48, "%cТон: %u Hz", m, (unsigned)keyer_tone_hz());
-      if (idx == M_CW_MODE)   snprintf(lines[r + 1], 48, "%cРежим: %s", m, key_mode_label(keyer_mode()));
-      if (idx == M_CW_WEIGHT) snprintf(lines[r + 1], 48, "%cВес: %u%%", m, (unsigned)hw_cfg.key_weight);
-      if (idx == M_CW_BAND)   snprintf(lines[r + 1], 48, "%cДиапаз: %s", m, kQrpBands[s_band_idx].name);
-    }
     return;
   }
 

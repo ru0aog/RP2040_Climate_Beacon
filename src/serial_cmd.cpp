@@ -25,7 +25,6 @@
 #include "sensors/sensors.h"
 #include "gps/gps.h"
 #include "bt/bt_uart.h"
-#include "keyer.h"
 #include <hardware/flash.h>    
 #include <pico/platform.h>          // XIP_BASE   
 #include "tusb.h"                   // tud_cdc_available, tud_cdc_read_char
@@ -904,35 +903,26 @@ static void cmd_pdds(const char* arg) {
 }
 
 static const char* sysmode_name_str(SysOpMode m) {
-  switch (m) {
-    case SYS_MODE_CW:   return "CW";
-    case SYS_MODE_APRS: return "APRS";
-    default:            return "BEACON";
-  }
+  return (m == SYS_MODE_APRS) ? "APRS" : "BEACON";
 }
 
 static void cmd_sysmode(const char* args) {
   if (!args || !*args) {
     SysOpMode cur = sysmode_get();
-    g_cmd_io->printf("SYSMODE=%s locked=%d aprs_freq=%lu aprs_baud=%u\r\n",
+    g_cmd_io->printf("SYSMODE=%s aprs_freq=%lu aprs_baud=%u\r\n",
                      sysmode_name_str(cur),
-                     sysmode_is_hw_locked() ? 1 : 0,
                      (unsigned long)hw_cfg.aprs_freq_hz,
                      (unsigned)hw_cfg.aprs_baud);
     return;
   }
   SysOpMode target;
   if      (!strcasecmp(args, "BEACON") || !strcmp(args, "0")) target = SYS_MODE_BEACON;
-  else if (!strcasecmp(args, "CW")     || !strcmp(args, "1")) target = SYS_MODE_CW;
-  else if (!strcasecmp(args, "APRS")   || !strcmp(args, "2")) target = SYS_MODE_APRS;
+  else if (!strcasecmp(args, "APRS")   || !strcmp(args, "1")) target = SYS_MODE_APRS;
   else {
-    g_cmd_io->println(F("ERR SYSMODE: usage SYSMODE [BEACON|CW|APRS]"));
+    g_cmd_io->println(F("ERR SYSMODE: usage SYSMODE [BEACON|APRS]"));
     return;
   }
-  if (!sysmode_set(target)) {
-    g_cmd_io->println(F("ERR SYSMODE: locked to CW by PIN_MODE_SW=LOW"));
-    return;
-  }
+  sysmode_set(target);
   if (target == SYS_MODE_APRS) {
     kiss_clear_queue();
     g_cmd_io->printf("OK: SYSMODE=APRS (KISS TNC freq=%lu baud=%u; exit: 0xC0 0xFF 0xC0)\r\n",

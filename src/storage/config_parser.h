@@ -83,26 +83,11 @@ struct HwConfig {
   uint16_t pdds_snap_range_hz; // поле захвата притяжки, Гц [PDDS_SNAP_RANGE]
 
   // Переключатель режимов (Маяк / CW-передатчик) и валкодер
-  int8_t  pin_mode_sw;        // тумблер на GND: LOW=CW-TX, HIGH=Маяк [PIN_MODE_SW]
+  // Валкодер (энкодер + кнопка)
   int8_t  pin_enc_a;          // фаза A валкодера                  [PIN_ENC_A]
   int8_t  pin_enc_b;          // фаза B валкодера                  [PIN_ENC_B]
   int8_t  pin_enc_btn;        // кнопка валкодера на GND           [PIN_ENC_BTN]
   uint16_t enc_div;           // коэф. деления энкодера 1..256     [ENC_DIV]
-
-  // Внешний телеграфный ключ  
-  int8_t  pin_key_dit;        // педаль «точка»/прямой ключ  [PIN_KEY_DIT]  
-  int8_t  pin_key_dah;        // педаль «тире»               [PIN_KEY_DAH]  
-  int8_t  pin_key_speed;      // ADC потенциометра скорости  [PIN_KEY_SPEED]  
-  int8_t  pin_key_tone;       // PWM пищалки самоконтроля    [PIN_KEY_TONE]  
-  uint8_t key_mode;           // 0..6                        [KEY_MODE]  
-  uint8_t key_wpm;            // скорость, WPM               [KEY_WPM]  
-  uint8_t key_wpm_min;        // мин. скорость потенциометра [KEY_WPM_MIN]
-  uint8_t key_wpm_max;        // макс. скорость потенциометра[KEY_WPM_MAX]
-  uint8_t key_weight;         // вес элементов, %            [KEY_WEIGHT]  
-  uint16_t key_tone_hz;       // тон самоконтроля, Гц        [KEY_TONE_HZ]    
-  uint16_t key_wd_s;          // сторож нажатия, с           [KEY_WD_S]    
-  uint32_t key_freq_hz;       // частота работы ключом, Гц   [KEY_FREQ]    
-                              // 0 = последняя CW-частота расписания
 
   // AX.25 / APRS (включая режим KISS TNC)
   uint32_t aprs_freq_hz;      // частота АПРС / KISS TNC, Гц [APRS_FREQ] (по умолч. 144800000)

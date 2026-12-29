@@ -61,7 +61,6 @@
 #include "src/sensors/sensors.h"
 #include "src/gps/gps.h"          // NMEA GPS-модуль (NEO-6M/7M/8M) + 1PPS
 #include "src/bt/bt_uart.h"       // Bluetooth UART (JDY-33 SPP/BLE)
-#include "src/keyer.h"            // внешний телеграфный ключ (keyer_init/poll)  
 #include "src/vfo/vfo_iface.h"    
 #include "src/vfo/vfo.h"
 #include "src/vfo/vfo_dds.h"      // vfo_dds_poll — дизер clk_gpout.div, Core 1
@@ -210,7 +209,6 @@ static void st_config_update() {
   sensors_init();                                 // переинициализация 1-Wire/DS18B20 без ребута
   gps_init();                                     // переинициализация GPS UART/PPS/питания без ребута
   bt_uart_init();                                 // переинициализация Bluetooth UART (JDY-33) без ребута
-  keyer_init();                                   // пины/режим/WPM/сидетон ключа — без ребута
   enc_ui_init();                          // пины энкодера A/B/BTN — без ребута
   vfo_set_reverse(hw_cfg.vfo_reverse);    // [REVERSE] применяется без ребута
   if (!flash_store_commit()) {  
@@ -353,9 +351,6 @@ static void st_tx_prepare() {
   }      
   // Узкополосный режим для MFSK-мод: дизер выключен (чистый тон)
   vfo_set_narrowband(md->narrowband);
-
-  // «Последняя CW частота» для внешнего ключа при [KEY_FREQ]=0    
-  if (mode_id == MODE_CW) keyer_note_cw_freq(freq_hz);     
   
   // Сообщение грузим ДО поднятия ВЧ — отказ без эфира.  
   // Источник текста: g_tx_text (RTTYTX/CWTX) или шаблон [MSG] из TX.TXT.  
@@ -565,10 +560,8 @@ static void st_tx_stop() {
   // TXSTOP = «задача выполнена», следующая взводится по расписанию,  
   // а не перезапускается немедленно. При сбоях (VFO/I2C/CONFIG) отметка  
   // не ставится — сохраняется retry-семантика «повтор после сбоя».  
-  // TX_STOP_KEY — внешний ключ прервал передачу: задача считается    
-  // выполненной и не перезапускается (спека п.4).    
   if (reason == TX_STOP_OK || reason == TX_STOP_CMD ||    
-      reason == TX_STOP_SCHED_END || reason == TX_STOP_KEY) {    
+      reason == TX_STOP_SCHED_END) {    
     uint16_t y; uint8_t mo, d, h, mi, sec, wd;  
     if (rtc_get_datetime(&y, &mo, &d, &h, &mi, &sec, &wd)) {  
       scheduler_note_tx_end((uint32_t)h * 3600UL +  
@@ -619,13 +612,9 @@ static void st_error_recovery() {
 void beacon_manual_run_task(uint8_t idx) {
   if (idx >= MAX_SCHEDULE_TASKS) return;
   if (rt.is_transmitting) {
-    // Если сейчас идёт другая передача (расписание или ключ) — прерываем её и ставим новую в очередь
+    // Если сейчас идёт другая передача — прерываем её и ставим новую в очередь
     s_queued_manual_task = (int8_t)idx;
-    if (rt.tx_owner == TX_OWNER_KEY) {
-      keyer_init(); // сбросить горячий хвост ключа
-    } else {
-      beacon_request_tx_stop(TX_STOP_CMD);
-    }
+    beacon_request_tx_stop(TX_STOP_CMD);
     return;
   }
   s_tx_task = (int8_t)idx;
@@ -738,7 +727,6 @@ void setup() {
 
   vfo_init();                   // после cfg_parse — hw_cfg.vfo_backend известен    
   vfo_set_reverse(hw_cfg.vfo_reverse); // применить [REVERSE] из SET.TXT при старте
-  keyer_init();                 // внешний ключ: пины/режим из hw_cfg (no-op при KEY_MODE=0)  
   enc_ui_init();                // валкодер и кнопка меню (A/B/BTN из SET.TXT)
   led_tx_init(hw_cfg.pin_led, hw_cfg.led_invert); // [PIN_LED] и [LED_INV]
 
@@ -764,7 +752,6 @@ void loop() {
   // схлопывает символы (рванина). Обслуживаем до тяжёлых веток      
   // и повторно в конце — окно между вызовами минимально.      
   if (rt.state == ST_TX_ACTIVE) st_tx_active();      
-  keyer_poll();                 // до тяжёлых веток — забрать фронты из ISR  
       
   TinyUSBDevice.task();         // стек USB — без него нет диска      
   wd_report(WD_CH_MAIN_LOOP);      
@@ -781,25 +768,23 @@ void loop() {
   }
 
   vfo_poll();
-  keyer_poll();   // опрос педалей 1 мс; внутри — конфликт с расписанием и сторож
 
   enc_ui_poll();    // быстрый опрос кнопки и валкодера (< 2 мкс) — СТОП работает в любой моде!
   if (!fast_tx) {
     disp_poll();    // обновление OLED (400 кГц I2C, 1 страница ~3.5 мс)
   }
 
-  // Во время работы на ключе, быстрых мод или USB-записи картинки пропускаем фоновые опросы
-  if (!fast_tx && !keyer_paddle() && !keyer_tx()) {
-
+  // Во время быстрых мод или USB-записи картинки пропускаем фоновые опросы
+  if (!fast_tx) {
     rtc_poll();
-    sensors_poll(); // фоновый неблокирующий опрос DS18B20 (1-Wire)
+    sensors_poll(); // фоновый неблокирующий опрос датчиков климата
     gps_poll();     // разбор NMEA и контроль питания GPS
     led_poll();
   }
 
   
   switch (rt.state) {    
-    case ST_IDLE:           if (!rt.is_transmitting) st_idle();  break;  // ключ держит тракт — idle-активность глушим  
+    case ST_IDLE:           if (!rt.is_transmitting) st_idle();  break;
     case ST_MEASURE:        st_measure();        break;      
     case ST_LOG_FLUSH:      st_log_flush();      break;      
     case ST_CONFIG_UPDATE:  st_config_update();  break;      
@@ -814,7 +799,6 @@ void loop() {
   // Повторное обслуживание TX после тяжёлых веток: если они      
   // съели часть слота — тон выдаётся в этом же цикле, а не в следующем      
   if (rt.state == ST_TX_ACTIVE) st_tx_active();      
-  keyer_poll();                 // после тяжёлых веток — до wd_service  
       
   wd_service();      
 }      

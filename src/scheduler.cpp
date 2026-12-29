@@ -9,7 +9,6 @@
 #include "beacon_state.h"  
 #include "diagnostics.h"  
 #include "modes/mode_iface.h"   // MODE_JTTY/RTTY/RSID
-#include "keyer.h"
   
 static TaskItem s_tasks[MAX_SCHEDULE_TASKS];  
   

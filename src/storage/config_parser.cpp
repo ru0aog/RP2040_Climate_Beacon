@@ -128,23 +128,10 @@ void cfg_defaults(HwConfig* hw, TxConfig* tx) {
   hw->report_thr_x10  = 0;          // 0.0 °C — порог эпизодов авто-отчёта    
   hw->pdds_clean_snap = true;       // притяжка CW к чистым узлам включена
   hw->pdds_snap_range_hz = 100;     // поле захвата притяжки, Гц
-  hw->pin_mode_sw    = -1;          // -1 = тумблер не назначен (гибридный режим)
   hw->pin_enc_a      = -1;
   hw->pin_enc_b      = -1;
   hw->pin_enc_btn    = -1;
   hw->enc_div        = 4;           // 4 фронта квадратуры на 1 шаг (1..256)
-  hw->pin_key_dit    = DEF_PIN_KEY_DIT;  
-  hw->pin_key_dah    = DEF_PIN_KEY_DAH;  
-  hw->pin_key_speed  = DEF_PIN_KEY_SPEED;  
-  hw->pin_key_tone   = DEF_PIN_KEY_TONE;  
-  hw->key_mode       = DEF_KEY_MODE;  
-  hw->key_wpm        = DEF_KEY_WPM;  
-  hw->key_wpm_min    = 10;          // нижний предел потенциометра скорости, WPM
-  hw->key_wpm_max    = 60;          // верхний предел потенциометра скорости, WPM
-  hw->key_weight     = DEF_KEY_WEIGHT;  
-  hw->key_tone_hz    = DEF_KEY_TONE_HZ;  
-  hw->key_wd_s       = DEF_KEY_WD_S;    
-  hw->key_freq_hz    = DEF_KEY_FREQ_HZ;    
   hw->aprs_freq_hz   = 144800000UL; // 144.800 МГц УКВ APRS по умолчанию
   hw->aprs_baud      = 1200;        // 1200 бод AFSK Bell 202 по умолчанию
   hw->ax25_dest_call = DEF_AX25_DEST_CALL;
@@ -254,62 +241,12 @@ bool cfg_parse_set(const uint8_t* data, uint32_t len, HwConfig* hw) {
   if (find_tag(t, len, "PDDS_SNAP_RANGE", &s))    
     hw->pdds_snap_range_hz = (uint16_t)constrain(s.toInt(), 0, 5000); // поле захвата, Гц  
 
-  // --- Переключатель режимов (LOW на GND = CW-передатчик, HIGH = Маяк) и валкодер ---
-  if (find_tag(t, len, "PIN_MODE_SW",   &s)) hw->pin_mode_sw   = parse_pin(s, hw->pin_mode_sw);
+  // --- Валкодер (энкодер + кнопка) ---
   if (find_tag(t, len, "PIN_ENC_A",     &s)) hw->pin_enc_a     = parse_pin(s, hw->pin_enc_a);
   if (find_tag(t, len, "PIN_ENC_B",     &s)) hw->pin_enc_b     = parse_pin(s, hw->pin_enc_b);
   if (find_tag(t, len, "PIN_ENC_BTN",   &s)) hw->pin_enc_btn   = parse_pin(s, hw->pin_enc_btn);
   if (find_tag(t, len, "ENC_DIV",       &s))
     hw->enc_div = (uint16_t)constrain(s.toInt(), 1, 256);
-
-  // --- Внешний телеграфный ключ ---  
-  if (find_tag(t, len, "PIN_KEY_DIT",   &s)) hw->pin_key_dit   = parse_pin(s, hw->pin_key_dit);  
-  if (find_tag(t, len, "PIN_KEY_DAH",   &s)) hw->pin_key_dah   = parse_pin(s, hw->pin_key_dah);  
-  if (find_tag(t, len, "PIN_KEY_SPEED", &s)) hw->pin_key_speed = parse_pin(s, hw->pin_key_speed);  
-  if (find_tag(t, len, "PIN_KEY_TONE",  &s)) hw->pin_key_tone  = parse_pin(s, hw->pin_key_tone);  
-  if (find_tag(t, len, "KEY_MODE", &s))  
-    hw->key_mode = (uint8_t)constrain(s.toInt(), 0, 6);  
-  if (find_tag(t, len, "KEY_WPM", &s))  
-    hw->key_wpm = (uint8_t)constrain(s.toInt(), 5, 60);  
-  if (find_tag(t, len, "KEY_WPM_MIN", &s))
-    hw->key_wpm_min = (uint8_t)constrain(s.toInt(), 5, 60);
-  if (find_tag(t, len, "KEY_WPM_MAX", &s))
-    hw->key_wpm_max = (uint8_t)constrain(s.toInt(), 5, 60);
-  if (hw->key_wpm_min > hw->key_wpm_max) {
-    uint8_t tmp = hw->key_wpm_min;
-    hw->key_wpm_min = hw->key_wpm_max;
-    hw->key_wpm_max = tmp;
-  }
-  if (find_tag(t, len, "KEY_WEIGHT", &s))  
-    hw->key_weight = (uint8_t)constrain(s.toInt(), 50, 150);  
-  if (find_tag(t, len, "KEY_TONE_HZ", &s))  
-    hw->key_tone_hz = (uint16_t)constrain(s.toInt(), 200, 2000);  
-  if (find_tag(t, len, "KEY_WD_S", &s))      
-    hw->key_wd_s = (uint16_t)constrain(s.toInt(), 10, 300);      
-  if (find_tag(t, len, "KEY_FREQ", &s))    
-    hw->key_freq_hz = (uint32_t)constrain(s.toInt(), 0, 500000000);    
-  
-  // Валидация пинов ключа: dit==dah бессмысленно; ADC только 26..28  
-  if (hw->pin_key_dit >= 0 && hw->pin_key_dit == hw->pin_key_dah) {  
-    Serial.println(F("[CFG] PIN_KEY_DIT==PIN_KEY_DAH — ключ отключён"));  
-    hw->key_mode = 0;  
-  }  
-  if (hw->pin_key_speed >= 0 && (hw->pin_key_speed < 26 || hw->pin_key_speed > 28)) {  
-    Serial.printf("[CFG] PIN_KEY_SPEED=%d — не ADC-пин (26..28), игнор\n",  
-                  (int)hw->pin_key_speed);  
-    hw->pin_key_speed = -1;  
-  }  
-  if (hw->key_mode != 0 && hw->pin_key_dit < 0 && hw->pin_key_dah < 0) {    
-    Serial.println(F("[CFG] KEY_MODE>0, но пины ключа не заданы — ключ отключён"));    
-    hw->key_mode = 0;    
-  }    
-  // Ямбик/ультиматик/plain — двухпедальные: без второй педали бессмысленны    
-  if ((hw->key_mode == 1 || hw->key_mode == 2 ||    
-       hw->key_mode == 5 || hw->key_mode == 6) &&    
-      (hw->pin_key_dit < 0 || hw->pin_key_dah < 0)) {    
-    Serial.println(F("[CFG] режим требует обеих педалей (DIT+DAH) — ключ отключён"));    
-    hw->key_mode = 0;    
-  } 
 
   // --- AX.25 / APRS (KISS TNC) ---
   if (find_tag(t, len, "APRS_FREQ", &s)) {
@@ -498,7 +435,7 @@ static uint32_t put_str(uint8_t* buf, const char* s) {
   
 void fm_default_set_txt(uint8_t* buf, uint32_t* out_len) {  
   *out_len = put_str(buf,    
-    "; RP2040_CW_Beacon — конфигурация оборудования (SET.TXT)\r\n"
+    "; RP2040_Climate_Beacon — конфигурация оборудования (SET.TXT)\r\n"
     "\r\n"
     ";=== 1. ВЧ-тракт, синтезатор и калибровка ===\r\n"
     "; VFO: AUTO | DDS | SI5351; PIN_FREQ_OUT: 21/23/24/25=GPOUT, иные=PIO, -1=выкл\r\n"
@@ -549,35 +486,24 @@ void fm_default_set_txt(uint8_t* buf, uint32_t* out_len) {
     "[PIN_BT_RX]=-1\r\n"
     "[PIN_BT_TX]=-1\r\n"
     "\r\n"
-    ";=== 5. Индикация, тумблер и валкодер ===\r\n"
+    ";=== 5. Индикация и валкодер ===\r\n"
     "; PIN_RGB: 16=RP2040-Zero, 23=YD-RP2040, -1=выкл; ENC_DIV: 4=мех, 32..128=оптический\r\n"
     "[PIN_RGB]=23\r\n"
     "[PIN_LED]=25\r\n"
     "[LED_INV]=0\r\n"
-    "[PIN_MODE_SW]=-1\r\n"
     "[PIN_ENC_A]=-1\r\n"
     "[PIN_ENC_B]=-1\r\n"
     "[PIN_ENC_BTN]=-1\r\n"
     "[ENC_DIV]=4\r\n"
     "\r\n"
-    ";=== 6. Внешний телеграфный ключ ===\r\n"
-    "; KEY_MODE: 0=off, 1=iambicA, 2=iambicB, 3=straight, 4=bug, 5=ultimatic, 6=plain\r\n"
-    "[PIN_KEY_DIT]=-1\r\n"
-    "[PIN_KEY_DAH]=-1\r\n"
-    "[PIN_KEY_SPEED]=-1\r\n"
-    "[PIN_KEY_TONE]=-1\r\n"
-    "[KEY_MODE]=1\r\n"
-    "[KEY_WPM]=20\r\n"
-    "[KEY_WPM_MIN]=10\r\n"
-    "[KEY_WPM_MAX]=40\r\n"
-    "[KEY_WEIGHT]=100\r\n"
-    "[KEY_TONE_HZ]=700\r\n"
-    "[KEY_WD_S]=60\r\n"
-    "[KEY_FREQ]=14075000\r\n"
+    ";=== 6. Метеостанция и журнал ===\r\n"
+    "; CLIM_SAMPLE_MIN: интервал замеров климата (1..60 мин); REPORT_THR: порог эпизодов, x10 °C\r\n"
+    "[CLIM_SAMPLE_MIN]=10\r\n"
+    "[REPORT_THR]=0\r\n"
+    "[LOG_FORMAT]=0\r\n"
     "\r\n"
     ";=== 7. Система и AX.25 / APRS ===\r\n"
     "[SCAN_EXCLUDE]=16,25\r\n"
-    "[LOG_FORMAT]=0\r\n"
     "[DEBUG]=1\r\n"
     "; APRS_FREQ: частота АПРС / KISS TNC, Гц (144800000=УКВ, 10147600=КВ); APRS_BAUD: 1200 или 300\r\n"
     "[APRS_FREQ]=144800000\r\n"
@@ -620,6 +546,6 @@ void fm_default_devices(uint8_t* buf, uint32_t* out_len) {
 }  
   
 void fm_default_log(uint8_t* buf, uint32_t* out_len) {  
-  *out_len = put_str(buf, "; Log RP2040_CW_Beacon\r\n");
+  *out_len = put_str(buf, "; Log RP2040_Climate_Beacon\r\n");
 }  
 

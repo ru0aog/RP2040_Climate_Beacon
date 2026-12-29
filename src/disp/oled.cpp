@@ -255,9 +255,6 @@ static void oled_build_status(void) {
   if (oled_ovr[0] && (int32_t)(millis() - oled_ovr_until) < 0) {  
     strncpy(line0, oled_ovr, sizeof(line0) - 1);  
     line0[sizeof(line0) - 1] = 0;  
-  } else if (keyer_cw_tx_mode() || (rt.tx_owner == TX_OWNER_KEY && active_tx)) {
-    oled_ovr[0] = 0;
-    keyer_status_lines(line0, sizeof(line0), line1, sizeof(line1));
   } else if (tx_seq_freq_hz() > 0) {
     oled_ovr[0] = 0;
     tx_seq_status_lines(active_tx, line0, sizeof(line0), line1, sizeof(line1));

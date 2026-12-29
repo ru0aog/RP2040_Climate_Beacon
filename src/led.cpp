@@ -10,7 +10,6 @@
 #include <hardware/sync.h>  
 #include "led.h"  
 #include "beacon_state.h"     // rt.state, rt.is_transmitting  
-#include "keyer.h"            // sysmode_aprs_mode()
   
 // Как в af_led.cpp: адресные LED на GP16 (Zero) и GP23 (YD-RP2040)  
 // драйвятся параллельно одной маской — прошивка работает на обеих платах.  
@@ -138,15 +137,12 @@ void led_poll(void) {
   uint8_t r, g, b;  
   SysOpMode sm = sysmode_get();
   if (rt.state == ST_TX_ACTIVE || rt.is_transmitting) {  
-    if      (sm == SYS_MODE_APRS) { r = e; g = 0; b = e; }         // АПРС TX — малиновый
-    else if (sm == SYS_MODE_CW)   { r = e / 2; g = e / 2; b = 0; } // ТЛГ TX — спокойный тёплый жёлто-зелёный
-    else                          { r = e; g = 0; b = 0; }         // МАЯК TX — красный
+    if (sm == SYS_MODE_APRS) { r = e; g = 0; b = e; }              // АПРС TX — малиновый
+    else                     { r = e; g = 0; b = 0; }              // МАЯК TX — красный
   } else if (rt.state == ST_ERROR_RECOVERY) {  
     r = 0; g = 0; b = e;                                           // ошибка — синий  
   } else if (sm == SYS_MODE_APRS) {  
     r = 0; g = e; b = e;                                           // АПРС ожидание — циановый
-  } else if (sm == SYS_MODE_CW) {  
-    r = e / 3; g = e / 2; b = 0;                                   // ТЛГ ожидание — мягкий салатовый
   } else {  
     r = 0; g = e; b = 0;                                           // МАЯК ожидание — зелёный  
   }  

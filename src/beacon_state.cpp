@@ -13,6 +13,10 @@
 
 // Единственный экземпляр runtime-состояния    
 BeaconRuntime rt;    
+
+static SysOpMode s_sys_mode = SYS_MODE_BEACON;
+SysOpMode sysmode_get(void) { return s_sys_mode; }
+void      sysmode_set(SysOpMode m) { s_sys_mode = m; }
     
 // Флаги запросов (выставляются из callback'ов, обрабатываются автоматом)    
 static volatile uint8_t s_tx_stop_req    = 0;   // TxStopReason, 0 = нет запроса    

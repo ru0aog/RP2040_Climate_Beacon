@@ -118,9 +118,10 @@ void flash_store_update_passport(const HwPassport* p); // ставит FREQ_PASS
 #define FS_SLOTS           8u             // слотов на каждый тип объекта    
 #define FS_STORE_BYTES     (FOBJ_COUNT * FS_SLOTS * FS_SECTOR_SIZE)   // 4×8×4КБ = 128 КБ    
   
-#define FS_LOG_FLASH_LEN   (32u * 1024u)                            // 32 КБ (8 секторов)
+#define FS_LOG_FLASH_LEN   (64u * 1024u)                            // 64 КБ (16 секторов = 2048 записей)
+#define FS_RPT_FLASH_LEN   (64u * 1024u)                            // 64 КБ (16 секторов = 16 отчётов)
 
-// Карта в пределах 2 МБ Flash: 1 универсальный слот PIC_01.BMP (320x256 Стандарт или 640x496 HD)
+// Карта в пределах 2 МБ Flash: 1 универсальный слот PIC_00.BMP (320x256 Стандарт или 640x496 HD)
 #define FS_PIC_MAX_SLOTS   1u
 #define FS_PIC_MAX_W       640u
 #define FS_PIC_MAX_H       496u
@@ -132,9 +133,11 @@ void flash_store_update_passport(const HwPassport* p); // ставит FREQ_PASS
 uint32_t       flash_detected_bytes(void);
 uint32_t       flash_store_region_off(void);
 uint32_t       flash_log_region_off(void);
+uint32_t       flash_rpt_region_off(void);
 uint8_t        flash_pic_slot_count(void);
 uint32_t       flash_pic_region_off(void);
 #define FS_LOG_FLASH_OFF   (flash_log_region_off())
+#define FS_RPT_FLASH_OFF   (flash_rpt_region_off())
 
 const uint8_t* flash_pic_xip_ptr(uint8_t slot);
 bool           flash_pic_get_info(uint8_t slot, uint16_t* out_w, uint16_t* out_h, uint32_t* out_file_sz);

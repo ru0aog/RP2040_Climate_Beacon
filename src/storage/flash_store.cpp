@@ -37,7 +37,7 @@ static uint32_t fw_safe_end_off(void) {
 uint32_t flash_detected_bytes(void) { return s_flash_bytes; }
 uint32_t flash_store_region_off(void) { return (uint32_t)PICO_FLASH_SIZE_BYTES - FS_STORE_BYTES; }
 uint32_t flash_log_region_off(void)   { return flash_store_region_off() - FS_LOG_FLASH_LEN; }
-
+uint32_t flash_rpt_region_off(void)   { return flash_log_region_off() - FS_RPT_FLASH_LEN; }
 
 // Базовый XIP-адрес слота (в конце реально обнаруженного чипа Flash)
 static inline uint32_t slot_addr(FlashObjType t, uint8_t slot) {  
@@ -110,9 +110,9 @@ static uint32_t detect_jedec_flash_bytes(void) {
 
 void flash_store_init() {  
   s_flash_bytes = detect_jedec_flash_bytes(); // сохраняем реальный объём чипа для диагностики
-  uint32_t log_off = flash_log_region_off();
+  uint32_t rpt_off = flash_rpt_region_off();
   uint32_t fw_end  = fw_safe_end_off();
-  s_pic_slots = (log_off >= fw_end + FS_PIC_SLOT_LEN) ? 1u : 0u;
+  s_pic_slots = (rpt_off >= fw_end + FS_PIC_SLOT_LEN) ? 1u : 0u;
   for (uint8_t t = 0; t < FOBJ_COUNT; t++) scan_slots((FlashObjType)t);  
   memset(&s_passport, 0, sizeof(s_passport));  
   if (flash_store_read(FOBJ_HWPASSPORT, (uint8_t*)&s_passport,  
@@ -263,7 +263,7 @@ void flash_store_update_passport(const HwPassport* p) {
 // ----------------------------------------------------------------------------
 uint8_t  flash_pic_slot_count(void) { return s_pic_slots; }
 uint32_t flash_pic_region_off(void) {
-  return flash_log_region_off() - (uint32_t)s_pic_slots * FS_PIC_SLOT_LEN;
+  return flash_rpt_region_off() - (uint32_t)s_pic_slots * FS_PIC_SLOT_LEN;
 }
 
 const uint8_t* flash_pic_xip_ptr(uint8_t slot) {

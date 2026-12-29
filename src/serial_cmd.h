@@ -11,9 +11,9 @@
 //     (0xC0 ... 0xC0) в системном режиме SYS_MODE_APRS с выходом по 0xC0 0xFF 0xC0;
 //   - Работа через общий поток вывода g_cmd_io (USB CDC Serial и/или BT SPP).
 //
-// Зависимости (для экспорта в сторонние проекты):
+// Зависимости:
 //   - Файлы: src/config.h, src/beacon_state.h, src/board_init.h, src/rtc.h,
-//            src/diagnostics.h, src/scheduler.h, src/keyer.h,
+//            src/diagnostics.h, src/scheduler.h,
 //            src/storage/file_manager.h, src/storage/flash_store.h,
 //            src/storage/config_parser.h, src/storage/log_ring.h,
 //            src/modes/mode_iface.h, src/vfo/vfo.h, src/vfo/si5351_driver.h,
