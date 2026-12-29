@@ -1,14 +1,16 @@
-// ============================================================================  
-// src/vfo/vfo.cpp — выбор бэкенда, делегирование вызовов, runtime-откат  
-// ============================================================================  
-  
-#include "vfo.h"  
-#include "vfo_dds.h"  
-#include "vfo_pdds.h"           // PIO-DDS движок (не-GPOUT пины)  
-#include "../beacon_state.h"      
-#include "../diagnostics.h"      
-#include "../storage/config_parser.h"      
-    
+// ============================================================================
+// src/vfo/vfo.cpp — выбор бэкенда, делегирование вызовов и runtime-откат
+// Дата: 2026-12-29 | Ядро: Arduino-Pico (RP2040)
+// Автор: Станислав, RU0AOG | Лицензия: AGPL-3.0
+// ============================================================================
+
+#include "vfo.h"
+#include "vfo_dds.h"
+#include "vfo_pdds.h"           // PIO-DDS движок (не-GPOUT пины)
+#include "../beacon_state.h"
+#include "../diagnostics.h"
+#include "../storage/config_parser.h"
+
 // Два DDS-движка, выбор по топологии (фиксируется в setup() по PIN_FREQ_OUT):
 //   DDS_TOPO_GPOUT -> vfo_dds  (pll_usb + clk_gpout, GP21/23/24/25)
 //   DDS_TOPO_PIO   -> vfo_pdds (pll_sys автотюн + PIO SM, любой GPIO)

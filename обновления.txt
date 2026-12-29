@@ -14,7 +14,7 @@ git pull origin main
 
 
 Залить локальные изменения на GitHub
-cd C:\VSCodePortable\my_projects\RP2040_CW_Beacon
+cd C:\VSCodePortable\my_projects\RP2040_Climate_Beacon
 git add .
 git commit -m "Update"
 git push origin main
@@ -31,7 +31,7 @@ adb install app\build\outputs\apk\debug\app-debug.apk
 
 
 Сборка APK
-cd C:\VSCodePortable\my_projects\RP2040_CW_Beacon\tools\android
+cd C:\VSCodePortable\my_projects\RP2040_Climate_Beacon\tools\android
 $env:JAVA_HOME = "C:\VSCodePortable\jdk-17"
 $env:ANDROID_HOME = "C:\VSCodePortable\android-sdk"
 .\gradlew.bat assembleDebug

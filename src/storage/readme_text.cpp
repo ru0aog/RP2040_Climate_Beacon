@@ -1,5 +1,7 @@
 // ============================================================================
-// src/storage/readme_text.cpp — README.TXT во Flash (rodata, 0 байт RAM, до 24 КБ)
+// src/storage/readme_text.cpp — встроенная инструкция README.TXT во Flash rodata
+// Дата: 2026-12-29 | Ядро: Arduino-Pico (RP2040)
+// Автор: Станислав, RU0AOG | Лицензия: AGPL-3.0
 // ============================================================================
 
 #include "config_parser.h"
