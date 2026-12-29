@@ -1,0 +1,38 @@
+name: Windows EXE
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build Beacon Panel EXE
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pyinstaller pyserial
+
+      - name: Build EXE
+        run: |
+          python -m PyInstaller --onefile --noconsole --name beacon_panel tools/beacon_panel.py
+
+      - name: Upload EXE
+        uses: actions/upload-artifact@v7
+        with:
+          name: BeaconPanel-Windows-EXE
+          path: dist/beacon_panel.exe
+          if-no-files-found: error
+          retention-days: 30

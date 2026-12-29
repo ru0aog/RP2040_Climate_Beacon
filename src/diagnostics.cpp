@@ -1,11 +1,13 @@
 // ============================================================================  
-// diagnostics.cpp — единая система диагностики метео-маяка  
+// src/diagnostics.cpp — единая система диагностики метео-маяка  
 // Кольцевой журнал событий в RAM, причина сброса, счётчики ошибок.  
 // ============================================================================  
   
 #include "diagnostics.h"  
 #include "hardware/watchdog.h"  
-  
+#include "rtc.h"                    // rtc_epoch — метка времени события    
+#include "storage/log_ring.h"       // log_ring_append_ev — журнал во Flash 
+
 // Внешний флаг отладки из SET.TXT (config.h / config_parser)  
 extern bool debug_flag;  
   
@@ -61,23 +63,36 @@ void diag_init() {
   }  
 }  
   
-void diag_event(uint8_t event, uint8_t arg) {  
-  if (event >= EV_COUNT) return;  
-  
-  DiagRecord* rec = &s_log[s_log_head];  
-  rec->uptime_s = millis() / 1000UL;  
-  rec->event    = event;  
-  rec->arg      = arg;  
-  
-  s_log_head = (s_log_head + 1) % DIAG_LOG_SIZE;  
-  if (s_log_count < DIAG_LOG_SIZE) s_log_count++;  
-  
-  if (debug_flag) {  
-    Serial.printf("[DIAG %8lus] %s arg=%u\n",  
-                  (unsigned long)rec->uptime_s,  
-                  s_event_names[event], (unsigned)arg);  
-  }  
+// События, не пишущиеся во Flash-журнал: служебные переходы автомата.  
+// В RAM и Serial идут все — для живой отладки; Flash бережём от шума:  
+// при S15 каждая TX давала 6 записей (~1400/час), из них 4 — STATE_CHANGE.  
+static bool diag_flash_worthy(uint8_t event) {  
+  return event != EV_STATE_CHANGE;  
 }  
+  
+void diag_event(uint8_t event, uint8_t arg) {      
+  if (event >= EV_COUNT) return;      
+      
+  DiagRecord* rec = &s_log[s_log_head];      
+  rec->uptime_s = millis() / 1000UL;      
+  rec->event    = event;      
+  rec->arg      = arg;      
+      
+  s_log_head = (s_log_head + 1) % DIAG_LOG_SIZE;      
+  if (s_log_count < DIAG_LOG_SIZE) s_log_count++;      
+      
+  // Журнал во Flash: aux = uptime_s. До log_ring_init() — no-op      
+  // (s_inited=false внутри append_ev). Рекурсия EV_FLASH_ERROR      
+  // разорвана флагом s_lr_busy в log_ring.cpp.      
+  if (diag_flash_worthy(event))  
+    log_ring_append_ev(event, arg, rec->uptime_s);      
+      
+  if (debug_flag && Serial) {              // guard: без хоста write блокируется → watchdog  
+    Serial.printf("[DIAG %8lus] %s arg=%u\n",      
+                  (unsigned long)rec->uptime_s,      
+                  s_event_names[event], (unsigned)arg);      
+  }      
+}
   
 // Насыщающийся инкремент — счётчик не переполняется  
 static void sat_inc(uint8_t* c) { if (*c < 0xFF) (*c)++; }  

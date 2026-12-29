@@ -1,9 +1,11 @@
 // ============================================================================  
-// log_ring.cpp — кольцевой бинарный лог LOG.TXT во Flash RP2040 (512 КБ)  
+// src/storage/log_ring.cpp — кольцевой бинарный лог LOG.TXT во Flash RP2040 (512 КБ)  
 //  
 // Геометрия окна (FS_LOG_FLASH_OFF, 512 КБ, 128 секторов по 4 КБ):  
-//   - запись 32 Б → 8 записей/страницу 256 Б → 128 записей/сектор;  
-//   - 16384 позиции; при замере раз в 10 мин — ~114 суток истории.  
+//   - запись 32 Б → 8 записей/страницу 256 Б → 128 записей/сектор;    
+//   - 16384 позиции; журнал событий маяка (diag_event):      
+//     BOOT, TX_START/FINISH/ABORT, STATE_CHANGE, RTC_ERROR, FLASH_ERROR;  
+//   - aux = uptime_s на момент события (корреляция с [DIAG Ns] в Serial);
 //  
 // Erase-ahead (инвариант): сектор (write_sector + 1) % 128 всегда стёрт.  
 // Стирание выполняется СРАЗУ при пересечении границы сектора записью —  
@@ -21,7 +23,7 @@
   
 #include "log_ring.h"  
 #include "flash_store.h"          // FS_LOG_FLASH_OFF, FS_LOG_FLASH_LEN, FS_SECTOR_SIZE  
-#include "../rtc.h"               // rtc_epoch, rtc_temperature_x10  
+#include "../rtc.h"               // rtc_epoch
 #include "../beacon_state.h"      // rt.is_transmitting  
 #include "../diagnostics.h"       // diag_event  
 #include "../trx/core_sync.h"     // core_sync_park_core1
@@ -32,8 +34,7 @@
 #include <hardware/sync.h>        // save_and_disable_interrupts  
 #include <string.h>  
 #include <stdio.h>  
-#include <math.h>  
-  
+
 // ----------------------------------------------------------------------------  
 // Геометрия кольца  
 // ----------------------------------------------------------------------------  
@@ -51,13 +52,15 @@
 // Состояние  
 // ----------------------------------------------------------------------------  
 static uint32_t s_write_pos;      // позиция следующей записи [0..LR_CAPACITY)  
-static uint32_t s_next_seq;       // seq следующей записи  
+static uint32_t s_next_seq;       // seq следующей записи
+static bool     s_inited = false;
 static uint32_t s_count;          // число валидных записей (≤ LR_CAPACITY)  
 static uint32_t s_synth_len;      // кэш размера CSV  
 static bool     s_synth_dirty;    // кэш размера требует пересчёта  
   
-static LogRec   s_queue[LR_QUEUE_LEN];    
-static uint8_t  s_q_head, s_q_tail;   // кольцевая очередь RAM    
+static LogRec   s_queue[LR_QUEUE_LEN];      
+static uint8_t  s_q_head, s_q_tail;   // кольцевая очередь RAM      
+static uint32_t s_q_dropped;          // события, потерянные при полной очереди
 static uint8_t  s_last_fmt = 0xFF;    // последний применённый log_format  
 static uint32_t s_last_dt_len = 0;    // длина таблицы устройств в шапке  
 
@@ -132,10 +135,11 @@ static bool lr_rec_empty(const LogRec* r) {
   return r->seq == 0xFFFFFFFF && r->crc32 == 0xFFFFFFFF;  
 }  
   
-static bool lr_rec_valid(const LogRec* r) {  
-  if (lr_rec_empty(r)) return false;  
-  return r->crc32 == lr_crc32((const uint8_t*)r, 28);  
-}  
+static bool lr_rec_valid(const LogRec* r) {    
+  if (lr_rec_empty(r)) return false;    
+  if (r->magic != LR_MAGIC || r->fmt_ver != LR_FMT_VER) return false;  // чужой формат  
+  return r->crc32 == lr_crc32((const uint8_t*)r, 28);    
+}
   
 // ----------------------------------------------------------------------------  
 // Скан кольца: max(seq) → write pointer; проверка инварианта erase-ahead  
@@ -144,7 +148,8 @@ void log_ring_init() {
   s_write_pos = 0;  
   s_next_seq  = 0;  
   s_count     = 0;  
-  s_q_head = s_q_tail = 0;  
+  s_q_head = s_q_tail = 0;    
+  s_q_dropped = 0;
   s_synth_dirty = true;  
   
   uint32_t best_seq = 0, best_pos = 0;  
@@ -172,6 +177,7 @@ void log_ring_init() {
   for (uint32_t i = 0; i < FS_SECTOR_SIZE / 4; i++)  
     if (p[i] != 0xFFFFFFFF) { erased = false; break; }  
   if (!erased) lr_erase_sector(next_sec * FS_SECTOR_SIZE);  
+  s_inited = true;
 }  
   
 // ----------------------------------------------------------------------------  
@@ -206,71 +212,74 @@ static bool lr_write_rec(const LogRec* rec) {
 // ----------------------------------------------------------------------------    
 // Публичный append: собрать LogRec, во Flash или в очередь    
 // ----------------------------------------------------------------------------    
-bool log_ring_append(int16_t t_cpu_x10, int16_t t_rtc_x10, int16_t t_clim_x10,      
-                     uint16_t press_x10, uint16_t humid_x10) {      
-  return log_ring_append_at(0, t_cpu_x10, t_rtc_x10, t_clim_x10,  
-                            press_x10, humid_x10);  
+static bool s_lr_busy = false;   // защита от рекурсии: diag_event внутри log_ring  
+  
+bool log_ring_append_ev(uint8_t event, uint8_t arg, uint32_t aux) {  
+  if (!s_inited) return false;
+  return log_ring_append_ev_at(0, event, arg, aux);  
 }  
   
-bool log_ring_append_at(uint32_t epoch,  
-                        int16_t t_cpu_x10, int16_t t_rtc_x10, int16_t t_clim_x10,  
-                        uint16_t press_x10, uint16_t humid_x10) {  
-  LogRec rec;      
-  memset(&rec, 0xFF, sizeof(rec));      // padding/reserved = 0xFF      
-  rec.seq        = s_next_seq;      
-  rec.epoch      = epoch ? epoch : rtc_epoch();      
-  rec.t_cpu_x10  = t_cpu_x10;    
-  rec.t_rtc_x10  = t_rtc_x10;    
-  rec.t_clim_x10 = t_clim_x10;    
-  rec.press_x10  = press_x10;    
-  rec.humid_x10  = humid_x10;    
-  rec.reserved   = 0xFFFF;    
-  rec.crc32      = lr_crc32((const uint8_t*)&rec, 28);    
+bool log_ring_append_ev_at(uint32_t epoch, uint8_t event, uint8_t arg, uint32_t aux) {  
+  (void)epoch; (void)event; (void)arg; (void)aux;
+  return true; // запись журнала во Flash отключена
+  if (!s_inited) return false;
+  if (s_lr_busy) return false;              // EV_FLASH_ERROR из самого log_ring — не зацикливаемся  
+  LogRec rec;  
+  memset(&rec, 0xFF, sizeof(rec));          // padding/reserved = 0xFF  
+  rec.magic   = LR_MAGIC;  
+  rec.fmt_ver = LR_FMT_VER;  
+  rec.event   = event;  
+  rec.arg     = arg;  
+  rec.seq     = s_next_seq;  
+  rec.epoch   = epoch ? epoch : rtc_epoch();  
+  rec.aux     = aux;  
+  rec.crc32   = lr_crc32((const uint8_t*)&rec, 28);  
   
   // Flash недоступен во время TX — в очередь  
   if (rt.is_transmitting) {  
-    uint8_t next = (s_q_head + 1) % LR_QUEUE_LEN;  
-    if (next == s_q_tail) return false;          // очередь полна — замер теряется  
+    uint8_t next = (s_q_head + 1) % LR_QUEUE_LEN;    
+    if (next == s_q_tail) { s_q_dropped++; return false; }  // очередь полна
     s_queue[s_q_head] = rec;  
     s_q_head = next;  
-    s_next_seq++;                                 // seq выдан — дырок нет  
+    s_next_seq++;  
     return true;  
   }  
   
-  if (!lr_write_rec(&rec)) {  
+  s_lr_busy = true;  
+  bool ok = lr_write_rec(&rec);  
+  s_lr_busy = false;  
+  if (!ok) {  
     diag_event(EV_FLASH_ERROR, 5);  
     return false;  
   }  
-  s_next_seq++;  
-  return true;  
-}  
-  
-void log_ring_flush_deferred() {    
-  while (s_q_tail != s_q_head) {    
-    if (rt.is_transmitting) return;              // TX начался — ждём дальше    
-    if (!lr_write_rec(&s_queue[s_q_tail])) {    
-      diag_event(EV_FLASH_ERROR, 6);    
-      return;                                    // повторим в следующем цикле    
-    }    
-    s_q_tail = (s_q_tail + 1) % LR_QUEUE_LEN;    
-  }    
-  s_synth_dirty = true;   // страховка: любой путь записи → пересчёт размера    
+  s_next_seq++;    
+  return true;    
 }    
+    
+void log_ring_flush_deferred() {  
+  if (s_lr_busy) return;                         // не входим из diag_event внутри записи  
+  s_lr_busy = true;  
+  while (s_q_tail != s_q_head) {      
+    if (rt.is_transmitting) { s_lr_busy = false; return; }  
+    if (!lr_write_rec(&s_queue[s_q_tail])) {      
+      s_lr_busy = false;  
+      diag_event(EV_FLASH_ERROR, 6);      
+      return;                                    // повторим в следующем цикле      
+    }      
+    s_q_tail = (s_q_tail + 1) % LR_QUEUE_LEN;      
+  }      
+  s_lr_busy = false;  
+  s_synth_dirty = true;   // страховка: любой путь записи → пересчёт размера      
+}      
   
-uint32_t log_ring_count() { return s_count; }  
+uint32_t log_ring_count() { return s_count; }    
+  
+// Число событий, потерянных при переполнении TX-очереди (для stats).  
+uint32_t log_ring_dropped() { return s_q_dropped; }  
   
 // ----------------------------------------------------------------------------  
 // Синтез LOG.TXT (CSV) — чистое чтение XIP, без Flash-операций  
 // ----------------------------------------------------------------------------  
-static void lr_fmt_x10(char* out, size_t n, int32_t v_x10, bool neg_na) {  
-  if (neg_na && (v_x10 == INT16_MIN || v_x10 == UINT16_MAX)) {  
-    snprintf(out, n, "NA");  
-    return;  
-  }  
-  char tmp[12];  
-  dtostrf(v_x10 / 10.0f, 0, 1, tmp);  
-  snprintf(out, n, "%s", tmp);  
-}  
   
 // Дата и время из epoch в два буфера; 0 или нефизичное → "NA"  
 static void lr_fmt_epoch(char* d_out, size_t dn, char* t_out, size_t tn,  
@@ -300,32 +309,39 @@ void log_ring_epoch_to_dt(uint32_t epoch, char* date, char* tim) {
   lr_fmt_epoch(date, 12, tim, 10, epoch);  
 }  
 
+// Имя события по коду EV_* (diagnostics.h). Неизвестное → "EV_nnn".  
+static const char* lr_ev_name(uint8_t ev, char* tmp, size_t n) {  
+  switch (ev) {  
+    case EV_BOOT:           return "BOOT";  
+    case EV_WATCHDOG_RESET: return "WATCHDOG_RESET";  
+    case EV_STATE_CHANGE:   return "STATE_CHANGE";  
+    case EV_TX_START:       return "TX_START";  
+    case EV_TX_FINISH:      return "TX_FINISH";  
+    case EV_TX_ABORT:       return "TX_ABORT";  
+    case EV_RTC_ERROR:      return "RTC_ERROR";  
+    case EV_FLASH_ERROR:    return "FLASH_ERROR";  
+    case EV_SELFTEST_OK:    return "SELFTEST_OK";  
+    case EV_VFO_DDS_READY:  return "VFO_DDS_READY";  
+    default:  
+      snprintf(tmp, n, "EV_%u", ev);  
+      return tmp;  
+  }  
+}  
+  
 // Одна строка записи в buf: CSV или таблица по hw_cfg.log_format.  
 static uint32_t lr_rec_to_line(const LogRec* r, char* buf, uint32_t cap) {  
-  char dt[12], tm[10], tc[12], tr[12], tl[12], pr[12], hu[12];  
+  char dt[12], tm[10], evn[16];  
   lr_fmt_epoch(dt, sizeof(dt), tm, sizeof(tm), r->epoch);  
-  lr_fmt_x10(tc, sizeof(tc), r->t_cpu_x10,  true);  
-  lr_fmt_x10(tr, sizeof(tr), r->t_rtc_x10,  true);  
-  lr_fmt_x10(tl, sizeof(tl), r->t_clim_x10, true);  
-  lr_fmt_x10(pr, sizeof(pr), r->press_x10,  true);    
-  lr_fmt_x10(hu, sizeof(hu), r->humid_x10,  true);    
-  int n;    
-  if (hw_cfg.log_format == 1) {    
-    // Таблица — человеческий вид: давление в мм рт.ст. (гПа × 0.750062)    
-    char mm[12];    
-    if (r->press_x10 == UINT16_MAX) {    
-      snprintf(mm, sizeof(mm), "NA");    
-    } else {    
-      uint32_t mm_x10 = ((uint32_t)r->press_x10 * 75006 + 50000) / 100000;
-      char tmp[12];    
-      dtostrf(mm_x10 / 10.0f, 0, 1, tmp);    
-      snprintf(mm, sizeof(mm), "%s", tmp);    
-    }    
-    n = snprintf(buf, cap, "| %-10s | %-8s | %6s | %6s | %6s | %7s | %6s |\r\n",    
-                 dt, tm, tc, tr, tl, mm, hu);    
-  } else {    
-    n = snprintf(buf, cap, "%s,%s,%s,%s,%s,%s,%s\r\n",  
-                 dt, tm, tc, tr, tl, pr, hu);  
+  const char* ev = lr_ev_name(r->event, evn, sizeof(evn));  
+  int n;  
+  if (hw_cfg.log_format == 1) {  
+    n = snprintf(buf, cap, "| %-10s | %-8s | %5lu | %-14s | %3u | %10lu |\r\n",  
+                 dt, tm, (unsigned long)r->seq, ev, r->arg,  
+                 (unsigned long)r->aux);  
+  } else {  
+    n = snprintf(buf, cap, "%s,%s,%lu,%s,%u,%lu\r\n",  
+                 dt, tm, (unsigned long)r->seq, ev, r->arg,  
+                 (unsigned long)r->aux);  
   }  
   return (n > 0) ? (uint32_t)n : 0;  
 }  
@@ -382,14 +398,14 @@ static const char* lr_header() {
     {"Si5351", "DS3231", "BME/BMP", "AHT20", "AT24Cxx", "резерв"};    
     
   int n = 0;    
-  HDR_APPEND(    
-    "=======================================================================\r\n"    
-    " %s  v%s  (%s)\r\n"    
-    " Метео-маяк JTTY/RTTY: климатический лог, кольцевой буфер во Flash\r\n"    
-    "=======================================================================\r\n"    
-    "\r\n"    
-    " Подключённые устройства:\r\n",    
-    BCN_NAME, BCN_VER, BCN_DAT);    
+  HDR_APPEND(  
+    "=======================================================================\r\n"  
+    " %s  v%s  (%s)\r\n"  
+    " Маяк JTTY/RTTY/RSID/CW: журнал событий, кольцевой буфер во Flash\r\n"  
+    "=======================================================================\r\n"  
+    "\r\n"  
+    " Подключённые устройства:\r\n",  
+    BCN_NAME, BCN_VER, BCN_DAT);
     
   // DEVICES.TBL: 6 слотов по 5 байт [found, bus, sda, scl, addr]    
   const uint8_t* dt = board_devices_table();    
@@ -405,28 +421,26 @@ static const char* lr_header() {
   if (!shown)    
     HDR_APPEND("   (нет)\r\n");    
     
-  if (hw_cfg.log_format == 1) {    
-    HDR_APPEND(    
-      "\r\n"    
-      " Столбцы: дата, время - время выполнения замера (DS3231)\r\n"    
-      "          t_cpu  - встроенный датчик RP2040, C\r\n"    
-      "          t_rtc  - температура кристалла DS3231, C\r\n"    
-      "          t_clim - климатический датчик (AHT20/BMP280), C\r\n"    
-      "          mmHg   - давление, мм рт.ст. (хранится гПа x10)\r\n"    
-      "          humid  - относительная влажность, %%\r\n"    
-      "          NA     - датчик отсутствует / ошибка чтения\r\n"    
-      "\r\n"    
-      " Климатический лог (%lu записей):\r\n"    
-      "+------------+----------+--------+--------+--------+---------+--------+\r\n"    
-      "| дата       | время    | t_cpu  | t_rtc  | t_clim | mmHg    | humid  |\r\n"    
-      "+------------+----------+--------+--------+--------+---------+--------+\r\n",    
-      (unsigned long)s_count);    
-  } else {    
-    HDR_APPEND(    
-      "\r\n Климатический лог (%lu записей):\r\n"    
-      "# date,time,t_cpu_c,t_rtc_c,t_clim_c,press_hpa,humid_pct\r\n",    
-      (unsigned long)s_count);    
-  }    
+  if (hw_cfg.log_format == 1) {  
+    HDR_APPEND(  
+      "\r\n"  
+      " Столбцы: дата/время - время события (UTC)\r\n"  
+      "          seq   - порядковый номер записи\r\n"  
+      "          событие - код события (см. EV_* в diagnostics.h)\r\n"  
+      "          arg   - аргумент события (код состояния/причины)\r\n"  
+      "          aux   - контекст (частота Гц, uptime мс и т.п.)\r\n"  
+      "\r\n"  
+      " Журнал событий (%lu записей):\r\n"  
+      "+------------+----------+-------+----------------+-----+------------+\r\n"      
+      "| дата       | время    | seq   | событие        | arg | aux        |\r\n"      
+      "+------------+----------+-------+----------------+-----+------------+\r\n", 
+      (unsigned long)s_count);  
+  } else {  
+    HDR_APPEND(  
+      "\r\n Журнал событий (%lu записей):\r\n"  
+      "# date,time,seq,event,arg,aux\r\n",  
+      (unsigned long)s_count);  
+  } 
   return s_hdr;    
 }    
   
@@ -486,9 +500,7 @@ uint32_t log_ring_synth(uint32_t offset, uint8_t* buf, uint32_t len) {
 }
 
 // ----------------------------------------------------------------------------    
-// Отчёт за период: avg/σ/min/max/trend + эпизоды ниже порога (заморозки).    
-// Сглаживание — скользящее среднее по 5 замерам; гистерезис 0.3°C;    
-// эпизод короче 10 мин отбрасывается как шум.    
+// Парсинг даты/времени в epoch (LOGTEST, внешние вызовы).
 // ----------------------------------------------------------------------------    
 uint32_t lr_dt_to_epoch_pub(int y, int mo, int d, int h, int mi, int s) {      
   int yy = y - (mo <= 2);    
@@ -500,149 +512,4 @@ uint32_t lr_dt_to_epoch_pub(int y, int mo, int d, int h, int mi, int s) {
   return (uint32_t)(days * 86400L + h*3600L + mi*60L + s);    
 }
 
-// Печать одного эпизода ниже порога; короче 10 мин — в счётчик отброшенных.    
-static void lr_emit_episode(void (*emit)(const char*),      
-                            uint32_t ep_start, uint32_t ep_end,      
-                            int16_t ep_min, uint32_t ep_tmin,      
-                            int16_t ep_start_v, int16_t ep_end_v,      
-                            double ep_degmin,      
-                            uint16_t* ep_day, uint16_t* ep_count,      
-                            uint16_t* ep_short) {      
-  const uint32_t MIN_EP = 600;   // 10 мин      
-  // Немонотонный epoch (тест-записи "в будущем"): ep_end < ep_start даёт    
-  // unsigned-wrap и мусорную длительность — пропускаем такой эпизод    
-  if (ep_end <= ep_start) { (*ep_short)++; return; }    
-  if (ep_end - ep_start < MIN_EP) { (*ep_short)++; return; }      
-  
-  char ln[160], d1[12], t1[10], dd[12], tt[10], te[10];      
-  log_ring_epoch_to_dt(ep_start, d1, t1);    
-  uint16_t day_key = ((uint8_t)d1[8] << 8) | (uint8_t)d1[9];   // "DD" целиком    
-  if (day_key != *ep_day) {      
-    *ep_day = day_key;      
-    snprintf(ln, sizeof(ln), "\r\n -- %s --\r\n", d1);    
-    emit(ln);    
-  }    
-  (*ep_count)++;    
-  log_ring_epoch_to_dt(ep_tmin, dd, tt);    
-  log_ring_epoch_to_dt(ep_end,  dd, te);    
-  // Скорости в сотых °C/час, градусо-часы в десятых — целочисленно, без %f  
-  long appr_x100 = (ep_tmin > ep_start)  
-    ? (long)(ep_start_v - ep_min) * 360 / (long)(ep_tmin - ep_start) : 0;  
-  long dep_x100 = (ep_end > ep_tmin)  
-    ? (long)(ep_end_v - ep_min) * 360 / (long)(ep_end - ep_tmin) : 0;  
-  long gh_x10 = lround(ep_degmin / 6.0);   // градусо-минуты → градусо-часы x10  
-  snprintf(ln, sizeof(ln),  
-    " %s %s..%s  %lu мин  min %d.%dC в %s  %s%ld.%ld град.ч  подход %s%ld.%02ld/ч отход %s%ld.%02ld/ч\r\n",  
-    d1, t1, te, (unsigned long)((ep_end - ep_start) / 60),  
-    ep_min / 10, abs(ep_min % 10), tt,  
-    gh_x10 >= 0 ? "+" : "-", labs(gh_x10)/10, labs(gh_x10%10),  
-    appr_x100 >= 0 ? "+" : "-", labs(appr_x100)/100, labs(appr_x100%100),  
-    dep_x100 >= 0 ? "+" : "-", labs(dep_x100)/100, labs(dep_x100%100));  
-  emit(ln);  
-}    
-
-void log_ring_report(uint32_t t0, uint32_t t1, int16_t thr_x10,    
-                     void (*emit)(const char*)) {    
-  char ln[110], d1[12], t_ [10], d2[12], t2[10];    
-  const int16_t HYST = 3;              // 0.3°C    
-  const uint32_t MIN_EP = 600;         // 10 мин    
-    
-  int16_t win[5]; uint8_t wn = 0, wp = 0;    
-  uint32_t cnt = 0, na = 0, first_e = 0, last_e = 0;    
-  double sum = 0, sumsq = 0;    
-  int16_t vmin = INT16_MAX, vmax = INT16_MIN, first_v = 0, last_v = 0;    
-  uint32_t t_vmin = 0, t_vmax = 0;    
-    
-  bool in_ep = false;    
-  uint32_t ep_start = 0, ep_tmin = 0, ep_end = 0;    
-  int16_t ep_min = INT16_MAX, ep_start_v = 0, ep_end_v = 0;    
-  double ep_degmin = 0;    
-  uint16_t ep_day = 0xFFFF;      
-  uint16_t ep_count = 0, ep_short = 0;    
-    
-  emit("=======================================================================\r\n");  
-  if (t0 == 0 && t1 == UINT32_MAX) {  
-    emit(" Отчёт за период: весь лог\r\n");  
-  } else {  
-    log_ring_epoch_to_dt(t0, d1, t_); log_ring_epoch_to_dt(t1, d2, t2);  
-    snprintf(ln, sizeof(ln), " Отчёт за период: %s %s .. %s %s\r\n", d1, t_, d2, t2);  
-    emit(ln);  
-  }  
-  emit("=======================================================================\r\n");    
-    
-  LogRec r;    
-  for (uint32_t i = 0; i < s_count; i++) {    
-    if (!lr_kth_rec(i, &r)) continue;    
-    if (r.epoch < t0 || r.epoch > t1) continue;    
-    cnt++;      
-    if (r.t_clim_x10 == INT16_MIN) { na++; continue; }      
-    int16_t v = r.t_clim_x10;      
-    if (!first_e) { first_e = r.epoch; first_v = v; }      
-    last_e = r.epoch; last_v = v;      
-    sum += v; sumsq += (double)v * v;    
-    if (v < vmin) { vmin = v; t_vmin = r.epoch; }    
-    if (v > vmax) { vmax = v; t_vmax = r.epoch; }    
-    // скользящее окно 5    
-    win[wp] = v; wp = (wp + 1) % 5; if (wn < 5) wn++;    
-    if (wn < 5) continue;    
-    int32_t acc = 0; for (uint8_t j = 0; j < 5; j++) acc += win[j];    
-    int16_t sm = (int16_t)(acc / 5);    
-    // эпизоды ниже порога с гистерезисом    
-    if (!in_ep && sm < thr_x10 - HYST) {    
-      in_ep = true; ep_start = r.epoch; ep_start_v = sm;    
-      ep_min = sm; ep_tmin = r.epoch; ep_degmin = 0;    
-    }    
-    if (in_ep) {      
-      if (sm < ep_min) { ep_min = sm; ep_tmin = r.epoch; }      
-      if (sm < thr_x10) ep_degmin += (thr_x10 - sm) / 10.0;  // градусо-минуты      
-      if (sm > thr_x10 + HYST) {      
-        in_ep = false; ep_end = r.epoch; ep_end_v = sm;      
-        lr_emit_episode(emit, ep_start, ep_end, ep_min, ep_tmin,      
-                        ep_start_v, ep_end_v, ep_degmin,      
-                        &ep_day, &ep_count, &ep_short);      
-      }      
-    }      
-  }      
-  if (in_ep) {   // незакрытый эпизод — конец = последняя запись периода    
-    ep_end = last_e; ep_end_v = last_v;      
-    lr_emit_episode(emit, ep_start, ep_end, ep_min, ep_tmin,      
-                    ep_start_v, ep_end_v, ep_degmin,      
-                    &ep_day, &ep_count, &ep_short);      
-  }      
-    
-  emit("\r\n Статистика периода:\r\n");    
-  if (cnt) {    
-    double avg = sum / cnt;    
-    double var = sumsq / cnt - avg * avg;    
-    log_ring_epoch_to_dt(t_vmin, d1, t_); log_ring_epoch_to_dt(t_vmax, d2, t2);    
-    if (t0 == 0) {  
-      // ALL: покрытие в абсолютном времени — first_e/last_e реальные epoch  
-      char df[12], tf[10], dl[12], tl[10];  
-      log_ring_epoch_to_dt(first_e, df, tf);  
-      log_ring_epoch_to_dt(last_e,  dl, tl);  
-      snprintf(ln, sizeof(ln),  
-        "  записей=%lu  NA=%lu  покрытие %s %s .. %s %s\r\n",  
-        (unsigned long)cnt, (unsigned long)na, df, tf, dl, tl);  
-    } else {  
-      snprintf(ln, sizeof(ln), "  записей=%lu  NA=%lu  покрытие %lu..%lu мин\r\n",  
-        (unsigned long)cnt, (unsigned long)na,  
-        (unsigned long)((first_e - t0)/60), (unsigned long)((last_e - t0)/60));  
-    }  
-    emit(ln);  
-    // Без %f — float-printf не слинкован. Форматируем целочисленно.  
-    long avg_x10 = lround(avg);                       // avg уже в десятых  
-    long sig_x100 = var > 0 ? lround(sqrt(var) * 10.0) : 0;  // sigma в сотых °C  
-    long tr_x10 = last_v - first_v;  
-    snprintf(ln, sizeof(ln), "  avg=%ld.%ld C  sigma=%ld.%02ld  min=%d.%d (%s %s)  max=%d.%d (%s %s)\r\n",  
-      avg_x10/10, labs(avg_x10%10),  
-      sig_x100/100, labs(sig_x100%100),  
-      vmin/10, abs(vmin%10), d1, t_, vmax/10, abs(vmax%10), d2, t2);  
-    emit(ln);  
-    snprintf(ln, sizeof(ln), "  trend=%s%ld.%ld C  эпизодов=%u (отброшено <10мин: %u)\r\n",  
-      tr_x10 >= 0 ? "+" : "-", labs(tr_x10)/10, labs(tr_x10%10),  
-      ep_count, ep_short);  
-    emit(ln);    
-  } else emit("  нет записей в периоде\r\n");    
-}    
-
-uint32_t log_ring_seq_next() { return s_next_seq; }  
+uint32_t log_ring_seq_next() { return s_next_seq; }

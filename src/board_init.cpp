@@ -1,5 +1,5 @@
 // ============================================================================  
-// board_init.cpp — реализация самодиагностики    
+// src/board_init.cpp — реализация самодиагностики    
 // I2C-скан и детект чипов перенесены из scanRP2040Ports()/I2C_Scan_module()    
 // проекта RP2040_beacon. OCTEST отключён: прежняя реализация зависела    
 // от tonegen (перенесён в old/); потолок разгона найден экспериментально    
@@ -12,7 +12,7 @@
 #include "storage/config_parser.h"  
 #include "storage/file_manager.h"  
 #include "storage/flash_store.h"
-#include "vfo/vfo_1tone.h"
+#include "vfo/vfo_dds.h"
 #include "pico/stdlib.h"    
 #include "hardware/i2c.h"    
 #include "hardware/watchdog.h"    
@@ -126,14 +126,16 @@ static bool deep_verify(uint8_t addr, uint8_t wire_no, uint8_t sda, uint8_t scl)
   
 static void classify(uint8_t addr, uint8_t wire_no, uint8_t sda, uint8_t scl) {  
   uint8_t* slot = nullptr;  
-  switch (addr) {  
-    case 0x60: slot = device_SI; break;  
-    case 0x68: slot = device_DS; break;  
-    case 0x76: case 0x77: slot = device_BM; break;  
-    case 0x38: slot = device_AH; break;  
-    case 0x50: case 0x51: case 0x52: case 0x53:  
-    case 0x54: case 0x55: case 0x56: case 0x57: slot = device_AT; break;  
-    default:   slot = device_DL; break;   // неизвестное — в резерв  
+  switch (addr) {    
+    case 0x60: slot = device_SI; break;    
+    case 0x68: slot = device_DS; break;    
+    case 0x76: case 0x77: slot = device_BM; break;    
+    case 0x38: slot = device_AH; break;    
+    case 0x50: case 0x51: case 0x52: case 0x53:    
+    case 0x54: case 0x55: case 0x56: case 0x57: slot = device_AT; break;    
+    case 0x3C: case 0x3D:                 // OLED SSD1306    
+    case 0x27: case 0x3F: slot = device_DL; break;  // LCD PCF8574 (будущее)    
+    default:   slot = device_DL; break;   // неизвестное — в резерв    
   }  
   if (slot[0] == 1) return;   // уже найдено на другой паре — первое wins    
   // Глубокая верификация: ACK без ответа регистром = ложное устройство    
@@ -200,15 +202,30 @@ static bool deep_verify(uint8_t addr, uint8_t wire_no, uint8_t sda, uint8_t scl)
       }    
       break;    
     }    
-    default: {     // неизвестный адрес: ACK мало — требуем ответ данными.    
-      // Читаем байт без указания регистра: плавающая шина вернёт 0xFF    
-      // или не вернёт ничего; живой чип отдаёт содержимое регистра.    
-      if (w->requestFrom(addr, (uint8_t)1) == 1) {    
-        uint8_t b = w->read();    
-        ok = (b != 0xFF && b != 0x00);   // шина в единице/нуле = фантом    
+    case 0x3C: case 0x3D: {   // SSD1306: статус через control byte 0x00.  
+      // Чип отвечает на чтение только после Co=0,D/C=0 — requestFrom    
+      // без регистра вернёт мусор/ничего, default-верификация не подходит.    
+      w->beginTransmission(addr); w->write(0x00);    
+      if (w->endTransmission(false) == 0 && w->requestFrom(addr, (uint8_t)1) == 1) {    
+        w->read();    
+        ok = true;   // статус-байт получен — контроллер жив    
       }    
       break;    
     }    
+    case 0x27: case 0x3F: {   // PCF8574 (LCD): регистров нет — достаточно ACK    
+      w->beginTransmission(addr);    
+      ok = (w->endTransmission() == 0);    
+      break;    
+    }    
+    default: {     // неизвестный адрес: ACK мало — требуем ответ данными.      
+      // Читаем байт без указания регистра: плавающая шина вернёт 0xFF      
+      // или не вернёт ничего; живой чип отдаёт содержимое регистра.      
+      if (w->requestFrom(addr, (uint8_t)1) == 1) {      
+        uint8_t b = w->read();      
+        ok = (b != 0xFF && b != 0x00);   // шина в единице/нуле = фантом      
+      }      
+      break;      
+    }  
   }  
   if (millis() - t0 > 100) {    
     if (debug_flag) Serial.printf("[INIT] verify 0x%02X на %u/%u — timeout шины\n",    

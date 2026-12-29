@@ -1,6 +1,6 @@
 #pragma once  
 // ============================================================================  
-// flash_store.h — транзакционное хранилище данных во Flash RP2040  
+// src/storage/flash_store.h — транзакционное хранилище данных во Flash RP2040  
 // Спецификация V2.3:  
 //  - слоты с поколениями (seq), выбор новейшего валидного;  
 //  - порядок записи: данные → CRC → метаданные → valid flag ПОСЛЕДНИМ;  
@@ -31,6 +31,8 @@ struct HwPassport {
   int32_t  xosc_corr_ppb;     // коррекция кварца, ppb (знаковая)  
   uint32_t watchdog_resets;   // накопленный счётчик сбросов по watchdog  
   uint32_t boot_count;        // счётчик загрузок  
+  uint32_t rtc_epoch_saved;   // последний сохранённый epoch внутреннего RTC    
+                              // (0 = не сохранялся; для RTC_INTERNAL)
 };  
   
 // ----------------------------------------------------------------------------  
@@ -69,7 +71,10 @@ bool flash_store_pending();
 // Внутри: FLASH-SAFE EXECUTE — erase/program из SRAM.  
 // Возвращает true при успехе всех операций.  
 bool flash_store_commit();  
-  
+
+// FS_LOG_MAGIC удалён: кольцевой лог не использует заголовок окна —    
+// валидность каждой записи определяется её собственным CRC32.
+
 // Чтение последних валидных данных объекта в buf.  
 // Возвращает длину или 0, если валидных слотов нет.  
 uint32_t flash_store_read(FlashObjType t, uint8_t* buf, uint32_t buf_size);  
@@ -94,13 +99,29 @@ void flash_store_update_passport(const HwPassport* p); // ставит FREQ_PASS
 #define FS_SLOTS           8u             // слотов на каждый тип объекта    
 #define FS_STORE_BYTES     (FOBJ_COUNT * FS_SLOTS * FS_SECTOR_SIZE)   // 4×8×4КБ = 128 КБ    
   
-// Окно отчётов: 256 КБ в свободной области после прошивки (лог не трогаем)  
-#define FS_RPT_FLASH_OFF   0x100000u                          // 1 МБ — с запасом под рост firmware  
-#define FS_RPT_FLASH_LEN   (256u * 1024u)                     // 0x100000..0x13FFFF  
-  
-// Окно лога: без изменений  
-#define FS_LOG_FLASH_LEN   (512u * 1024u)  
-#define FS_LOG_FLASH_OFF   (PICO_FLASH_SIZE_BYTES - FS_STORE_BYTES - FS_LOG_FLASH_LEN)  
+#define FS_LOG_FLASH_LEN   (32u * 1024u)                            // 32 КБ (8 секторов)
 
-// FS_LOG_MAGIC удалён: кольцевой лог не использует заголовок окна —    
-// валидность каждой записи определяется её собственным CRC32.    
+// Карта в пределах 2 МБ Flash: 1 универсальный слот PIC_01.BMP (320x256 Стандарт или 640x496 HD)
+#define FS_PIC_MAX_SLOTS   1u
+#define FS_PIC_MAX_W       640u
+#define FS_PIC_MAX_H       496u
+#define FS_PIC_MAX_BMP     (54u + FS_PIC_MAX_W * FS_PIC_MAX_H * 3u) // 952374 Б
+#define FS_PIC_SECTORS     234u                                     // 234 * 4096 = 958464 Б (936 КБ)
+#define FS_PIC_SLOT_LEN    (FS_PIC_SECTORS * FS_SECTOR_SIZE)
+#define FS_PIC_DEF_BMP_SZ  245814u                                  // 54 + 320*256*3 (встроенные заставки)
+
+uint32_t       flash_detected_bytes(void);
+uint32_t       flash_store_region_off(void);
+uint32_t       flash_log_region_off(void);
+uint8_t        flash_pic_slot_count(void);
+uint32_t       flash_pic_region_off(void);
+#define FS_LOG_FLASH_OFF   (flash_log_region_off())
+
+const uint8_t* flash_pic_xip_ptr(uint8_t slot);
+bool           flash_pic_get_info(uint8_t slot, uint16_t* out_w, uint16_t* out_h, uint32_t* out_file_sz);
+bool           flash_pic_is_valid(uint8_t slot);
+bool           flash_pic_erase_sectors(uint8_t slot, uint16_t sec_count);
+bool           flash_pic_program_sector(uint8_t slot, uint16_t sec_idx, const uint8_t* data4k);
+bool           flash_pic_write_sector(uint8_t slot, uint16_t sec_idx, const uint8_t* data4k);
+
+

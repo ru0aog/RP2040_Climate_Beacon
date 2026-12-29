@@ -1,6 +1,6 @@
 #pragma once  
 // ============================================================================  
-// rtc.h — драйвер RTC для RP2040_Climate_Beacon  
+// src/rtc.h — драйвер RTC для RP2040_CW_Beacon  
 // Спецификация V2.3:  
 //  - DS3231 основной, DS1307 совместимый, внутренний RTC RP2040 — резерв;  
 //  - БЕЗОПАСНЫЙ детект: пробник не сбрасывает OSF/A1F/A2F и EN32kHz у DS3231,  
@@ -80,3 +80,6 @@ RtcType rtc_type();
 
 void rtc_dev_init(TwoWire* pWire);       // детект DS3231/DS1307 + fallback  
 
+// добавить рядом с rtc_epoch():  
+uint32_t rtc_epoch();  
+void     rtc_save_epoch();   // epoch -> паспорт, вызов перед штатным ребутом

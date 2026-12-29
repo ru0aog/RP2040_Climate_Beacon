@@ -1,6 +1,6 @@
 #pragma once  
 // ============================================================================  
-// power.h — энергосбережение RP2040_Climate_Beacon  
+// src/power.h — энергосбережение RP2040_CW_Beacon  
 // Спецификация V2.3:  
 //  - два уровня: IDLE (WFI, ВЧ off, Core 1 припаркован) и SLEEP  
 //    (минимум периферии; ЗАПРЕЩЁН при подключённом USB);  
@@ -40,3 +40,15 @@ uint32_t power_sleep_budget_ms();
   
 // Разрешён ли SLEEP прямо сейчас (все условия V2.3).  
 bool power_sleep_allowed();  
+
+// Управление ключами питания периферии и УМ с учётом [PWR_INV] и режимов (Выкл / Авто / Всегда вкл)
+void power_set_amp(bool on);
+void power_set_si(bool on);
+void power_set_ds(bool on);
+void power_set_bm(bool on);
+void power_set_gps(bool on);
+
+// Коммутация поддиапазонов ФНЧ [PIN_SUBBAND_1..4] по частоте (прямой/двоичный, прямой/инверсный)
+void power_set_subband(uint32_t freq_hz);
+void power_subband_off(void);
+

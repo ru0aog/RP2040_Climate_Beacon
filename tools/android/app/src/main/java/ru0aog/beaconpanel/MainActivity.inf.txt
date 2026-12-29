@@ -1,0 +1,12 @@
+﻿
+2026-12-28 # добавление связи по BT
+• Отслеживаем текущий тип подключения worker.transport (USB / BLUETOOTH / NONE) и имя порта worker.portName (JDY-33-SPP или RP2040);
+• Добавляем запрос разрешения BLUETOOTH_CONNECT (на Android 12+) и сохраняем последний выбранный MAC-адрес JDY-33 в SharedPreferences, чтобы при запуске приложения без кабеля оно могло само подключаться к вашему Bluetooth-модулю;
+• Передаём в PanelScreen список сопряжённых устройств (btDevices), имя активного транспорта (linkMode) и обработчики onSelectBtDevice(mac) / onDisconnectBt().
+
+Что делает переключение режимов в MainActivity.kt:
+• При выборе МАЯК или ТЛГ:
+	• Если до этого был включён режим АПРС (Bluetooth/USB порт был освобождён для APRSdroid), приложение снова подключается к Bluetooth/USB, отправляет стандартный KISS-выход 0xC0 0xFF 0xC0 + SYSMODE BEACON (или SYSMODE CW) + STMON 1 и восстанавливает живой статус;
+	• Если порт уже был подключён — сразу отправляет SYSMODE BEACON / SYSMODE CW и запрашивает подтверждение SYSMODE.
+• При выборе АПРС:
+	• Отправляет SYSMODE APRS, ждёт 300 мс и освобождает Bluetooth / USB сокет (worker.pauseForAprs()), чтобы вы могли сразу открыть APRSdroid на том же смартфоне и подключиться к JDY-33-SPP без конфликта сокетов

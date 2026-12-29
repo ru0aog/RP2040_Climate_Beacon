@@ -1,5 +1,5 @@
 // ============================================================================  
-// vfo_si5351.cpp — бэкенд Si5351 под контракт VfoEngine (спецификация V2.3)  
+// src/vfo/vfo_si5351.cpp — бэкенд Si5351 под контракт VfoEngine (спецификация V2.3)  
 // Особенности:  
 //  - смена тона = I2C-транзакция ~250 мкс; дедлайн мягкий — опоздавший    
 //    тон переключается немедленно (пропуск символа хуже опоздания);    
@@ -24,7 +24,7 @@ extern uint8_t  device_SI[5];   // board_init: [0]=found [1]=wire [2]=sda [3]=sc
 // ----------------------------------------------------------------------------  
 static bool     s_initialized = false;  
 static bool     s_grid_ok     = false;  
-static uint64_t s_grid_mHz[8];  
+static uint64_t s_grid_mHz[180];  // до 180 тонов (JTTY/MFSK — до 33, SSTV — 177)
 static uint8_t  s_ntones      = 0;  
 static uint64_t s_base_mHz    = 0;  
   
@@ -70,8 +70,9 @@ static bool si_init(void) {
   return true;    
 }    
   
-static bool si_prepare_grid(uint64_t base_mHz, uint64_t step_mHz, uint8_t ntones) {  
-  if (!s_initialized || ntones > 8) return false;  
+static bool si_prepare_grid(uint64_t base_mHz, uint64_t step_mHz, uint8_t ntones,  
+                            bool /*allow_snap*/) {
+  if (!s_initialized || ntones > 180) return false;  
   
   for (uint8_t i = 0; i < ntones; i++)  
     s_grid_mHz[i] = base_mHz + (uint64_t)i * step_mHz;  

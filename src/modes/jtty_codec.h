@@ -1,6 +1,6 @@
 #pragma once  
 // ============================================================================  
-// jtty_codec.h — кодек JTTY (TEXT5), актуальная версия  
+// src/modes/jtty_codec.h — кодек JTTY (TEXT5), актуальная версия  
 // Кадр: 13 sync-тонов + 46 информационных (34 payload + 12 CRC) = 59 тонов.  
 // ============================================================================  
   
@@ -13,8 +13,8 @@
 #define JTTY_NSYNC        13        // sync-тонов  
 #define JTTY_INFO_BITS    46        // payload + CRC  
 #define JTTY_PAYLOAD_BITS 34  
-#define JTTY_MAX_MSG      80        // макс. длина сообщения  
-#define JTTY_MAX_FRAMES   16        // макс. кадров на сообщение (80 символов)
+#define JTTY_MAX_MSG      320       // макс. длина сообщения, байт UTF-8  
+#define JTTY_MAX_FRAMES   64        // макс. кадров (до 256 кириллицы / 320 латиницы; 64*59 = 3776 Б)
   
 // Виды атомов сообщения  
 enum JttyAtomKind : uint8_t {  
@@ -52,4 +52,5 @@ uint16_t jtty_crc12(const uint8_t* info);
 void jtty_payload_to_tones(uint64_t payload34, uint8_t* itone);  
   
 // Сообщение → плоский массив тонов всех кадров; возвращает число тонов  
-int jtty_encode_message(const char* msg, uint8_t* tones);  
+int jtty_encode_message(const char* msg, uint8_t* tones);
+

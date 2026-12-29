@@ -1,9 +1,12 @@
 // ============================================================================  
-// beacon_state.cpp — конечный автомат метео-маяка  
+// src/beacon_state.cpp — конечный автомат маяка  
 // ============================================================================  
   
 #include "beacon_state.h"  
+#include "vfo/vfo.h"   // vfo_key — откат при TXSTOP в PREPARE
+#include "ui/gui_status.h"
 #include "diagnostics.h"  
+
 #include "watchdog.h"
 
 // Единственный экземпляр runtime-состояния    
@@ -51,7 +54,8 @@ void beacon_set_state(BeaconState s) {
   diag_event(EV_STATE_CHANGE, ((uint8_t)rt.state << 4) | (uint8_t)s);      
     
   rt.state = s;      
-  rt.state_entered_ms = millis();      
+  rt.state_entered_ms = millis();
+  gui_status_set_state((uint8_t)s);   // телеметрия [ST] для GUI-панели 
     
   // WD_CH_STATE ловит ЗАСТРЕВАНИЕ в состоянии, а не долгую жизнь в нём.    
   // IDLE, SLEEP и TX_ACTIVE — легальные долгоживущие состояния (часы):    
@@ -85,6 +89,21 @@ void beacon_request_error(uint8_t source) {
   if (s_error_req == 0) s_error_req = source;  
 }  
   
+// ----------------------------------------------------------------------------  
+// Арбитраж передатчика  
+// ----------------------------------------------------------------------------  
+bool beacon_tx_acquire(uint8_t owner) {  
+  if (rt.tx_owner != TX_OWNER_NONE && rt.tx_owner != owner) return false;  
+  rt.tx_owner = owner;  
+  return true;  
+}  
+  
+void beacon_tx_release(uint8_t owner) {  
+  if (rt.tx_owner == owner) rt.tx_owner = TX_OWNER_NONE;  
+}  
+  
+uint8_t beacon_tx_owner(void) { return rt.tx_owner; }  
+  
 const char* beacon_state_name(BeaconState s) {  
   return (s < ST_COUNT) ? s_state_names[s] : "UNKNOWN";  
 }  
@@ -111,14 +130,28 @@ void beacon_process_requests() {
     return;    
   }  
   
-  // 2. Запрос остановки передачи  
-  if (s_tx_stop_req != 0 && rt.state == ST_TX_ACTIVE) {  
-    rt.last_tx_stop_reason = s_tx_stop_req;  
-    s_tx_stop_req = 0;  
-    beacon_set_state(ST_TX_STOP);  
-    return;  
-  }  
-  s_tx_stop_req = 0;   // запрос вне TX_ACTIVE не актуален  
+  // 2. Запрос остановки передачи    
+  if (s_tx_stop_req != 0 && rt.state == ST_TX_ACTIVE) {    
+    rt.last_tx_stop_reason = s_tx_stop_req;    
+    s_tx_stop_req = 0;    
+    beacon_set_state(ST_TX_STOP);    
+    return;    
+  }    
+  // Стоп во время подготовки: посылка ещё не стартовала, но сетка    
+  // уже построена и Wire1 занят (s_i2c_busy). Откатываем в IDLE —    
+  // st_tx_prepare при выходе обязан снять is_transmitting/vfo_stop,    
+  // либо здесь делаем минимальный откат:    
+  if (s_tx_stop_req != 0 && rt.state == ST_TX_PREPARE) {      
+    rt.last_tx_stop_reason = s_tx_stop_req;      
+    s_tx_stop_req = 0;      
+    rt.is_transmitting = false;        
+    vfo_key(false);                // гасим ключ, если prepare его поднял        
+    beacon_tx_release(TX_OWNER_SCHED);    
+    Serial.println(F("TX aborted in PREPARE"));        
+    beacon_set_state(ST_IDLE);        
+    return;      
+  }      
+  s_tx_stop_req = 0;   // запрос вне TX не актуален    
 }  
 
 void beacon_init(void) {    

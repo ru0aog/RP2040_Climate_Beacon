@@ -1,9 +1,11 @@
 #pragma once  
 // ============================================================================  
-// log_ring.h — кольцевой бинарный лог LOG.TXT во Flash RP2040 (512 КБ)  
+// src/storage/log_ring.h — кольцевой бинарный лог LOG.TXT во Flash RP2040 (512 КБ)  
 // Спецификация V2.3:  
-//  - запись 32 байта: seq + epoch + 5 параметров + резерв + CRC32;  
-//  - кольцо 16384 позиции (~114 суток при замере/10 мин);  
+//  - запись 32 байта: magic + fmt_ver + seq + epoch + event/arg/aux + CRC32;    
+//  - журнал событий маяка (diag_event): TX_START/FINISH/ABORT, STATE_CHANGE,    
+//    BOOT, RTC_ERROR, FLASH_ERROR и т.д.;    
+//  - кольцо 16384 позиции;
 //  - erase-ahead: сектор N+1 всегда стёрт заранее, стирание — сразу при  
 //    пересечении границы сектора, не лениво перед записью;  
 //  - восстановление: скан кольца, CRC32, max(seq) → write pointer;  
@@ -16,18 +18,22 @@
 // ----------------------------------------------------------------------------  
 // Запись кольца — 32 байта, 8 записей на страницу 256 Б, 128 на сектор 4 КБ  
 // ----------------------------------------------------------------------------  
-struct LogRec {  
-  uint32_t seq;           // монотонный номер записи (физический порядок)  
-  uint32_t epoch;         // unix time замера (календарное время, может быть 0)  
-  int16_t  t_cpu_x10;     // температура CPU (ADC4), °C×10; INT16_MIN = NA  
-  int16_t  t_rtc_x10;     // температура DS3231, °C×10; INT16_MIN = NA  
-  int16_t  t_clim_x10;    // климатический датчик, °C×10; INT16_MIN = NA  
-  uint16_t press_x10;     // давление, гПа×10; UINT16_MAX = NA  
-  uint16_t humid_x10;     // влажность, %×10; UINT16_MAX = NA  
-  uint16_t reserved;      // резерв (0)  
-  uint8_t  padding[8];    // резерв расширения формата (0xFF)  
-  uint32_t crc32;         // CRC32 первых 28 байт  
-};  
+#define LR_MAGIC    0x4C52   // 'LR' — маркер формата записи    
+#define LR_FMT_VER  0x02     // версия формата: 2 = журнал событий    
+  
+struct LogRec {    
+  uint16_t magic;         // LR_MAGIC — отсев записей чужого/старого формата    
+  uint8_t  fmt_ver;       // LR_FMT_VER — версия формата    
+  uint8_t  event;         // код события (EV_* из diagnostics.h)    
+  uint32_t seq;           // монотонный номер записи (физический порядок)    
+  uint32_t epoch;         // unix time события (0 = RTC невалиден)    
+  uint8_t  arg;           // аргумент события (как в diag_event)    
+  uint8_t  reserved0;     // резерв (0xFF)    
+  uint16_t reserved1;     // резерв (0xFFFF)    
+  uint32_t aux;           // доп. данные: freq_hz для TX_START, uptime_s и т.п.    
+  uint8_t  padding[8];    // резерв расширения формата (0xFF)      
+  uint32_t crc32;         // CRC32 первых 28 байт
+};    
 static_assert(sizeof(LogRec) == 32, "LogRec must be 32 bytes");  
   
 // ----------------------------------------------------------------------------  
@@ -38,18 +44,15 @@ static_assert(sizeof(LogRec) == 32, "LogRec must be 32 bytes");
 // и состояния erase-ahead. Вызывать из setup() после flash_store_init().  
 void log_ring_init();  
   
-// Поставить замер в лог. Значения уже в формате LogRec (°C×10, гПа×10, %×10);    
-// INT16_MIN / UINT16_MAX = NA. Если Flash недоступен (TX, Core 1 не    
-// припаркован) — запись уходит в RAM-очередь и доезжает через    
-// log_ring_flush_deferred(). Возвращает false только если очередь переполнена.    
-bool log_ring_append(int16_t t_cpu_x10, int16_t t_rtc_x10, int16_t t_clim_x10,    
-                     uint16_t press_x10, uint16_t humid_x10);    
-
-// Вариант с явным epoch — для LOGTEST (синтетика с разнесённым временем).  
-// epoch=0 → подставляется rtc_epoch(), поведение как у log_ring_append.  
-bool log_ring_append_at(uint32_t epoch,  
-                        int16_t t_cpu_x10, int16_t t_rtc_x10, int16_t t_clim_x10,  
-                        uint16_t press_x10, uint16_t humid_x10);
+// Поставить событие в лог. Вызывается из diag_event() — журнал зеркалит    
+// диагностический поток. aux — доп. данные (0 если нет). Если Flash    
+// недоступен (TX, Core 1 не припаркован) — запись уходит в RAM-очередь    
+// и доезжает через log_ring_flush_deferred(). false = очередь переполнена.    
+bool log_ring_append_ev(uint8_t event, uint8_t arg, uint32_t aux);    
+  
+// Вариант с явным epoch — для LOGTEST (синтетика с разнесённым временем).    
+// epoch=0 → подставляется rtc_epoch().    
+bool log_ring_append_ev_at(uint32_t epoch, uint8_t event, uint8_t arg, uint32_t aux);
 
 // Сбросить отложенные записи во Flash. Вызывать из st_idle() каждый цикл.  
 void log_ring_flush_deferred();  
@@ -65,12 +68,7 @@ uint32_t log_ring_synth_len();
 uint32_t log_ring_synth(uint32_t offset, uint8_t* buf, uint32_t len);
 
 uint32_t log_ring_seq_next(void);   // следующий seq (для диагностики/LOGTEST)
-
-// Отчёт за период [t0,t1] (epoch UTC): статистика + эпизоды ниже порога.    
-// thr_x10 — порог в °C×10 (0 = 0.0°C). emit вызывается построчно (CRLF в строках).    
-// Потоково по кольцу, RAM ~200 Б независимо от объёма.    
-void log_ring_report(uint32_t t0, uint32_t t1, int16_t thr_x10,    
-                     void (*emit)(const char*));
+uint32_t log_ring_dropped(void);    // события, потерянные при полной TX-очереди 
 
 // Парсинг даты/времени в epoch (для REPORT и др.)  
 uint32_t lr_dt_to_epoch_pub(int y, int mo, int d, int h, int mi, int s);  

@@ -1,6 +1,6 @@
-#pragma once  
+﻿#pragma once  
 // ============================================================================  
-// si5351_driver.h — драйвер Si5351A для RP2040_Climate_Beacon  
+// src/vfo/si5351_driver.h — драйвер Si5351A для RP2040_Climate_Beacon  
 // Перенос из RP2040_beacon: регистровый уровень, быстрый 8-байтный пакет  
 // на multisynth, управление питанием и выходами.  
 // ============================================================================  
@@ -48,4 +48,8 @@ TwoWire* si5351_wire();
 // Вызывается из vfo_si5351::prepare_grid.  
 bool si5351_prepare_grid(const uint64_t* freqs_mHz, uint8_t n);   
 
+// Ускорение шины I2C на время SSTV (1 МГц Fast-Mode Plus / 400 кГц штатный)
+void si5351_set_fast_i2c(bool fast);
+
 uint64_t si5351_vco_hz();    
+

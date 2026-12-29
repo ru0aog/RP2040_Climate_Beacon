@@ -1,3 +1,9 @@
+откатит весь локальный проект к состоянию на коммит 5f95f83
+git fetch origin
+git reset --hard 5f95f83
+git clean -fd 
+git push origin main --force
+
 
 
 Принудительно забрать изменения с гитхаб
@@ -5,27 +11,47 @@ git reset --hard HEAD
 git clean -fd
 git pull origin main
 
-Пересборка exe
-.\build_exe.bat
-.\tools\gen_jtty_12K_wav_ru.bat
 
-pyinstaller --onefile --noconsole --name JTTY_receiver JTTY_receiver.py --clean --noconfirm  
-
-python JTTY_receiver.py --wav tools/mix2.wav 
-
-python JTTY_receiver.py
-
-Принудительно залить
-git push --force origin main  
 
 Залить локальные изменения на GitHub
+cd C:\VSCodePortable\my_projects\RP2040_CW_Beacon
 git add .
 git commit -m "Update"
 git push origin main
 
 
+tools\build.bat
+
+python tools/beacon_panel.py
 
 
-RTTYTX 145990000 VVV TEST RU0AOG TEST RU0AOG TEST RU0AOG TEST RU0AOG
-CWTX 144050000 15 VVV TEST RU0AOG TEST RU0AOG TEST RU0AOG TEST RU0AOG
-DDSNEAR 144050000
+cd C:\VSCodePortable\android-sdk\platform-tools
+adb devices 
+adb install app\build\outputs\apk\debug\app-debug.apk
+
+
+Сборка APK
+cd C:\VSCodePortable\my_projects\RP2040_CW_Beacon\tools\android
+$env:JAVA_HOME = "C:\VSCodePortable\jdk-17"
+$env:ANDROID_HOME = "C:\VSCodePortable\android-sdk"
+.\gradlew.bat assembleDebug
+
+
+Обновить файл tools\Beacon.apk
+Copy-Item -Force app\build\outputs\apk\debug\app-debug.apk ..\Beacon.apk
+
+Установить на смартфон по USB
+C:\VSCodePortable\android-sdk\platform-tools\adb.exe install -r app\build\outputs\apk\debug\app-debug.apk
+
+Удаление
+C:\VSCodePortable\android-sdk\platform-tools\adb.exe uninstall ru0aog.beaconpanel
+
+Установка
+C:\VSCodePortable\android-sdk\platform-tools\adb.exe install app\build\outputs\apk\debug\app-debug.apk
+
+
+cd C:\VSCodePortable\my_projects\RP2040_CW_Beacon
+python tools/kiss_messenger.py
+
+сетка чистых узлов
+PDDSNODES 28300000 28500000

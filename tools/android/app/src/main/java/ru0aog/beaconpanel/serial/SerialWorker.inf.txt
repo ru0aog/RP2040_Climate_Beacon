@@ -1,0 +1,10 @@
+﻿
+2026-12-28 # добавление связи по BT
+• Добавлена единая абстракция вывода writeBytes(bytes: ByteArray) / isPortOpen(), которая прозрачно работает либо через UsbSerialPort, либо через BluetoothSocket (btSocket).
+• Добавлены методы:
+	• getPairedBtDevices(): List<Pair<String, String>> — возвращает список сопряжённых Bluetooth-устройств смартфона (Имя + MAC-адрес), чтобы пользователь мог выбрать свой JDY-33-SPP в один тап;
+	• connectBluetooth(mac: String) — подключается к выбранному JDY-33 по SPP RFCOMM, запускает поток чтения btReadJob (через тот же парсер строк onBytesReceived и dispatch), включает STMON 1 и heartbeat (PING/PONG), а также запоминает выбранный MAC для автопереподключения (если USB OTG кабель не подключён).
+	• disconnectBluetooth() — отключает BT-канал.
+• Приоритет у USB OTG: если кабель подключён, SerialWorker подключается по USB; если кабеля нет, подключается по Bluetooth к выбранному JDY-33. Все функции — GTXREAD, GTXWRITE, GSETREAD, GSETWRITE, GPIC W/R, SETGPS, TIME — работают по Bluetooth без каких-либо отличий.
+
+добавляем флаг aprsHold и три метода (pauseForAprs(), resumeFromAprs(), sendRawBytes()), чтобы при переходе в режим АПРС (KISS TNC) приложение освобождало Bluetooth / USB сокет для APRSdroid и не пыталось переподключиться, пока пользователь не нажмёт «МАЯК» или «ТЛГ».

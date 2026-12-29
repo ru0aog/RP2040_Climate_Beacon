@@ -1,6 +1,6 @@
 /**    
  * ============================================================================    
- *  jtty_codec.cpp — Реализация библиотеки кодирования JTTY (WSJT-X 3.3)  
+ *  src/modes/jtty_codec.cpp — Реализация библиотеки кодирования JTTY (WSJT-X 3.3)  
  *  ver.1.05 от 2026-10-16, код портирован RU0AOG  
  * ============================================================================    
  *  См. jtty_codec.h — обзор протокола, API и атрибуция.    
@@ -18,10 +18,11 @@
  *                          полиномы 0o1167/0o1545, Gray-маппинг дибитов    
  * ============================================================================    
  */    
-  
-#include "jtty_codec.h"    
-#include <string.h>    
-#include <ctype.h>    
+
+#include "jtty_codec.h"
+#include "mode_iface.h"
+#include <string.h>
+#include <ctype.h> 
   
 /* ============================================================================    
  * 1. Алфавит    
@@ -106,17 +107,17 @@ bool jtty_pack_atom(const JttyAtom* atom, bool eom, uint64_t* payload34)
 bool jtty_pack_atoms(const JttyAtom* atoms, int natoms,    
                      uint64_t* frames, int* nframes, int is_final)    
 {    
-    bool final_ok = (is_final < 0) || (is_final != 0);    
-    *nframes = 0;    
-    if (natoms < 1 || natoms > JTTY_MAX_FRAMES) return false;    
-    for (int i = 0; i < natoms; i++) {    
-        bool eom = (i == natoms - 1) && final_ok;    
-        if (!jtty_pack_atom(&atoms[i], eom, &frames[i])) return false;    
-    }    
-    *nframes = natoms;    
-    return true;    
-}    
-  
+    bool final_ok = (is_final < 0) || (is_final != 0);
+    *nframes = 0;
+    if (natoms < 1 || natoms > JTTY_MAX_FRAMES) return false;
+    for (int i = 0; i < natoms; i++) {
+        bool eom = (i == natoms - 1) && final_ok;
+        if (!jtty_pack_atom(&atoms[i], eom, &frames[i])) return false;
+    }
+    *nframes = natoms;
+    return true;
+}
+
 /* ============================================================================    
  * 3. Пакер сообщения — только свободный текст    
  *    Нормализация (uppercase, '~'->' ', мусор->'#', схлопывание пробелов),    
@@ -157,11 +158,13 @@ bool jtty_pack_message(const char* umsg_in, JttyFrameList* fl,
                        int exchange_profile, int is_final)    
 {    
     (void)exchange_profile;    
-    char msg[81];    
-    strncpy(msg, umsg_in, 80); msg[80] = 0;    
+    char* const msg     = (char*)(g_mode_scratch + 4620);
+    JttyAtom* const atoms = (JttyAtom*)(g_mode_scratch + 4944);
+    char* const seg     = (char*)(g_mode_scratch + 5392);
+    strncpy(msg, umsg_in, JTTY_MAX_MSG); msg[JTTY_MAX_MSG] = 0;
     normalize_jtty(msg);    
-    if (!msg[0]) return false;    
-  
+    if (!msg[0]) return false; 
+
     /* Сегментация по алфавиту (split_text_segments из референса):  
      *  - кириллица образует RU-сегменты -> атомы 'XXXX (маркер+4 транслита);  
      *  - латиница/цифры -> обычные 5-символьные атомы;  
@@ -169,7 +172,6 @@ bool jtty_pack_message(const char* umsg_in, JttyFrameList* fl,
      *    сегмент и прилипает к началу следующего;  
      *  - пунктуация TEXT5 (не пробел, не апостроф) — нейтральная:  
      *    внутри RU-сегмента остаётся, сама сегмент не начинает. */  
-    JttyAtom atoms[JTTY_MAX_FRAMES];      
     int na = 0;      
     int len = (int)strlen(msg);      
     int pos = 0;      
@@ -180,7 +182,7 @@ bool jtty_pack_message(const char* umsg_in, JttyFrameList* fl,
         bool is_ru = (utf8_next(msg + pos, &adv) , adv == 2) &&      
                      ru_translit(utf8_next(msg + pos, &adv)) != 0;      
         /* собрать сегмент */      
-        char seg[81]; int sl = 0;      
+        int sl = 0; 
         if (pending_space) { seg[sl++] = ' '; pending_space = false; }      
         while (pos < len) {      
             uint16_t cp = utf8_next(msg + pos, &adv);      

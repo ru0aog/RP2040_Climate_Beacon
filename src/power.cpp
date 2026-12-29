@@ -1,5 +1,5 @@
 // ============================================================================  
-// power.cpp — реализация энергосбережения  
+// src/power.cpp — реализация энергосбережения  
 // ============================================================================  
   
 #include "power.h"  
@@ -7,61 +7,137 @@
 #include "diagnostics.h"  
 #include "watchdog.h"  
 #include "scheduler.h"  
-#include "climate.h"  
-#include "sensors.h"  
 #include "rtc.h"  
 #include "vfo/vfo.h"  
-#include "vfo/si5351_driver.h"  
+#include "vfo/si5351_driver.h"
+#include "vfo/vfo_dds.h"  
 #include "storage/config_parser.h"   // hw_cfg  
-#include "board_init.h"            // device_SI  
+#include "board_init.h"            // device_SI, board_devices_table
+#include "disp/oled.h"             // oled_get_pins
 #include "pico/stdlib.h"  
   
 extern HwConfig hw_cfg;  
   
 // Период пробуждения для опроса RTC/расписания в SLEEP  
 #define POWER_WAKE_TICK_MS   30000UL   // ~30 с  
+
+// Защита от конфликтов: true, если GPIO занят обнаруженным I2C/OLED-устройством
+static bool is_gpio_used_by_bus(int8_t pin) {
+  if (pin < 0 || pin >= 30) return true;
+  const uint8_t* dt = board_devices_table();
+  if (dt) {
+    for (uint8_t i = 0; i < 6; i++) {
+      const uint8_t* d = dt + i * 5;
+      if (d[0] != 0 && ((int8_t)d[2] == pin || (int8_t)d[3] == pin)) {
+        return true;
+      }
+    }
+  }
+  uint8_t osda = 0, oscl = 0;
+  if (oled_get_pins(&osda, &oscl) && ((int8_t)osda == pin || (int8_t)oscl == pin)) {
+    return true;
+  }
+  return false;
+}
   
+// ----------------------------------------------------------------------------  
+static inline void write_pwr_pin(int8_t pin, bool on) {
+  if (is_gpio_used_by_bus(pin)) return;
+  bool lvl = hw_cfg.pwr_invert ? !on : on;
+  digitalWrite(pin, lvl ? HIGH : LOW);
+  pinMode(pin, OUTPUT);
+}
+
+void power_set_amp(bool on) {
+  write_pwr_pin(hw_cfg.pin_amp_act, on);
+}
+
+void power_set_si(bool on) {
+  if (hw_cfg.pin_pwr_si < 0) return;
+  if (hw_cfg.pwr_si_mode == 0) on = false;
+  else if (hw_cfg.pwr_si_mode == 2) on = true;
+  write_pwr_pin(hw_cfg.pin_pwr_si, on);
+}
+
+void power_set_ds(bool on) {
+  if (hw_cfg.pin_pwr_ds < 0) return;
+  if (hw_cfg.pwr_ds_mode == 0) on = false;
+  else if (hw_cfg.pwr_ds_mode == 2) on = true;
+  write_pwr_pin(hw_cfg.pin_pwr_ds, on);
+}
+
+void power_set_bm(bool on) {
+  if (hw_cfg.pin_pwr_bm < 0) return;
+  if (hw_cfg.pwr_bm_mode == 0) on = false;
+  else if (hw_cfg.pwr_bm_mode == 2) on = true;
+  write_pwr_pin(hw_cfg.pin_pwr_bm, on);
+}
+
+void power_set_gps(bool on) {
+  if (hw_cfg.pin_pwr_gps < 0) return;
+  if (hw_cfg.pwr_gps_mode == 0) on = false;
+  else if (hw_cfg.pwr_gps_mode == 2) on = true;
+  write_pwr_pin(hw_cfg.pin_pwr_gps, on);
+}
+
+void power_subband_off(void) {
+  for (int i = 0; i < 4; i++) {
+    int8_t p = hw_cfg.subband_pins[i];
+    if (is_gpio_used_by_bus(p)) continue;
+    digitalWrite(p, hw_cfg.subband_invert ? HIGH : LOW);
+    pinMode(p, OUTPUT);
+  }
+}
+
+void power_set_subband(uint32_t freq_hz) {
+  // Определяем номер поддиапазона 1..4 по границам F1, F2, F3
+  uint8_t band = 1;
+  if (freq_hz > hw_cfg.subband_f3_hz)      band = 4;
+  else if (freq_hz > hw_cfg.subband_f2_hz) band = 3;
+  else if (freq_hz > hw_cfg.subband_f1_hz) band = 2;
+
+  for (int i = 0; i < 4; i++) {
+    int8_t p = hw_cfg.subband_pins[i];
+    if (is_gpio_used_by_bus(p)) continue;
+    bool bit_on = hw_cfg.subband_binary ? (((band >> i) & 1u) != 0)
+                                        : ((i + 1) == band);
+    bool lvl = hw_cfg.subband_invert ? !bit_on : bit_on;
+    digitalWrite(p, lvl ? HIGH : LOW);
+    pinMode(p, OUTPUT);
+  }
+}
+
 // ----------------------------------------------------------------------------  
 // Инициализация пинов в безопасное состояние  
 // ----------------------------------------------------------------------------  
 void power_init() {  
-  // AMP — выключен аппаратно (подтяжка к OFF на плате) + программно  
-  if (hw_cfg.pin_amp_act >= 0) {  
-    digitalWrite(hw_cfg.pin_amp_act, LOW);  
-    pinMode(hw_cfg.pin_amp_act, OUTPUT);  
-  }  
-  // Отсечки — модули обесточены до первого использования  
-  if (hw_cfg.pin_pwr_si >= 0) {  
-    digitalWrite(hw_cfg.pin_pwr_si, LOW);  
-    pinMode(hw_cfg.pin_pwr_si, OUTPUT);  
-  }  
-  if (hw_cfg.pin_pwr_bm >= 0 && sensors_power_switchable()) {  
-    digitalWrite(hw_cfg.pin_pwr_bm, LOW);  
-    pinMode(hw_cfg.pin_pwr_bm, OUTPUT);  
-  }  
-  // PIN_PWR_DS (RTC) — НЕ трогаем: DS3231 не отключается (V2.3)  
+  power_set_amp(false);
+  power_subband_off();
+  power_set_si(hw_cfg.pwr_si_mode == 2);
+  power_set_ds(hw_cfg.pwr_ds_mode == 2);
+  power_set_bm(hw_cfg.pwr_bm_mode == 2);
+  power_set_gps(hw_cfg.pwr_gps_mode == 2);
 }  
   
 // ----------------------------------------------------------------------------  
 // IDLE: гашение ВЧ + парковка Core 1 + отсечка датчиков  
 // ----------------------------------------------------------------------------  
 void power_enter_idle() {  
-  // 1. ВЧ-тракт — тишина  
+  // 1. ВЧ-тракт и реле ФНЧ — тишина  
   vfo_key(false);  
-  if (hw_cfg.pin_amp_act >= 0) digitalWrite(hw_cfg.pin_amp_act, LOW);  
+  power_set_amp(false);  
+  power_subband_off();
   
-  // 2. DDS-бэкенд: снять boost и припарковать Core 1.  
+  // 2. DDS-бэкенд: снять gpout и припарковать Core 1.  
   //    power.cpp не знает внутреннее устройство DDS — только  
   //    публичные точки vfo_dds_release()/core_sync.  
   if (vfo_active_backend() == VFO_BACKEND_DDS) {  
-    extern void vfo_1tone_release(void); // vfo_1tone.cpp  
-    vfo_1tone_release();  
+    vfo_dds_release();   // gpout off + running=false, разгон pll_sys сохраняется  
     // Core 1 остаётся в loop1() и обслуживает запросы парковки —  
-    // полного сна ядра нет, но MASH-дизер остановлен.  
+    // полного сна ядра нет, но дизер остановлен.  
   }  
   
   // 3. Датчики — обесточены между замерами (если топология позволяет)  
-  if (sensors_power_switchable()) sensors_power_off();  
 }  
   
 // ----------------------------------------------------------------------------  

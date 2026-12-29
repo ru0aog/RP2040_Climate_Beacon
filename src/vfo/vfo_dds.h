@@ -1,131 +1,123 @@
 /**  
  * ============================================================================  
- *  vfo_dds.h — DDS-тонгенератор на PLL_SYS + PIO SM clkdiv (порт vfo_hardware)  
+ *  src/vfo/vfo_dds.h — DDS-тонгенератор на PLL_USB + CLOCK_GPOUT (1кГц..225 МГц)  
  *  
- *  Архитектура (по референсу RP2040_beacon/vfo_hardware.cpp):  
- *   - ВЧ-тракт: XOSC -> pll_sys (автотюн clk_sys под целевую частоту) ->  
- *     PIO SM clkdiv (делитель 16.8) -> ногодёрг в PIO-программе -> GPIO.  
- *   - Автотюн: vfo_dds_find_optimal_pll() перебирает раскладки pll_sys    
- *     и выбирает clk_sys, при котором делитель PIO ближе всего к целому    
- *     (метрика чистоты спектра). clk_usb уже сидит на pll_usb    
- *     (пересажен в vfo_1tone_enter), поэтому перебор pll_sys    
- *     USB не роняет — отдельная пересадка не нужна.    
- *   - Сетка тонов: f(tone) = base_hz + tone*step_hz; каждый тон — своя  
- *     пара (pio_int, pio_frac) + 32-битный dds_step при фиксированном clk_sys.  
- *   - Дизер на Core 1: MASH-1-1 2-го порядка по дробной части clkdiv  
- *     (коррекция -1..+2 LSB фракции, 32-битное разрешение) + TPDF/RPDF-  
- *     рандомизация — спуры уходят в ВЧ-шум.  
- *   - Узкополосный режим (vfo_dds_set_narrowband): FRAC-дизер выключен —  
- *     чистые дискретные тоны для MFSK/RTTY.  
- *   - Фаза непрерывна: смена тона — атомарная запись clkdiv, накопители  
- *     MASH не сбрасываются.  
- *   - vfo_dds_poll(): тело дизера, вызывать из loop1() на Core 1 каждый цикл.  
+ *  Архитектура (разгон ядра только на время передачи):  
+ *   - vfo_dds_enter(): pll_sys -> 192 МГц (vsel=1.15 В, BAUDR-fix,    
+ *     запрет прерываний); clk_usb -> pll_sys/4 = 48 МГц (USB жив);    
+ *     clk_adc -> pll_sys/4 = 48 МГц; clk_rtc -> pll_sys/4096 = 46.9 кГц;    
+ *     clk_peri -> XOSC 12 МГц; pll_usb полностью свободен для ВЧ-синтеза.
+ *   - ВЧ-тракт: XOSC -> pll_usb (refdiv*fbdiv) -> postdiv (p1*p2) ->  
+ *     clk_gpoutN (делитель 24.8) -> GP21/23/24/25.  
+ *   - Сетка тонов: f(tone) = base_hz + tone*step_hz; каждый тон — свой  
+ *     div_q8 при фиксированном pll_out (автотюн по pll_usb).  
+ *   - Дизер на Core 1 (192 МГц): MASH-1-1 2-го порядка по дробной части    
+ *     clk_gpout.div (±1..2 LSB фракции, 32-битное разрешение) — спуры    
+ *     уходят в ВЧ-шум вместо периодических линий Брезенхэма.    
+ *   - Фаза непрерывна: смена div применяется на следующем такте выходного  
+ *     цикла без сброса делителя.  
+ *   - vfo_dds_exit(): gpout off, домены -> pll_usb 48 МГц,  
+ *     pll_sys -> 133 МГц, vsel -> дефолт.  
  *  
- *  Отличия от vfo_1tone (clk_gpout):  
- *   - разрешение сетки — доли Гц (фазовый аккумулятор), а не узлы div_q8;  
- *   - потолок ~ clk_sys/2 (PIO ногодёрг), зато честный FSK для RTTY/JTTY.  
+ *  Измеренные пределы железа (плата RU0AOG):  
+ *   - вход делителя GPOUT: 752 МГц работает, 776 — срыв;  
+ *   - VCO pll_usb: захват до ~3.84 ГГц;  
+ *   - GPIO-пад: меандр до ~200-250 МГц (400 МГц не выдаёт);  
+ *   - дробный делитель работает только при целой части >= 2  
+ *     (целый div=1 допустим).  
  *  
- *  Команды: DDSNEAR-аналог, DDSOFF (см. serial_cmd.cpp).  
+ *  Команды: DDSINIT, DDSNEAR <f>, DDSRAW <pin> <rd> <fb> <p1> <p2> <div_q8>,  
+ *           DDSOFF; сетка тонов — через DDSGRID <base> <step> <n>.    
  * ============================================================================  
  */  
 #pragma once  
 #include <stdint.h>  
 #include <stdbool.h>  
 #include <Arduino.h>  
-  
+
+// Калиброванная частота XOSC, Гц. Пока калибровка отключена — возвращает  
+// номинал 12 МГц. Единая точка: когда калибровку вернёте, правится только  
+// тело функции в vfo_dds.cpp, все вызовы остаются как есть.  
+double calibrated_xosc_hz(void);  
+
 /* ------------------------- Лимиты частотного плана ------------------------ */  
-// Электрический номинал без вольтмода и абсолютные аппаратные барьеры —  
-// как в референсе. Рабочий потолок поиска — vfo_dds_max_clk_sys_hz  
-// (min(дефайн, flash-паспорт), если паспортирование появится).  
-#define DDS_CLK_SYS_NOMINAL_HZ  133000000ULL  // базовый гражданский режим  
-#define DDS_CLK_SYS_MIN_HZ       48000000ULL  // нижняя граница поиска оптимума  
-#define DDS_CLK_SYS_MAX_HZ      420000000ULL  // АБСОЛЮТНЫЙ аппаратный барьер clk_sys  
-#define DDS_PLL_VCO_MAX_HZ     4300000000ULL  // АБСОЛЮТНЫЙ барьер VCO pll_sys  
-#define DDS_FLASH_SCK_MAX_HZ     50000000ULL  // потолок clk_peri для flash SCK  
-#define DDS_PLL_VCO_MIN_HZ      750000000ULL  // даташит: VCO 750..1600 МГц
+#define DDS_FREQ_MIN_HZ      499UL         // нижний край — делитель 24.8 до 2^24  
+#define DDS_FREQ_MAX_HZ  256000000UL       // потолок GPOUT-DDS до 256 МГц  
   
-#define DDS_SIMPLE_FRAC_INT_MAX  56u  // вето простых дробей при int<=56 (как в референсе)  
+#define DDS_VCO_MIN_HZ   400000000ULL  
+#define DDS_VCO_MAX_HZ  3500000000ULL      // запас от измеренных 3.84 ГГц  
+#define DDS_PLL_OUT_MAX  750000000ULL      // потолок входа делителя GPOUT  
   
+#define DDS_CLEAN_ERR_HZ        10         // чистый узел при |err| <= 10 Гц  
+  
+/* Профиль разгона на время передачи */  
+#define DDS_SYS_HZ      192000000ULL  
+#define DDS_SYS_FBDIV    96u  
+#define DDS_SYS_P1        6u  
+#define DDS_SYS_P2        1u  
+#define DDS_SYS_VSEL    VREG_VOLTAGE_1_15 
+#define DDS_SYS_NOM_HZ   133000000ULL      // возврат при выходе  
+
 /* ------------------------------ Конфигурация PLL -------------------------- */  
-// Раскладка pll_sys (как в референсе): fbdiv/postdiv + вычисленный clk_sys.  
-struct PllConfig {    
+/* Раскладка pll_usb + делителя GPOUT (совместима с GpPllConfig) */  
+struct DdsPllConfig {    
+    uint32_t refdiv;        // 1..63    
     uint32_t fbdiv;         // 16..320    
     uint32_t p1;            // 1..7 (требуется p1 >= p2 — assert SDK)    
     uint32_t p2;            // 1..7    
-    uint64_t clk_sys_hz;    // фактическая системная частота раскладки    
-    uint32_t vsel;          // VREG_VOLTAGE_x_xx под частоту    
-    bool     is_oc;         // раскладка выше номинала (разгон)    
-    uint32_t refdiv;        // 1..63    
-};    
-    
-// Профили тактирования (как в референсе):    
-extern PllConfig dds_pll_nominal;       // базовый режим (133 МГц)    
-extern PllConfig dds_pll_overclock;     // boost-профиль текущего сеанса TX    
-extern volatile bool dds_clk_boosted;   // ядро сейчас на boost-раскладке    
+    uint32_t gpout_div_q8;  // делитель GPOUT 24.8; 256 = 1.0      
+    uint32_t dither_step;   // шаг MASH-1-1, 32 бит (0..2^32-1); 0 = без дизера      
+};     
   
-/* ------------------------------ Таблица тонов ----------------------------- */  
-// Тюнинг-слово одного тона сетки (как VfoParameters в референсе).  
-struct VfoParameters {    
-    uint32_t pio_int;         // целая часть делителя PIO clkdiv (16.8)    
-    uint32_t pio_frac;        // дробная часть (8 бит)    
-    uint32_t dds_step;        // шаг MASH-1-1, 32 бит; 0 = без дизера    
-    uint32_t target_freq_chz; // целевая частота тона, сантгерцы (диагностика)    
-};    
-    
-#define DDS_TONES_COUNT     64    // максимум тонов в сетке    
-#define DDS_TONE_NONE      255    
-    
-// Таблица в RAM-банке горячего кода — читается из poll на Core 1.    
-extern VfoParameters __attribute__((section(".time_critical.vfo_tones")))    
-    dds_tones[DDS_TONES_COUNT];    
-  
-extern int dds_pin_freq_out;              // выходной GPIO (задаётся при init)  
-#define DDS_OUTPUT_PIN    (dds_pin_freq_out)  
-  
-/* ------------------------------ Калибровка XOSC --------------------------- */  
-// Единая точка калибровки проекта — объявлена в vfo_1tone.h,  
-// используется и здесь: все расчёты автотюна идут от неё.  
-double calibrated_xosc_hz(void);  
+struct DdsPlan {  
+    DdsPllConfig pll;  
+    uint32_t f_act_hz;      // фактическая частота, Гц  
+    int32_t  err_hz;        // f_act - f_target, Гц  
+    bool     clean;         // gpout_div_q8 % 256 == 0  
+    bool     valid;  
+};  
   
 /* --------------------------------- API ------------------------------------ */  
   
-/* Сухой поиск оптимальной раскладки pll_sys под целевую частоту.  
-   max_clk_limit = 0 — авто (эффективный потолок). ВЧ не включается. */  
-PllConfig vfo_dds_find_optimal_pll(unsigned long target_freq_hz, unsigned long long max_clk_limit);  
+/* Вход в режим передачи: pll_sys->384 МГц (vsel=1.30 В, BAUDR-fix),  
+   домены usb/adc/rtc/peri -> pll_sys, pll_usb свободен.  
+   Вызывать один раз перед первым DDSRAW/DDSGRID.  
+   Возвращает false при срыве LOCK. */  
+bool     vfo_dds_enter(void);  
   
-/* Инициализация генератора: автотюн pll_sys под base_freq_hz, построение  
-   таблицы тонов dds_tones[] с шагом step_hz, запуск PIO SM на DDS_OUTPUT_PIN.  
-   Вызывать при входе в TX (аналог vfo_hardware_init из референса). */  
-void vfo_dds_init(unsigned long base_freq_hz, double step_hz);  
+/* Сухой поиск ближайшей раскладки pll_usb+GPOUT (гибрид: чистый узел  
+   при err<=DDS_CLEAN_ERR_HZ, иначе лучший дробный). ВЧ не включается. */  
+DdsPlan  vfo_dds_find_nearest(uint32_t freq_hz);  
   
-/* Мгновенная смена тона: атомарная запись pio_int/pio_frac/dds_step,  
-   фаза непрерывна, накопители MASH не сбрасываются. */  
-void vfo_dds_set_tone_instant(uint8_t tone_index);  
+/* Применить готовую раскладку: pll_usb + clk_gpout на pin (GP21/23/24/25). */  
+bool     vfo_dds_tune_raw(uint8_t pin, const DdsPllConfig* pll);  
   
-/* Ключевание: key_down=true — несущая/тоны на пине, false — тишина  
-   (SM продолжает крутиться, выход в Z/низком уровне). */  
-void vfo_dds_operation_set(bool key_down);  
+/* Ключевание: enable/disable clk_gpout (пин остаётся на функции GPOUT). */  
+void     vfo_dds_key(bool on);  
   
-/* Узкополосный режим: on=true — FRAC-дизер принудительно выключен  
-   (чистые дискретные тоны для MFSK/RTTY вместо шумовой полки). */  
-void vfo_dds_set_narrowband(bool on);  
-extern volatile uint8_t dds_narrowband_mode;   // 1 = дизер выключен  
+/* Полный выход: gpout off, домены -> pll_usb 48 МГц,  
+   pll_sys -> 133 МГц, vsel -> дефолт. Идемпотентен. */  
+void     vfo_dds_exit(void);  
   
-/* Вход/выход boost-режима clk_sys на время передачи.    
-   enter: автотюн pll_sys под target_freq_hz (clk_usb уже на pll_usb —    
-          пересадка не требуется), vsel под частоту.    
-   exit:  pll_sys -> номинал 133 МГц, vsel -> дефолт. Идемпотентен. */    
-void vfo_dds_clk_boost_enter(uint32_t target_freq_hz);  
-void vfo_dds_clk_boost_exit(void);  
+/* Одна итерация дизера — вызывать из loop1() на Core 1 каждый цикл. */  
+void     vfo_dds_poll(void);  
+
+void vfo_dds_release(void);   // gpout off + running=false, разгон сохраняется
+
+// Узкополосный режим (MFSK/RTTY): сохраняет точный MASH-шаг на ВЧ.
+void vfo_dds_set_narrowband(bool on);
+
+// Флаг телеграфного режима CW (true = разрешён clean-snap к статическим узлам)
+extern volatile bool dds_cw_mode;
+
+/* Диагностика */      
+double   vfo_dds_carrier_hz(void);        
+bool     vfo_dds_running(void);      
+bool     vfo_dds_inited(void);    
+    
+void vfo_dds_init_lite(void);    
   
-/* Тело дизера MASH-1-1 — вызывать из loop1() на Core 1 каждый цикл. */  
-void vfo_dds_poll(void);  
-  
-/* Полный сброс MASH-накопителей — только при init/перестройке PLL. */  
-void vfo_dds_dither_reset(void);  
-  
-/* Диагностика */  
-bool     vfo_dds_running(void);    // генерация активна (key_down)  
-bool     vfo_dds_inited(void);     // модуль инициализирован  
-uint32_t vfo_dds_current_freq_hz(void);  // текущая рабочая частота, Гц
-extern uint64_t dds_current_clk_sys_hz;  // фактический clk_sys (обновляется в set_clk_sys)
+/* Пин способен выводить clk_gpout (GP21/23/24/25)?    
+   Используется при выборе DDS-топологии в setup() и валидации    
+   PIN_FREQ_OUT: true -> GPOUT-DDS, false -> PIO-DDS. */    
+bool     vfo_dds_pin_valid(uint8_t pin);

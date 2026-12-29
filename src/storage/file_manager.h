@@ -1,6 +1,6 @@
 #pragma once    
 // ============================================================================    
-// file_manager.h — виртуальный USB-диск FAT16 для RP2040_Climate_Beacon    
+// src/storage/file_manager.h — виртуальный USB-диск FAT16 для RP2040_Climate_Beacon    
 // Спецификация V2.4:    
 //  - диск 10 МБ FAT16 (по образцу af_fm.cpp RP2040_audio_dsp):    
 //    boot/FAT/каталог синтезируются, данные файлов — RAM-буферы и XIP;    
@@ -48,9 +48,13 @@ enum FmFileId : uint8_t {
   FM_README,    // README.TXT— инструкция (read-only)    
   FM_SHEM,      // SHEM.GIF  — схема подключения (read-only, ≤128 КБ)    
   FM_DEVICES,   // DEVICES.TBL — таблица устройств    
-  FM_LOG,       // LOG.TXT   — климат-лог, окно до 1.5 МБ (данные во Flash)        
+  FM_LOG,       // LOG.TXT   — климат-лог, окно до 1.5 МБ (данные во Flash)
+  FM_PIC0,      // PIC_00.BMP — пользовательская картинка SSTV (320x256 или 640x496 Flash)
+  FM_PIC1,      // PIC_01.BMP — штатная заставка #1 (Вышка, read-only)
+  FM_PIC2,      // PIC_02.BMP — штатная заставка #2 (Спутник, read-only)
+  FM_PIC3,      // PIC_03.BMP — штатная заставка #3 (Яги, read-only)
   FM_COUNT      
-};      
+};
   
 // Битовая маска затронутых ПК регионов (pc_written_regions)  
 #define FM_REGION_FAT      0x40            // бут/FAT/каталог (бит вне диапазона файлов)  
@@ -103,3 +107,11 @@ bool fm_is_ready(void);
 void fm_request_reenum(void);            // ручной re-enum (команда REENUM):    
                                          // detach/attach в fm_update(),    
                                          // COM-порт упадёт на ~1 с
+
+bool fm_save_inflight(void);   // запись хоста принята, дебаунс/парсер ещё идёт
+
+bool fm_pic_busy(void);
+
+void fm_refresh_pic_sizes(void);
+void fm_pic_read_builtin(uint8_t builtin_idx, uint32_t off, uint8_t* dst, uint32_t len);
+

@@ -1,8 +1,8 @@
-// ============================================================================  
-// si5351_driver.cpp — регистровый уровень Si5351A    
+﻿// ============================================================================  
+// src/vfo/si5351_driver.cpp — регистровый уровень Si5351A    
 // Три режима сетки JTTY (автовыбор в prepare_grid):    
 //   <=30 МГц:    integer-MS — целый чётный делитель MS0 (+R-div на НЧ),    
-//                тоны через PLLA без reset (refs/UR5FFR).    
+//                тоны через PLLA без reset  
 //   30–110 МГц:  статичный PLL + динамический дробный MS (a>=8).    
 //   110–146.6:   PLL-per-tone — целый MS0 (d=6), тоны через PLLA без reset.    
 // Переключение PLLA без PLL_RESET: скачки VCO малы, петля дотягивает плавно 
@@ -24,8 +24,20 @@ extern HwConfig hw_cfg;
 #define SI_REG_PLL_RESET      177  
   
 // Параметры синтеза  
-#define SI_XTAL_HZ        25000000ULL   // кварц модуля 25 МГц  
+#define SI_XTAL_DEF_HZ    25000000ULL   // кварц модуля по умолчанию 25 МГц  
 #define SI_PLL_MID_HZ     600000000ULL  // рабочая точка VCO (дефолт)  
+
+// Эффективная частота кварца Si5351 в миллигерцах с учётом [SI5351_XTAL] и [SI5351_PPB]
+// (полностью независима от коррекции [XOSC_PPB] микроконтроллера RP2040).
+static uint64_t si_xtal_mHz(void) {
+  uint64_t base_hz = (hw_cfg.si5351_xtal_hz >= 20000000UL && hw_cfg.si5351_xtal_hz <= 30000000UL)
+                     ? (uint64_t)hw_cfg.si5351_xtal_hz : SI_XTAL_DEF_HZ;
+  uint64_t base_mHz = base_hz * 1000ULL;
+  int64_t ppb = (int64_t)constrain(hw_cfg.si5351_corr_ppb, -100000, 100000);
+  int64_t delta_mHz = ((int64_t)base_mHz * ppb) / 1000000000LL;
+  return (uint64_t)((int64_t)base_mHz + delta_mHz);
+}
+
 #define SI_PLL_MIN_HZ     600000000ULL  // штатный минимум по даташиту    
 #define SI_PLL_MIN_EXP_HZ 400000000ULL  // экспериментальный низ (GSSx11: 400–600)    
 #define SI_PLL_MAX_HZ     880000000ULL  // абсолютный предел (DIVBY4 до 220 МГц)  
@@ -48,7 +60,7 @@ static bool     s_divby4[3]  = {false, false, false};  // clk был в DIVBY4
 static uint8_t  s_clk_ctrl[3] = {0x0F, 0x0F, 0x0F};    // тень CLKx_CTRL  
   
 // Кэш предвычисленных multisynth-параметров для сетки тонов  
-#define SI_GRID_MAX 8  
+#define SI_GRID_MAX 180  // до 180 тонов (MFSK — до 33, SSTV — 177)
 static uint64_t s_grid_mHz[SI_GRID_MAX];  
 static uint8_t  s_grid_regs[SI_GRID_MAX][8];    
 static uint8_t  s_grid_n = 0;      
@@ -344,19 +356,19 @@ bool si5351_init(TwoWire* pWire) {
   if (!si_write(SI_REG_CLK0_CTRL, 0x0F))  { s_present = false; return false; }  
   if (!si_write(SI_REG_PLL_RESET, 0xA0))  { s_present = false; return false; }    
   
-  // PLL A = 600 МГц: целочисленный multisynth 24.0 (a=24, b=0, c=1)    
-  // при кварце 25 МГц. P1 = 128*24 - 512 = 2560, P2 = 0, P3 = 1    
-  uint8_t plla[8] = {    
-    0x00, 0x01,                              // P3 = 1    
-    0x00,                                    // старшие биты P1    
-    (uint8_t)(2560 >> 8), (uint8_t)(2560 & 0xFF),  // P1    
-    0x00, 0x00, 0x00                         // P2 = 0    
-  };    
+  // PLL A ≈ 600 МГц под фактический кварц [SI5351_XTAL] (25 или 27 МГц) и [SI5351_PPB]
+  const uint64_t XT = si_xtal_mHz();
+  const uint64_t vt = SI_PLL_MID_HZ * 1000ULL;
+  uint64_t pa = vt / XT;
+  uint64_t pb = ((vt % XT) * SI_DENOM + XT / 2) / XT;
+  if (pb >= SI_DENOM) { ++pa; pb = 0; }
+  uint8_t plla[8];
+  si_pack_div(pa, pb, SI_DENOM, plla);
   if (!si_write_burst(SI_REG_MSNA_P1, plla, 8)) { s_present = false; return false; }    
   memcpy(s_pll_regs, plla, 8);               // тень — только после успешной записи    
   if (!si_write(SI_REG_PLL_RESET, 0xA0))      { s_present = false; return false; }    
   s_oeb_shadow = 0xFF;                       // тень = реальность после init      
-  s_vco_mHz = SI_PLL_MID_HZ * 1000ULL;       // VCO = 600 МГц, как записано в PLLA      
+  s_vco_mHz = (pa * SI_DENOM + pb) * XT / SI_DENOM;
   s_divby4[0] = s_divby4[1] = s_divby4[2] = false;    
   s_clk_ctrl[0] = s_clk_ctrl[1] = s_clk_ctrl[2] = 0x0F;  
 
@@ -390,8 +402,7 @@ static bool si5351_tune_pll(const uint64_t* freqs_mHz, uint8_t n,
   if (!f0) return false;        
   const uint64_t TOL = tol_mHz;                 // допуск на тон, мГц          
   s_grid_tol_mHz = tol_mHz;                     // prepare_grid считает тоны по нему          
-  const uint64_t XT = SI_XTAL_HZ * 1000ULL;     // кварц в мГц          
-        
+  const uint64_t XT = si_xtal_mHz();            // кварц в мГц с учётом SI5351_XTAL и SI5351_PPB
   uint64_t best_vco = 0, best_d = 0;        
   uint64_t best_aerr = ~0ULL;          // ошибка якоря, мГц — первичный ключ        
   double   best_pll_spur = -1;         // отстройка спура PLLA, Гц        
@@ -428,7 +439,7 @@ static bool si5351_tune_pll(const uint64_t* freqs_mHz, uint8_t n,
       while (h) { uint64_t t = g % h; g = h; h = t; }    
       uint64_t q_pll = g ? SI_DENOM / g : SI_DENOM;    
       double pll_spur = (pb == 0) ? 1e18    
-                        : (double)SI_XTAL_HZ / (double)q_pll;    
+                        : (double)(XT / 1000ULL) / (double)q_pll;    
     
       // Якорь: для кандидата [0] делитель d целый; для [1] — дробный    
       // через si_best_frac (общий путь с остальными тонами).    
@@ -591,8 +602,8 @@ static bool si5351_prepare_grid_pll(const uint64_t* freqs_mHz, uint8_t n) {
   }    
   uint32_t d_eff = (uint32_t)d << rdiv;        // полный делитель MS0    
   
-  const uint64_t XT = SI_XTAL_HZ * 1000ULL;    
-  uint8_t tmp[SI_GRID_MAX][8];    
+  const uint64_t XT = si_xtal_mHz();    
+  static uint8_t tmp[SI_GRID_MAX][8];    
   for (uint8_t i = 0; i < n; i++) {    
     uint64_t vt = freqs_mHz[i] * d_eff;                // целевой VCO, мГц    
     uint64_t pa = vt / XT;  
@@ -679,14 +690,16 @@ bool si5351_prepare_grid(const uint64_t* freqs_mHz, uint8_t n) {
                   // возьмёт тоны, рассчитанные под прежний VCO      
   s_grid_pll = false;    
   s_grid_rdiv = 0;    
-  // КВ (<=30 МГц): предпочтителен integer-MS режим (refs/UR5FFR) —    
-  // целый делитель MS0 без спуров, тоны через PLLA. Не вышло —    
-  // классический путь tune_pll с дробным MS (a>=8).    
-  if (freqs_mHz[n - 1] <= 30000000000ULL) {          // 30 МГц в мГц    
+  // КВ (<=30 МГц): integer-MS (тоны через PLLA) используем только для узких/медленных
+  // сеток (n <= 32). Для SSTV (n = 177 тонов, пиксели 0.27..0.45 мс) нужен статичный
+  // PLL и мгновенная перестройка делителя MS0 за 1 I2C-пакет без задержки PLL lock.
+  bool fast_fsk2 = (n == 2 && (freqs_mHz[1] - freqs_mHz[0]) >= 1000000ULL);
+  if (n <= 32 && !fast_fsk2 && freqs_mHz[n - 1] <= 30000000000ULL) {
     if (si5351_prepare_grid_pll(freqs_mHz, n)) return true;    
     Serial.println("[PLL-T] integer-MS failed, fallback to tune_pll");    
     s_grid_pll = false;    
   }    
+
   // Проход 1: допуск 0.5 Гц. Проход 2: 5 Гц — на УКВ ошибка округления            
   // PLLA (~±0.6 Гц на тон) не давала ни одному кандидату пройти.          
   if (!si5351_tune_pll(freqs_mHz, n, 500)) {          
@@ -714,7 +727,7 @@ bool si5351_prepare_grid(const uint64_t* freqs_mHz, uint8_t n) {
   }    
   // Во временный массив: при ошибке на i-м тоне кэш не остаётся  
   // частично заполненным под новый VCO  
-  uint8_t tmp_regs[SI_GRID_MAX][8];    
+  static uint8_t tmp_regs[SI_GRID_MAX][8];
   for (uint8_t i = 0; i < n; i++) {    
     if (!si_calc_ms(s_vco_mHz, freqs_mHz[i], s_grid_tol_mHz,    
                     tmp_regs[i], nullptr)) {    
@@ -738,19 +751,36 @@ bool si5351_prepare_grid(const uint64_t* freqs_mHz, uint8_t n) {
 // ----------------------------------------------------------------------------  
 // Установка частоты: кэш сетки → быстрый пакет; иначе расчёт на месте  
 // ----------------------------------------------------------------------------  
+static uint8_t s_last_ms0_regs[8] = {0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF};
+
+void si5351_set_fast_i2c(bool fast) {
+  if (s_wire && s_present) {
+    s_wire->setClock(fast ? 1000000UL : 400000UL);
+    memset(s_last_ms0_regs, 0xFF, sizeof(s_last_ms0_regs));
+  }
+}
+
 bool si5351_set_freq_mHz(uint64_t freq_mHz) {      
   if (!s_present) return false;      
-  // si_bus_claim() здесь НЕ вызываем: end()+begin() ~мс на каждый тон    
-  // ломает тайминг JTTY (слот 32 мс) — рваный сигнал. Шина привязана    
-  // один раз в prepare_grid перед посылкой; если RTC перепривяжет    
-  // её посреди TX — транзакция вернёт false → TX_ABORT (редкий случай).    
       
   const uint8_t* regs = nullptr;          
   uint8_t tmp[8];      
   uint8_t idx = 0;  
-  for (uint8_t i = 0; i < s_grid_n; i++) {      
-    if (s_grid_mHz[i] == freq_mHz) { regs = s_grid_regs[i]; idx = i; break; }      
-  }      
+  if (s_grid_n >= 2 && freq_mHz >= s_grid_mHz[0] && freq_mHz <= s_grid_mHz[s_grid_n - 1]) {
+    uint64_t step = s_grid_mHz[1] - s_grid_mHz[0];
+    if (step > 0) {
+      uint64_t guess = (freq_mHz - s_grid_mHz[0] + step / 2) / step;
+      if (guess < s_grid_n && s_grid_mHz[guess] == freq_mHz) {
+        regs = s_grid_regs[guess];
+        idx = (uint8_t)guess;
+      }
+    }
+  }
+  if (!regs) {
+    for (uint8_t i = 0; i < s_grid_n; i++) {      
+      if (s_grid_mHz[i] == freq_mHz) { regs = s_grid_regs[i]; idx = i; break; }      
+    }
+  }
   // PLL-per-tone: regs = коэффициенты PLLA, а не MS0. Переключение =  
   // запись PLLA без reset и без глушения выхода: b меняется на ~0.002%,  
   // PLL плавно дотягивает VCO — узкий чирп ~200 мкс вместо широкого  
@@ -806,7 +836,12 @@ bool si5351_set_freq_mHz(uint64_t freq_mHz) {
     s_divby4[0] = false;  
     return true;  
   }  
-  // 8-байтный пакет на MS0 — одна I2C-транзакция на смену тона  
+  // Если P3 (regs[0..1]) не изменился — пишем только 6 байт P1/P2 (reg 44..49)
+  if (regs[0] == s_last_ms0_regs[0] && regs[1] == s_last_ms0_regs[1]) {
+    memcpy(s_last_ms0_regs, regs, 8);
+    return si_write_burst(SI_REG_MS0_P1 + 2, regs + 2, 6);
+  }
+  memcpy(s_last_ms0_regs, regs, 8);
   return si_write_burst(SI_REG_MS0_P1, regs, 8);  
 }
   
@@ -893,7 +928,7 @@ bool si5351_carrier(uint8_t clk, uint64_t freq_mHz, bool on) {
     Serial.println("[CARR] invalid frequency");    
     return false;    
   }    
-  const uint64_t XT = SI_XTAL_HZ * 1000ULL;    
+  const uint64_t XT = si_xtal_mHz();    
   bool divby4 = false;  
   uint64_t best_vco = 0, best_a = 0, best_p = 0, best_q = 0;  
   double   best_spur = -1;  
@@ -955,7 +990,7 @@ bool si5351_carrier(uint8_t clk, uint64_t freq_mHz, bool on) {
       uint64_t g = pb, h = SI_DENOM;  
       while (h) { uint64_t t = g % h; g = h; h = t; }   // НОД  
       uint64_t q_pll = g ? SI_DENOM / g : SI_DENOM;  
-      double pll_spur = pll_int ? 1e18 : (double)(SI_XTAL_HZ) / (double)q_pll;  
+      double pll_spur = pll_int ? 1e18 : (double)(XT / 1000ULL) / (double)q_pll;  
       if ((ex && !best_exact) ||  
           (ex == best_exact &&  
            ((pll_int && !best_pll_int) ||  

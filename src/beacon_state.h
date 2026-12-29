@@ -1,6 +1,6 @@
 #pragma once  
 // ============================================================================  
-// beacon_state.h — конечный автомат метео-маяка RP2040_Climate_Beacon  
+// src/beacon_state.h — конечный автомат метео-маяка RP2040_CW_Beacon  
 // Централизованное состояние устройства (BeaconRuntime) и переходы.  
 // Спецификация V2.3.  
 // ============================================================================  
@@ -34,7 +34,19 @@ enum TxStopReason : uint8_t {
   TX_STOP_VFO_ERROR,    // set_tone() вернул false / генератор потерян  
   TX_STOP_I2C_ERROR,    // ошибка шины I2C  
   TX_STOP_SCHED_END,    // окно расписания закончилось  
-  TX_STOP_CMD           // команда оператора (Serial)  
+  TX_STOP_CMD,          // команда оператора (Serial)  
+  TX_STOP_KEY           // внешний ключ перехватил передатчик  
+};  
+  
+// ----------------------------------------------------------------------------  
+// Владелец передатчика — арбитраж между планировщиком и внешним ключом.  
+// NONE = тракт свободен; SCHED = задача расписания/ручная *TX-команда;  
+// KEY = внешний телеграфный ключ (keyer.cpp).  
+// ----------------------------------------------------------------------------  
+enum TxOwner : uint8_t {  
+  TX_OWNER_NONE = 0,  
+  TX_OWNER_SCHED,  
+  TX_OWNER_KEY  
 };  
   
 // ----------------------------------------------------------------------------  
@@ -66,6 +78,7 @@ struct BeaconRuntime {
   // Передача  
   bool     is_transmitting;         // идёт излучение (блокирует сон и замеры)  
   int8_t   current_task;            // индекс активной задачи TaskItem, -1 = нет  
+  uint8_t  tx_owner;                // TxOwner — кто держит тракт  
   
   // Конфигурация  
   bool     config_pending;          // ПК изменил SET/TX — применить в CONFIG_UPDATE  
@@ -102,6 +115,12 @@ void beacon_request_tx_stop(uint8_t reason);   // TxStopReason
 // Запрос перехода в ERROR_RECOVERY с указанием источника.  
 void beacon_request_error(uint8_t source);     // ErrorSource  
   
+// Арбитраж передатчика. acquire: false, если тракт занят другим владельцем.  
+// release: снимает владение (is_transmitting гасит сам st_tx_stop/keyer).  
+bool    beacon_tx_acquire(uint8_t owner);   // TxOwner  
+void    beacon_tx_release(uint8_t owner);   // только свой owner снимает  
+uint8_t beacon_tx_owner(void);              // TxOwner текущего владельца  
+  
 // Имя состояния для Serial/диагностики.  
 const char* beacon_state_name(BeaconState s);  
   
@@ -120,4 +139,5 @@ void beacon_process_requests(void);      // отложенные стоп/оши
 
 // Wire1 занята Si5351 на время TX_PREPARE + TX_ACTIVE — чужой I2C молчит.  
 // Поднимается/снимается автоматом в beacon_set_state(), внешнего сеттера нет.  
-bool beacon_i2c_busy(void);  
+bool beacon_i2c_busy(void);
+

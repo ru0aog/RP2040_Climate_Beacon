@@ -1,0 +1,4 @@
+
+2026-12-28 # добавление связи по BT
+- Добавляем PIN_BT_RX и PIN_BT_TX в SET_GROUPS
+- Добавляем PIN_BT_RX и PIN_BT_TX в Блок 4 buildSetWriteCommands

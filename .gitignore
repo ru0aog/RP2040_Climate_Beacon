@@ -3,3 +3,13 @@
 .vscode/c_cpp_properties.json
 .vscode/launch.json
 .vscode/ipch
+# PyInstaller  
+build/  
+dist/  
+*.spec  
+*.exe  
+__pycache__/
+tools/android/.gradle/  
+tools/android/build/  
+tools/android/app/build/  
+tools/android/local.properties  
