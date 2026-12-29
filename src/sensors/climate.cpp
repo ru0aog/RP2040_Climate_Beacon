@@ -5,13 +5,13 @@
   
 #include "climate.h"  
 #include "sensors.h"  
-#include "rtc.h"  
-#include "beacon_state.h"  
-#include "diagnostics.h"  
-#include "storage/file_manager.h"  
-#include "storage/config_parser.h"   // hw_cfg.clim_sample_min  
-#include "storage/flash_store.h"    // flash_store_request, FREQ_CONFIG  
-#include "storage/log_ring.h"   // log_ring_append    
+#include "../rtc.h"  
+#include "../beacon_state.h"  
+#include "../diagnostics.h"  
+#include "../storage/file_manager.h"  
+#include "../storage/config_parser.h"   // hw_cfg.clim_sample_min  
+#include "../storage/flash_store.h"    // flash_store_request, FREQ_CONFIG  
+#include "../storage/log_ring.h"   // log_ring_append    
 
 extern HwConfig hw_cfg;  
   

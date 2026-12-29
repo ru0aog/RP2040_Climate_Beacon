@@ -18,6 +18,7 @@
 #include "file_manager.h"
 #include "flash_store.h"
 #include "log_ring.h"
+#include "report_store.h"
 #include "../diagnostics.h"  
 #include "../beacon_state.h"  
 #include "config_parser.h"
@@ -52,10 +53,14 @@ static void fm_load_files();
 #define FM_DEVICES_LBA (FM_GIF_LBA + FM_GIF_CLUSTERS)                  // 402  
 #define FM_LOG_LBA     (FM_DEVICES_LBA + FM_DEVICES_CLUSTERS)          // 406      
 #define FM_PIC0_LBA    (FM_LOG_LBA + FM_LOG_CLUSTERS)                  // 3478
+#define FM_RPT_SLOTS        (16u - FM_COUNT)               // 6 слотов в корневом каталоге (10..15)
+#define FM_RPT_CLUSTERS     8u                             // 4 КБ на отчёт
+
 #define FM_PIC1_LBA    (FM_PIC0_LBA + FM_PIC_CLUSTERS)                 // 5350
 #define FM_PIC2_LBA    (FM_PIC1_LBA + 482u)                            // 5832 (241 КБ = 482 кл)
 #define FM_PIC3_LBA    (FM_PIC2_LBA + 482u)                            // 6314
-#define FM_FREE_LBA    (FM_PIC3_LBA + 482u)                            // 6796
+#define FM_RPT_LBA     (FM_PIC3_LBA + 482u)                            // 6796 (6 * 8 = 48 секторов)
+#define FM_FREE_LBA    (FM_RPT_LBA + FM_RPT_SLOTS * FM_RPT_CLUSTERS)   // 6844
   
 // Первые кластеры (нумерация с 2):  
 #define CL_SET     2u  
@@ -68,6 +73,7 @@ static void fm_load_files();
 #define CL_PIC1    (CL_PIC0 + FM_PIC_CLUSTERS)             // 5270
 #define CL_PIC2    (CL_PIC1 + 482u)                        // 5752
 #define CL_PIC3    (CL_PIC2 + 482u)                        // 6234
+#define CL_RPT     (CL_PIC3 + 482u)                        // 6716
   
 // ----------------------------------------------------------------------------  
 // Таблица файлов  
@@ -152,7 +158,12 @@ static uint16_t fat_entry(uint16_t n) {
     uint16_t cl = s_files[i].first_cluster;
     if (n >= cl && n < cl + s_files[i].clusters)    
       return (n == cl + s_files[i].clusters - 1u) ? 0xFFFF : (uint16_t)(n + 1u);    
-  }    
+  }
+  uint16_t rpt_end = CL_RPT + FM_RPT_SLOTS * FM_RPT_CLUSTERS;
+  if (n >= CL_RPT && n < rpt_end) {
+    uint16_t off = n - CL_RPT;
+    return ((off % FM_RPT_CLUSTERS) == FM_RPT_CLUSTERS - 1u) ? 0xFFFF : (uint16_t)(n + 1u);
+  }
   return 0;                               // свободный пул
 }  
   
@@ -187,7 +198,7 @@ static void fm_build_boot() {
   b[26] = 1;  b[27] = 0;                  // heads  
   b[36] = 0x80; b[38] = 0x29;  
   memcpy(&b[39], &s_vid, 4);  
-  memcpy(&b[43], "CWBEACON   ", 11);      // метка тома — 11 байт, без \0
+  memcpy(&b[43], "WXBEACON   ", 11);      // метка тома — 11 байт, без \0
   memcpy(&b[54], "FAT16   ", 8);  
   b[510] = 0x55; b[511] = 0xAA;  
 }  
@@ -200,13 +211,38 @@ static void dir_entry(uint8_t* e, const char* name83, uint16_t cl, uint32_t size
   memcpy(e + 28, &size, 4);  
 }  
   
+void fm_refresh_reports(void) {
+  uint8_t total = report_store_count();
+  uint8_t show  = (total > FM_RPT_SLOTS) ? FM_RPT_SLOTS : total;
+  uint8_t start = total - show; // показываем самые свежие отчёты
+  for (uint8_t s = 0; s < FM_RPT_SLOTS; s++) {
+    uint8_t* e = &s_dir[(FM_COUNT + s) * 32];
+    if (s < show) {
+      char raw_name[12];
+      uint32_t ep = 0, rlen = 0;
+      const uint8_t* txt = nullptr;
+      if (report_store_get((uint8_t)(start + s), raw_name, &ep, &txt, &rlen) && txt && rlen > 0) {
+        // Преобразуем "MM-DD_AA.TXT" (12 байт с точкой) в FAT16 8.3 ("MM-DD_AATXT")
+        char fat83[12];
+        memcpy(fat83, raw_name, 8);
+        memcpy(fat83 + 8, raw_name + 9, 3);
+        fat83[11] = 0;
+        if (rlen > FM_RPT_CLUSTERS * FM_SECTOR_SIZE) rlen = FM_RPT_CLUSTERS * FM_SECTOR_SIZE;
+        dir_entry(e, fat83, (uint16_t)(CL_RPT + s * FM_RPT_CLUSTERS), rlen);
+        continue;
+      }
+    }
+    memset(e, 0, 32);
+    e[0] = 0xE5;
+  }
+}
+
 static void fm_build_dir() {        
   memset(s_dir, 0, sizeof(s_dir));        
   for (uint8_t i = 0; i < FM_COUNT; i++) {
     dir_entry(&s_dir[i * 32], s_files[i].name83, s_files[i].first_cluster, 0);        
   }
-  for (uint8_t i = FM_COUNT; i < 16; i++)        
-    s_dir[i * 32] = 0xE5;        
+  fm_refresh_reports();
 }
   
 static void fm_dir_set_size(FmFileId id, uint32_t size) {  
@@ -406,7 +442,27 @@ static int32_t msc_read_cb(uint32_t lba, void* buffer, uint32_t bufsize) {
       memcpy(buf, file_data_ptr((FmFileId)f) + off, FM_SECTOR_SIZE);  
     }  
     return FM_SECTOR_SIZE;  
-  }  
+  }
+  if (lba >= FM_RPT_LBA && lba < FM_FREE_LBA) {
+    uint32_t rel = lba - FM_RPT_LBA;
+    uint8_t  s   = (uint8_t)(rel / FM_RPT_CLUSTERS);
+    uint32_t off = (rel % FM_RPT_CLUSTERS) * FM_SECTOR_SIZE;
+    uint8_t total = report_store_count();
+    uint8_t show  = (total > FM_RPT_SLOTS) ? FM_RPT_SLOTS : total;
+    uint8_t start = total - show;
+    char raw_name[12];
+    uint32_t ep = 0, rlen = 0;
+    const uint8_t* txt = nullptr;
+    if (s < show && report_store_get((uint8_t)(start + s), raw_name, &ep, &txt, &rlen) && txt && off < rlen) {
+      uint32_t n = rlen - off;
+      if (n > FM_SECTOR_SIZE) n = FM_SECTOR_SIZE;
+      memcpy(buf, txt + off, n);
+      memset(buf + n, 0, FM_SECTOR_SIZE - n);
+    } else {
+      memset(buf, 0, FM_SECTOR_SIZE);
+    }
+    return FM_SECTOR_SIZE;
+  }
   memset(buf, 0, FM_SECTOR_SIZE);         // свободный пул / зазоры    
   return FM_SECTOR_SIZE;    
 }    
@@ -487,10 +543,8 @@ static int32_t msc_write_cb(uint32_t lba, uint8_t* buffer, uint32_t bufsize) {
         l[0] = 0xE5;    
       }    
     }      
-    // Хвост сектора 0 (записи 7..15): хост мог занулить → вернуть 0xE5,    
-    // иначе 0x00 = конец каталога    
-    for (uint8_t i = FM_COUNT; i < 16; i++)    
-      if (s_dir[i * 32] == 0x00) s_dir[i * 32] = 0xE5;    
+    // Восстанавливаем слоты отчётов (записи 10..15)
+    fm_refresh_reports();
     return FM_SECTOR_SIZE;      
   }      
   
@@ -678,7 +732,4 @@ void fm_refresh_pic_sizes(void) {
 void fm_pic_read_builtin(uint8_t builtin_idx, uint32_t off, uint8_t* dst, uint32_t len) {
   fm_pic_synth_default(builtin_idx, off, dst, len);
 }
-
-
-
 

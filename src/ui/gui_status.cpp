@@ -57,7 +57,7 @@ void gui_status_poll(void) {
     // Работа внешним ключом: rt.state остаётся ST_IDLE, но тракт наш.  
     // Репортим фронты захвата/освобождения — панель покажет "KEY".  
     static uint8_t s_key_rep = 0;  
-    uint8_t key_tx = (rt.tx_owner == TX_OWNER_KEY);  
+    uint8_t key_tx = 0;
     if (key_tx != s_key_rep) {  
         s_key_rep = key_tx;  
         g_cmd_io->printf("\n[ST] state=%d mode=KEY\n",  

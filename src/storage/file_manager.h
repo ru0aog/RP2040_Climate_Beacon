@@ -134,4 +134,5 @@ bool fm_pic_busy(void);
 
 void fm_refresh_pic_sizes(void);
 void fm_pic_read_builtin(uint8_t builtin_idx, uint32_t off, uint8_t* dst, uint32_t len);
+void fm_refresh_reports(void);           // обновить слоты суточных отчётов MM-DD_AA.TXT в каталоге
 

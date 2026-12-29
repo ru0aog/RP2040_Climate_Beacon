@@ -54,11 +54,13 @@
 #include "src/storage/file_manager.h"  
 #include "src/storage/config_parser.h"
 #include "src/storage/log_ring.h"      // кольцевой лог LOG.TXT  
+#include "src/storage/report_store.h"  // хранилище суточных отчётов RPT_*
 #include "src/trx/core_sync.h"
 #include "src/trx/template.h"     // tx_tpl_expand — шаблон [MSG]
 #include "src/trx/tx_seq.h"       // mode_seq + tx_seq_set_ctx — секвенсор этапа 2
 #include "src/ui/enc_ui.h"
 #include "src/sensors/sensors.h"
+#include "src/sensors/climate.h"
 #include "src/gps/gps.h"          // NMEA GPS-модуль (NEO-6M/7M/8M) + 1PPS
 #include "src/bt/bt_uart.h"       // Bluetooth UART (JDY-33 SPP/BLE)
 #include "src/vfo/vfo_iface.h"    
@@ -125,6 +127,77 @@ extern uint32_t g_tx_freq_override;
 extern uint8_t  g_tx_mode_override;
 extern uint32_t g_tx_submode;
 
+// ----------------------------------------------------------------------------
+// Генерация и сохранение отчёта в report_store (MM-DD_AA.TXT / MM-DD_NN.TXT)
+// ----------------------------------------------------------------------------
+static char*    s_rpt_buf = nullptr;
+static uint32_t s_rpt_pos = 0;
+
+static void rpt_emit_cb(const char* line) {
+  if (!s_rpt_buf || !line) return;
+  size_t n = strlen(line);
+  if (s_rpt_pos + n >= RPT_TEXT_MAX) {
+    n = (RPT_TEXT_MAX > s_rpt_pos + 1) ? (RPT_TEXT_MAX - s_rpt_pos - 1) : 0;
+  }
+  if (n > 0) {
+    memcpy(s_rpt_buf + s_rpt_pos, line, n);
+    s_rpt_pos += (uint32_t)n;
+    s_rpt_buf[s_rpt_pos] = 0;
+  }
+}
+
+bool report_generate_save(uint32_t t0, uint32_t t1, int16_t thr_x10, bool auto_rpt) {
+  static char rpt_work[RPT_TEXT_MAX];
+  s_rpt_buf = rpt_work;
+  s_rpt_pos = 0;
+  rpt_work[0] = 0;
+
+  log_ring_report(t0, t1, thr_x10, rpt_emit_cb);
+  s_rpt_buf = nullptr;
+  if (s_rpt_pos == 0) return false;
+
+  uint16_t y = 2026; uint8_t mo = 1, d = 1, h = 0, mi = 0, se = 0, wd = 1;
+  uint32_t ref_ep = (t1 != UINT32_MAX && t1 > 0) ? t1 : rtc_epoch();
+  char dt[12], tm[10];
+  log_ring_epoch_to_dt(ref_ep, dt, tm);
+  if (strlen(dt) >= 10 && dt[0] != 'N') {
+    mo = (uint8_t)atoi(dt + 5);
+    d  = (uint8_t)atoi(dt + 8);
+  } else {
+    rtc_get_datetime(&y, &mo, &d, &h, &mi, &se, &wd);
+  }
+
+  char name83[13];
+  snprintf(name83, sizeof(name83), "%02u-%02u_%s.TXT",
+           (unsigned)mo, (unsigned)d, auto_rpt ? "AA" : "NN");
+  bool ok = report_store_append(name83, (const uint8_t*)rpt_work, s_rpt_pos);
+  if (ok) {
+    fm_refresh_reports();
+    report_store_clear_dirty();
+  }
+  return ok;
+}
+
+static uint32_t s_last_auto_rpt_day = 0;
+
+static void check_daily_auto_report(void) {
+  if (rt.is_transmitting || log_ring_count() == 0) return;
+  uint16_t y; uint8_t mo, d, h, mi, se, wd;
+  if (!rtc_get_datetime(&y, &mo, &d, &h, &mi, &se, &wd)) return;
+  uint32_t ep = rtc_epoch();
+  if (ep < 1704067200UL) return;
+  uint32_t day_id = ep / 86400UL;
+  // Ежедневный суточный отчёт в 15:00 UTC (22:00 местн. для UTC+7)
+  if (h == 15 && mi == 0 && s_last_auto_rpt_day != day_id) {
+    s_last_auto_rpt_day = day_id;
+    uint32_t t1 = ep;
+    uint32_t t0 = (t1 > 86400UL) ? (t1 - 86400UL) : 0;
+    if (report_generate_save(t0, t1, hw_cfg.report_thr_x10, true)) {
+      Serial.println(F("[RPT] суточный авто-отчёт сформирован и сохранён"));
+    }
+  }
+}
+
 // ============================================================================  
 // Обработчики состояний  
 // ============================================================================  
@@ -162,7 +235,8 @@ static void st_idle() {
   }
   // 2. Отложенные записи лога (накопились во время TX)      
   log_ring_flush_deferred();      
-  // 3. Климатический замер    
+  // 3. Ежедневный суточный авто-отчёт (15:00 UTC)
+  check_daily_auto_report();
 
   // 4. Конфигурация с ПК — применить и закоммитить во Flash.  
   //    flash_store_write отклоняет записи в первые 5 с после boot  
@@ -633,6 +707,7 @@ void setup() {
     
   flash_store_init();           // ДО fm_init: скан слотов          
   log_ring_init();              // ДО fm_init: скан кольца → synth_len для каталога    
+  report_store_init();          // ДО fm_init: скан отчётов → каталог FAT16
   fm_init();                    // восстановление файлов + fm_set_ready()        
     
   // Ранняя конфигурация: PIN_FREQ_OUT определяет клоковую топологию,      
@@ -720,7 +795,8 @@ void setup() {
   power_init();                 // после board_init/disp_init — занятые пины шин уже известны и защищены
   power_set_ds(true);           // подать питание на DS3231 (если [PIN_PWR_DS] >= 0)
   rtc_dev_init(&Wire);          // после board_init — шина жива  
-  sensors_init();               // после rtc_dev_init — опрос DS18B20 (1-Wire) и резерв RTC
+  sensors_init();               // после rtc_dev_init — опрос датчиков климата (AHT20/BME/DS18B20)
+  climate_init();               // после sensors_init — накопитель подзамеров и статистики
   gps_init();                   // запуск NMEA GPS (UART RX + 1PPS + ключ питания)
   bt_uart_init();               // запуск Bluetooth UART (JDY-33 SPP/BLE)
   led_set(0, 100, 100);
@@ -777,11 +853,11 @@ void loop() {
   // Во время быстрых мод или USB-записи картинки пропускаем фоновые опросы
   if (!fast_tx) {
     rtc_poll();
-    sensors_poll(); // фоновый неблокирующий опрос датчиков климата
-    gps_poll();     // разбор NMEA и контроль питания GPS
+    sensors_poll();   // фоновый неблокирующий опрос датчиков климата
+    climate_update(); // подзамеры климата (10x на интервал) и запись в LOG.TXT
+    gps_poll();       // разбор NMEA и контроль питания GPS
     led_poll();
   }
-
   
   switch (rt.state) {    
     case ST_IDLE:           if (!rt.is_transmitting) st_idle();  break;

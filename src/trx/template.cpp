@@ -9,21 +9,27 @@
 #include "../rtc.h"  
 #include "../storage/config_parser.h"   // tx_cfg  
 #include "../modes/mode_iface.h"        // mode_by_id, ModeDesc
-#include "../sensors/sensors.h"         // sensors_temp_x10 (DS18B20 -> DS3231)
+#include "../sensors/sensors.h"         // sensors_temp_x10, humid, press
+#include "../sensors/climate.h"         // climate_stats (Tmin / Tmax)
 #include "../gps/gps.h"                 // gps_coords_str, gps_locator_str
 #include "../diagnostics.h"             // diag_event (предупреждения)  
+#include <math.h>
   
-extern uint32_t g_tx_seq;               // счётчик успешных TX (RP2040_CW_Beacon.cpp)  
+extern uint32_t g_tx_seq;               // счётчик успешных TX
 extern bool     debug_flag;             // [DEBUG] из SET.TXT
 
 // ----------------------------------------------------------------------------  
 // Имена макросов  
 // ----------------------------------------------------------------------------  
 static const char* const kNames[] = {  
-  "CALL","LOC","FREQ","MODE","WPM","SEQ","TIME","DATE","UP","TEMP","BAT","GPS","GLOC","GPSLOC"  
+  "CALL","LOC","FREQ","MODE","WPM","SEQ","TIME","DATE","UP",
+  "TEMP","HUM","PRESS","PRESS_HPA","TMIN","TMAX","WX","APRS_WX",
+  "BAT","GPS","GLOC","GPSLOC"  
 };  
 enum { M_CALL, M_LOC, M_FREQ, M_MODE, M_WPM, M_SEQ,  
-       M_TIME, M_DATE, M_UP, M_TEMP, M_BAT, M_GPS, M_GLOC, M_GPSLOC, M_COUNT };  
+       M_TIME, M_DATE, M_UP,
+       M_TEMP, M_HUM, M_PRESS, M_PRESS_HPA, M_TMIN, M_TMAX, M_WX, M_APRS_WX,
+       M_BAT, M_GPS, M_GLOC, M_GPSLOC, M_COUNT };  
   
 // Зарезервированные под этап 2 — литерал + отдельная диагностика  
 static const char* const kReserved[] = { "RSID", "CAR", "PAUSE", "REP" };  
@@ -80,10 +86,73 @@ static void tpl_emit(TplW* w, uint8_t mid, const TxTplCtx* ctx) {
     case M_TEMP: {  
       int16_t t = sensors_temp_x10();  
       if (t == INT16_MIN) { tw_puts(w, "NA"); break; }  
-      snprintf(b, sizeof(b), "%d.%d", t / 10, abs(t % 10));  
+      snprintf(b, sizeof(b), "%s%d.%d", (t < 0 ? "-" : ""), abs(t) / 10, abs(t) % 10);  
       tw_puts(w, b);  
       break;  
-    }  
+    }
+    case M_HUM: {
+      uint16_t h = sensors_humid_x10();
+      if (h == UINT16_MAX) { tw_puts(w, "NA"); break; }
+      snprintf(b, sizeof(b), "%u.%u%%", (unsigned)(h / 10u), (unsigned)(h % 10u));
+      tw_puts(w, b);
+      break;
+    }
+    case M_PRESS: {
+      uint16_t p = sensors_press_mmhg_x10();
+      if (p == UINT16_MAX) { tw_puts(w, "NA"); break; }
+      snprintf(b, sizeof(b), "%u.%uMM", (unsigned)(p / 10u), (unsigned)(p % 10u));
+      tw_puts(w, b);
+      break;
+    }
+    case M_PRESS_HPA: {
+      uint16_t p = sensors_press_x10();
+      if (p == UINT16_MAX) { tw_puts(w, "NA"); break; }
+      snprintf(b, sizeof(b), "%u.%uHPA", (unsigned)(p / 10u), (unsigned)(p % 10u));
+      tw_puts(w, b);
+      break;
+    }
+    case M_TMIN:
+    case M_TMAX: {
+      const ClimateStats* st = climate_stats();
+      if (!st || !st->valid) { tw_puts(w, "NA"); break; }
+      float tv = (mid == M_TMIN) ? st->t_min : st->t_max;
+      int16_t t10 = (int16_t)lroundf(tv * 10.0f);
+      snprintf(b, sizeof(b), "%s%d.%d", (t10 < 0 ? "-" : ""), abs(t10) / 10, abs(t10) % 10);
+      tw_puts(w, b);
+      break;
+    }
+    case M_WX: {
+      char wx[48];
+      sensors_telemetry_last(wx, sizeof(wx));
+      tw_puts(w, wx);
+      break;
+    }
+    case M_APRS_WX: {
+      // Стандартный метеоблок APRS: .../...g...tFFFhHHbBBBBB
+      char aprs[44];
+      int16_t t10 = sensors_temp_x10();
+      uint16_t h10 = sensors_humid_x10();
+      uint16_t p10 = sensors_press_x10();
+      char ts[6] = "t...", hs[5] = "h..", bs[7] = "b.....";
+      if (t10 != INT16_MIN) {
+        int tf = (int)lroundf((t10 / 10.0f) * 1.8f + 32.0f);
+        if (tf < -99) tf = -99;
+        if (tf > 999) tf = 999;
+        if (tf < 0) snprintf(ts, sizeof(ts), "t-%02d", -tf);
+        else        snprintf(ts, sizeof(ts), "t%03d", tf);
+      }
+      if (h10 != UINT16_MAX) {
+        unsigned hp = (unsigned)((h10 + 5u) / 10u);
+        if (hp >= 100u) hp = 0u; // по спецификации APRS 100% кодируется как h00
+        snprintf(hs, sizeof(hs), "h%02u", hp);
+      }
+      if (p10 != UINT16_MAX) {
+        snprintf(bs, sizeof(bs), "b%05u", (unsigned)p10); // десятые гПа
+      }
+      snprintf(aprs, sizeof(aprs), ".../...g...%sr...p...P...%s%s", ts, hs, bs);
+      tw_puts(w, aprs);
+      break;
+    }
     case M_BAT:  tw_puts(w, "NA");                    break; // ADC нет  
     case M_GPS:  tw_puts(w, gps_coords_str());        break; // координаты по GPS
     case M_GLOC:
